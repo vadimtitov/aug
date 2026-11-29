@@ -19,9 +19,12 @@ the skills index. It is stored with the session and reused on every turn, so the
 prompt prefix never changes mid-chat; a note, a dream or an edit shows from the next
 session.
 
-`MEMORY.md` is the index: one line per memory file, capped at 2000 characters. The agent
-reads the files themselves with a shell command when it needs them. Only the dream writes
-`memory/` (including `MEMORY.md`); it never touches `AGENTS.md`.
+Memory is a tree of files (see `docs/prd/memory-tree.md`). `MEMORY.md` is the root: a
+`## Hard rules` section, then a links block naming the hubs. It goes into every session's
+prompt, capped at 4000 characters, so the hard rules always apply; the prompt tells the
+agent to start there and follow the links blocks down to the file it needs, which it
+reads with a shell command. Only the dream writes `memory/` (including `MEMORY.md`); it
+never touches `AGENTS.md`.
 
 On first start, the files below are copied from the old `/app/data/memory/`, and
 `AGENTS.md` is written from the template in `aug/core/workspace_template/` with the old
@@ -29,147 +32,136 @@ On first start, the files below are copied from the old `/app/data/memory/`, and
 
 ---
 
-## The files
+## The tree
+
+```
+MEMORY.md            root: ## Hard rules, then links to the hubs
+├── user.md          hub
+│   └── home.md      leaf (a leaf links nothing)
+├── context.md       hub
+└── self.md          hub
+notes.md             outside the tree: the notes waiting for the dream
+archive/             outside the tree: retired files, never read by the dream
+```
+
+- Every file but the root has one parent; at most two levels under the root.
+- A parent ends with its links block, one line per child, written only by code:
+
+  ```
+  <!-- links -->
+  → home.md: the flat, the landlord, the boiler
+  <!-- /links -->
+  ```
+
+- Files are flat in `memory/`: the tree lives in the links blocks, not in folders.
+- Files may mention each other as `[[file.md]]`; the tree does not depend on it.
+- A file written by hand that nothing links to is linked from the root on the next run.
+
+### Migration
+
+At startup (`aug/core/workspace.py`), a `MEMORY.md` in the old flat-index format (or
+none) becomes a root once: every top-level file except `notes.md` becomes a hub, its
+summary taken from its line in the old index (else a default, else its first line), and
+the hard rules start empty. The old index is kept as `archive/index-before-tree.md`, and
+the weekly dream's `reflections.md` and `reflections-archive-*.md` move to `archive/`.
+Nothing is overwritten (a taken name gets a `-1` suffix), nothing is restructured, and a
+second boot changes nothing.
+
+---
+
+## The hubs a fresh install starts with
 
 ### `self.md` — Agent identity
 
-What it is: the agent's stable sense of self. Character, voice, values, how it relates to
-this person. Written in first-person prose — not a personality description, but a living
-narrative of what kind of entity this agent is and is becoming.
-
-What goes in it:
-- Core character and values
-- How it handles disagreement, uncertainty, and care
-- A sense of the relationship and where it's growing
-
-What does not go here: operational rules, user facts, preferences. Those belong in `user.md`.
-
-How it's updated: by consolidation, when the user gives clear behavioral feedback ("be
-more concise", "less formal"). The threshold is meaningful refinement, not revolution.
-Small but genuine updates are welcome.
-
----
+The agent's stable sense of self: character, voice, values, how it relates to this
+person. First-person prose. No user facts, no operational rules.
 
 ### `user.md` — Stable user reference
 
-What it is: everything worth knowing about this person — stable facts, preferences, rules,
-behavioural patterns, environment, tools, accounts.
-
-What goes in it:
-- Biographical facts, household, relationships
-- Preferences, operational rules, invariants
-- Behavioural patterns that have solidified across sessions
-- Systems, tools, and accounts AUG interacts with on their behalf
-
-What does not go here: anything with an expiry date. If it's time-sensitive or currently
-active, it belongs in `context.md`.
-
-How it's updated: nightly by consolidation. Each pass enforces a ~600 word budget —
-over-budget files must shed stale or redundant entries to make room for new ones.
-
----
+Everything worth knowing about this person: stable facts, preferences, rules, household,
+systems, tools, accounts. Nothing with an expiry date: that belongs in `context.md`. As it
+grows, the dream splits it into leaves (`home.md`, `work.md`, …).
 
 ### `context.md` — Live working memory
 
-What it is: what's happening right now. Active situations, upcoming events, recent notable
-activity. Everything is time-anchored.
-
-Format: all entries carry an ISO date prefix `[YYYY-MM-DD]`. Three sections:
-
-```
-## Present
-[2026-04-14] Currently focused on camera stack integration.
-
-## Upcoming
-- [2026-06-08] Ye concert, GelreDome Arnhem.
-
-## Recent
-- [2026-04-12] Added Hetzner server dusya to AUG workflows.
-```
-
-Pruned aggressively on every nightly consolidation pass:
-- Entries older than ~6 weeks are removed unless still clearly active
-- Events whose date has passed are removed
-- Entries absorbed as permanent rules in `user.md` or `self.md` are removed
-
-Target: under 300 words. The timestamps are what enable pruning — without them the
-consolidation LLM has no basis for deciding what is stale.
-
----
+What is happening now. Every entry carries an ISO date `[YYYY-MM-DD]`; the dream removes
+entries for events that have passed or are older than about six weeks. The dates are what
+make pruning possible.
 
 ### `notes.md` — Raw capture ring buffer
 
-What it is: timestamped raw notes taken mid-conversation by the agent via the `note` tool.
-Pending consolidation.
-
-Never injected into the system prompt: notes reach the agent through the files the dream
-writes from them. Cleared after each consolidation pass.
-
-Capped at 100 lines (ring buffer — oldest entries dropped when full).
+Timestamped notes the agent took with the `note` tool, waiting for the dream. Never in the
+prompt, outside the tree. Capped at 500 lines (oldest dropped). The dream removes the
+notes it filed; notes written while it runs stay.
 
 ---
 
-## Consolidation
+## The dream — nightly at 03:00 UTC
 
-Human memory consolidates in stages: fast tagging of salience during experience (notes),
-pattern extraction offline (the dream). Consolidation is a job (`aug/core/jobs.py`) on
-`NEW_CONVERSATION_PROFILE`, calling its `oneshot()` at the MEDIUM tier; a run missed while
-AUG was down happens at the next startup.
+A job (`dream_light` in `aug/core/jobs.py`) on `NEW_CONVERSATION_PROFILE`, running
+`run_light_consolidation` in `aug/core/memory.py`. A run missed while AUG was down
+happens at the next startup. It is a fixed workflow, not an agent: no tools, no shell.
 
-### Light consolidation — nightly at 03:00 UTC
+1. **Skip** when `notes.md` is empty: no model call, no write.
+2. **Plan** (one `oneshot`, `ModelTier.MEDIUM`): the notes, the map (every file with its
+   parent, size and summary, built by code) and the hard rules in; out, a `<plan>` naming
+   the existing files to edit, the new files to create (each with a parent and a
+   summary), and whether the hard rules change. An empty plan files the notes with no
+   edit.
+3. **Edit** (one `oneshot`, `ModelTier.MEDIUM`): the notes, the plan, and the bodies of
+   the planned files and their parents in; out, `<ops>`: `replace` (one exact fragment),
+   `append` (at the end, or of a section), `create`, `rewrite` (splits and restructures
+   only), `summary` (a file's line in its parent's links block) and `root_rules`. The
+   model sees bodies only, never a links block, and returns only what changes.
+4. **Validate and apply**, in memory, in order: names are `[a-z0-9-]+.md` inside
+   `memory/`; nothing targets the root, `notes.md`, `archive/` or a links block; only
+   planned files are edited; `create` needs a new name and an existing (or earlier
+   created) parent within the depth limit; `replace` needs its fragment exactly once; the
+   built root stays within 4000 characters. Code then updates the parents' links blocks
+   (other children's lines byte-identical) and rebuilds the root.
+5. **Write**, all or nothing: abort if any planned file, a parent shown with one, or the
+   root changed on disk since it was read (a direct edit). Each changed file is staged as
+   a temporary file and renamed into place; if any step fails, the files already renamed
+   get their old text back and files created by the run are removed. Then the consumed
+   notes are dropped.
 
-A single LLM call with full visibility across all files. Inputs:
-
-- `notes.md` (fresh notes to process)
-- `self.md`, `context.md`, `user.md` (read-only context for deduplication)
-
-Outputs (only files that actually changed):
-
-- `context.md` — timestamped new entries; stale entries pruned
-- `user.md` — stable facts and patterns promoted from notes
-- `self.md` — updated if notes contain clear behavioral feedback from the user
-
-Cross-file deduplication is mandatory: if something is written to `self.md`, it is
-removed from `user.md` and `context.md`. If written to `user.md`, it is removed from
-`context.md`. The same fact never lives in two files.
-
-The LLM is explicitly instructed to omit any file tag if that file needs no change.
-Output tokens cost money; silence is the correct response when nothing has changed.
-
-Skipped entirely if `notes.md` is empty. Notes are cleared after the pass.
+Any failed check or unparseable answer writes nothing and keeps the notes. A failed
+attempt is retried once at once (at most four calls a night); if the retry fails too, the
+job logs it and the notes wait for the next run. The user is never alerted.
 
 ---
 
 ## The `note` tool
 
-The single write mechanism during a conversation.
-If a fact, preference, correction, pattern, or operational detail might be useful to
-remember next time, it gets noted.
+The single write mechanism during a conversation. If a fact, preference, correction,
+pattern, or operational detail might be useful to remember next time, it gets noted. The
+agent edits a memory file directly only when the user explicitly asks for something to be
+saved at once; the dream tolerates such edits.
 
-Explicit prohibition: credentials, passwords, tokens, API keys, or anything resembling
-a secret must never be recorded — even if the user mentions them directly.
+Explicit prohibition: credentials, passwords, tokens, API keys, or anything resembling a
+secret must never be recorded — even if the user mentions them directly.
 
-Notes are raw capture. Consolidation decides where they end up, not the agent mid-session.
+Notes are raw capture. The dream decides where they end up, not the agent mid-session.
 
 ---
 
 ## LLM constraints and how they shape this design
 
 **Context window is finite.**
-All files must stay small enough to inject into every conversation without crowding out
-the conversation itself. File budgets (300w context, 600w user) and aggressive pruning
-enforce this. A concise file is more valuable than an exhaustive one.
+Only the root goes into every conversation, capped at 4000 characters; the agent reads
+the other files when it needs them, and the dream splits a file that grows too big. A
+concise file is more valuable than an exhaustive one.
 
 **LLMs do not learn between sessions.**
 Nothing persists unless written to disk. Every observation not written is permanently
 lost. The write mechanisms are load-bearing in a way human memory is not.
 
 **LLMs are prone to sycophancy and recency bias.**
-The consolidation prompts enforce cross-session consistency: patterns must be observed
-across multiple sessions, not from a single data point. `user.md` changes slowly.
+The dream records only what the notes state, and prefers small edits to rewrites, so
+memory changes slowly.
 
 **LLMs confabulate.**
-The agent should write only what it has actually observed. Consolidation prompts enforce
+The agent should write only what it has actually observed. The dream's prompt enforces
 this — speculation has no place in these files.
 
 **LLMs have no sense of elapsed time.**
