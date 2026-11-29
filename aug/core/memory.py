@@ -397,6 +397,12 @@ class MemoryTree:
             else:
                 self._set_summary(op.file, op.text)
             self.touched.add(op.file)
+        # Ops may assemble a marker out of pieces no single op holds.
+        for name in self.touched - {ROOT}:
+            before = split_links(self.raw.get(name, ""))[0]
+            for marker in (LINKS_OPEN, LINKS_CLOSE):
+                if self.bodies[name].count(marker) > before.count(marker):
+                    raise DreamError(f"the ops on {name} write a links block marker")
 
     # -- writing -----------------------------------------------------------------
 
@@ -407,12 +413,13 @@ class MemoryTree:
             text = join_links(self.bodies[name], self.links[name])
             if text != self.raw.get(name):
                 out[name] = text
-        if ROOT in self.touched:
-            root = build_root(self._rules, self.links[ROOT])
-            if len(root.strip()) > MEMORY_INDEX_MAX_CHARS:
-                raise DreamError(f"{ROOT} would be {len(root)} characters")
-            if root != self.raw.get(ROOT):
-                out[ROOT] = root
+        # The root is checked even when no op changed it: a hand-edited root may
+        # already be too long.  It is written only when something changed it.
+        root = build_root(self._rules, self.links[ROOT])
+        if len(root.strip()) > MEMORY_INDEX_MAX_CHARS:
+            raise DreamError(f"{ROOT} would be {len(root)} characters")
+        if ROOT in self.touched and root != self.raw.get(ROOT):
+            out[ROOT] = root
         return out
 
     def commit(self, watched: set[str], consumed_notes: str) -> list[str]:

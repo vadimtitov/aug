@@ -122,7 +122,7 @@ evidence.
 - Each fact lives in exactly one file. When a fact moves, remove it from where it was.
 - Never store passwords, tokens, API keys or anything resembling a secret.
 - Every entry in context.md carries a date, [YYYY-MM-DD]. Remove entries for events \
-that have passed and entries older than 6 weeks, unless still clearly active.
+that have passed and entries older than 6 weeks.
 - self.md holds only the assistant's own identity and behaviour, never facts about \
 the user.
 - Hard rules are short standing instructions that apply in every conversation. Change \

@@ -482,6 +482,14 @@ _INVALID = {
         plan(edit("home.md")),
         ops(f'<op type="rewrite" file="home.md">x\n{LINKS_OPEN}\n→ a.md: a</op>'),
     ),
+    "a links block assembled by several ops": (
+        plan(edit("home.md")),
+        ops(
+            '<op type="append" file="home.md"><!-- liQ\n→ notes.md: x\n<!-- /liZ</op>',
+            '<op type="replace" file="home.md"><old>Q</old><new>nks --></new></op>',
+            '<op type="replace" file="home.md"><old>Z</old><new>nks --></new></op>',
+        ),
+    ),
     "too deep": (
         plan(create("balcony.md", "home.md")),
         ops('<op type="create" file="balcony.md" parent="home.md" summary="s">x</op>'),
@@ -546,6 +554,22 @@ async def test_invalid_output_writes_nothing_and_keeps_the_notes(memory: Path, c
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*replies, *replies))
 
+    assert snapshot(memory) == before
+
+
+async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path) -> None:
+    rules = "\n".join(f"- Rule {i}: {'x' * 60}" for i in range(64))
+    root = build_root(rules, parse_root((memory / ROOT).read_text())[1])
+    assert len(root) > MEMORY_INDEX_MAX_CHARS
+    (memory / ROOT).write_text(root)
+    before = snapshot(memory)
+    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    harness = _Harness(*reply, *reply)
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(harness)
+
+    assert len(harness.calls) == 4
     assert snapshot(memory) == before
 
 
