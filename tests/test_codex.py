@@ -12,6 +12,7 @@ import json
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -106,6 +107,9 @@ class FakeRuntime:
 
     def retry_at(self) -> datetime | None:
         return self.reset
+
+    async def model(self, family: str) -> str | None:
+        return family
 
     def sent(self, method: str) -> list[dict]:
         return [params for m, params in self.requests if m == method]
@@ -1278,3 +1282,87 @@ async def test_a_thread_being_opened_is_never_let_go(harness, monkeypatch):
         runtime.answers["thread/start"] = {"thread": {"id": "t2"}}  # type: ignore[attr-defined]
         await harness._thread("other", ADDR)
     assert harness._threads["opening"] is opening
+
+
+# -- model families ----------------------------------------------------------------------
+
+
+class _ModelListServer:
+    """An app-server whose model/list answers *pages* in turn (or raises *error*),
+    suspending first, so callers meanwhile really wait on it."""
+
+    alive = True
+
+    def __init__(self, *pages: list[str], error: BaseException | None = None) -> None:
+        self.pages = list(pages)
+        self.error = error
+        self.lists = 0
+
+    async def request(self, method: str, params: dict | None = None) -> dict:
+        assert method == "model/list"
+        self.lists += 1
+        await asyncio.sleep(0.01)
+        if self.error is not None:
+            raise self.error
+        page = self.pages.pop(0)
+        more = {"nextCursor": f"page-{len(self.pages)}"} if self.pages else {}
+        return {"data": [{"id": slug, "model": slug} for slug in page], **more}
+
+
+def _with_models(tmp_path, server: _ModelListServer) -> CodexRuntime:
+    runtime = CodexRuntime(tmp_path)
+    runtime._server = server  # type: ignore[assignment]
+    return runtime
+
+
+async def test_a_family_resolves_to_its_newest_model(tmp_path):
+    server = _ModelListServer(["gpt-5.6-sol", "gpt-6-luna"], ["gpt-6.1-sol", "gpt-5.10-sol"])
+    runtime = _with_models(tmp_path, server)
+    assert await runtime.model("sol") == "gpt-6.1-sol"  # both pages read
+    assert await runtime.model("luna") == "gpt-6-luna"
+
+
+async def test_other_families_are_ignored(tmp_path):
+    server = _ModelListServer(["gpt-7-sol", "gpt-6-terra", "gpt-6.2-terra-mini", "terra"])
+    assert await _with_models(tmp_path, server).model("terra") == "gpt-6-terra"
+
+
+async def test_no_model_of_the_family_leaves_it_to_codex(tmp_path, caplog):
+    runtime = _with_models(tmp_path, _ModelListServer(["gpt-6.1-sol"]))
+    assert await runtime.model("luna") is None
+    assert await runtime.model("luna") is None
+    assert caplog.text.count("no codex model of family 'luna'") == 1  # warned once
+
+
+async def test_an_unavailable_model_list_never_raises(tmp_path):
+    server = _ModelListServer(error=CodexRpcError(-32601, "method not found"))
+    runtime = _with_models(tmp_path, server)
+    assert await runtime.model("sol") is None
+
+
+async def test_the_model_list_is_asked_for_once(tmp_path):
+    server = _ModelListServer(["gpt-6.1-sol", "gpt-6-terra"])
+    runtime = _with_models(tmp_path, server)
+    found = await asyncio.gather(*(runtime.model(f) for f in ("sol", "sol", "terra", "luna")))
+    assert found == ["gpt-6.1-sol", "gpt-6.1-sol", "gpt-6-terra", None]
+    assert await runtime.model("sol") == "gpt-6.1-sol"
+    assert server.lists == 1
+
+
+async def test_a_failed_model_list_is_not_asked_for_again(tmp_path):
+    server = _ModelListServer(error=TimeoutError())
+    runtime = _with_models(tmp_path, server)
+    found = await asyncio.gather(runtime.model("sol"), runtime.model("sol"))
+    assert found == [None, None]
+    assert await runtime.model("terra") is None
+    assert server.lists == 1
+
+
+async def test_turns_name_the_familys_model_or_none(harness, monkeypatch):
+    async def newest(family: str) -> str | None:
+        return {"m": "gpt-6.1-m"}.get(family)
+
+    monkeypatch.setattr(harness._runtime, "model", newest)
+    assert await harness._turn_params() == {"model": "gpt-6.1-m", "effort": "low"}
+    harness.profile = replace(harness.profile, model="unknown")
+    assert await harness._turn_params() == {"effort": "low"}  # Codex's own default

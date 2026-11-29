@@ -87,11 +87,12 @@ _ONESHOT_CONFIG = {
 class CodexProfile:
     """One Codex agent version.
 
-    model / effort: Codex's model and reasoning effort for the profile.
+    model / effort: Codex's model family (``sol``) and reasoning effort for the profile;
+                    the runtime resolves the family to its newest model.
     tools:          AUG's tools, the MCP manager's included.
     always_loaded:  names of *tools* in every request; the rest wait in the ``aug``
                     namespace until Codex looks them up.
-    models:         oneshot()'s model per tier.
+    models:         oneshot()'s model family per tier.
     reflexes:       run on each message before Codex sees it (see Harness.run).
     """
 
@@ -138,6 +139,7 @@ class CodexHarness(Harness):
         try:
             items = await _render(message)
             signed_in = await self._signed_in()
+            turn_params = await self._turn_params()
             thread = await self._thread(context_id, turn.reply_to) if signed_in else None
         except Exception as e:
             yield TurnEnded(
@@ -154,7 +156,7 @@ class CodexHarness(Harness):
             yield TurnEnded(cancelled=True, unconsumed=self._take_early(context_id))
             return
         ctx = ToolContext(context_id=context_id, turn=turn, stopped=stopped, _oneshot=self.oneshot)
-        async with aclosing(await thread.start(items, ctx, self._turn_params())) as events:
+        async with aclosing(await thread.start(items, ctx, turn_params)) as events:
             # Steered in order (one injected meanwhile joins the queue); one the turn
             # refuses comes back as unconsumed.
             refused: list[Message] = []
@@ -249,7 +251,7 @@ class CodexHarness(Harness):
             except _CODEX_DOWN as e:
                 logger.info("codex usage limits unavailable: %r", e)
         return SessionStatus(
-            model=self.profile.model,
+            model=await self._runtime.model(self.profile.model) or self.profile.model,
             context=context,
             limits=self._runtime.limits,
             background_tasks=thread.background_tasks if thread is not None else 0,
@@ -261,7 +263,7 @@ class CodexHarness(Harness):
         folder = self._runtime.home / "oneshot"
         await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
         params: JsonObject = {
-            "model": self.profile.models.get(tier) or self.profile.model,
+            **await self._model_param(self.profile.models.get(tier) or self.profile.model),
             "cwd": str(folder),
             "ephemeral": True,
             # Nothing it is told can make it write anywhere.
@@ -354,7 +356,7 @@ class CodexHarness(Harness):
         result = await self._runtime.request(
             "thread/start",
             {
-                **self._thread_params(record),
+                **await self._thread_params(record),
                 "dynamicTools": dynamic_tools(self.profile.tools, self.profile.always_loaded),
             },
         )
@@ -370,7 +372,7 @@ class CodexHarness(Harness):
         await self._runtime.unloaded(record.thread_id)
         try:
             await self._runtime.request(
-                "thread/resume", {"threadId": record.thread_id, **self._thread_params(record)}
+                "thread/resume", {"threadId": record.thread_id, **await self._thread_params(record)}
             )
         except CodexRpcError as e:
             if _THREAD_GONE not in e.message:
@@ -401,15 +403,21 @@ class CodexHarness(Harness):
         lock = self._opening.get(thread.context_id)
         return not thread.busy and not (lock is not None and lock.locked())
 
-    def _thread_params(self, record: _Record) -> JsonObject:
+    async def _thread_params(self, record: _Record) -> JsonObject:
         return {
-            "model": self.profile.model,
+            **await self._model_param(self.profile.model),
             "cwd": str(WORKSPACE_DIR),
             "developerInstructions": record.prompt,
         }
 
-    def _turn_params(self) -> JsonObject:
-        return {"model": self.profile.model, "effort": self.profile.effort}
+    async def _turn_params(self) -> JsonObject:
+        return {**await self._model_param(self.profile.model), "effort": self.profile.effort}
+
+    async def _model_param(self, family: str) -> JsonObject:
+        """``model``: *family*'s newest model; left out if there is none, so Codex
+        uses its own default."""
+        model = await self._runtime.model(family)
+        return {"model": model} if model else {}
 
     def _take_early(self, context_id: str) -> list[Message]:
         """The messages injected for a turn that never started, to hand back."""
