@@ -10,7 +10,6 @@ from aug.core.memory import (
     _extract,
     _read,
     _write,
-    run_deep_consolidation,
     run_light_consolidation,
 )
 
@@ -187,7 +186,7 @@ async def test_light_consolidation_passes_self_md_to_prompt(tmp_path: Path) -> N
         await run_light_consolidation(harness)
 
     ((prompt, tier, system),) = harness.calls
-    assert tier is ModelTier.FAST
+    assert tier is ModelTier.MEDIUM
     assert system
     assert "Dry wit." in prompt
 
@@ -234,57 +233,6 @@ def test_light_consolidation_prompt_instructs_pruning() -> None:
         "prune" in CONSOLIDATION_LIGHT_PROMPT.lower()
         or "remove" in CONSOLIDATION_LIGHT_PROMPT.lower()
     )
-
-
-# ---------------------------------------------------------------------------
-# Deep consolidation — identity evolution prompts
-# ---------------------------------------------------------------------------
-
-
-def test_deep_reflect_prompt_asks_about_stale_self() -> None:
-    from aug.core.prompts import CONSOLIDATION_DEEP_REFLECT_PROMPT
-
-    prompt_lower = CONSOLIDATION_DEEP_REFLECT_PROMPT.lower()
-    assert "stale" in prompt_lower or "no longer" in prompt_lower
-
-
-def test_deep_reflect_prompt_receives_context() -> None:
-    from aug.core.prompts import CONSOLIDATION_DEEP_REFLECT_PROMPT
-
-    assert "{context}" in CONSOLIDATION_DEEP_REFLECT_PROMPT
-
-
-def test_deep_update_prompt_lowered_self_threshold() -> None:
-    from aug.core.prompts import CONSOLIDATION_DEEP_UPDATE_PROMPT
-
-    prompt_lower = CONSOLIDATION_DEEP_UPDATE_PROMPT.lower()
-    # Should mention refinement, not just major shifts
-    assert "refin" in prompt_lower or "partially" in prompt_lower
-
-
-@pytest.mark.asyncio
-async def test_deep_consolidation_writes_self_md_when_tag_present(tmp_path: Path) -> None:
-    (tmp_path / "self.md").write_text("I am AUG.")
-    (tmp_path / "user.md").write_text("Name: V")
-    (tmp_path / "context.md").write_text("## Present\nworking")
-    (tmp_path / "reflections.md").write_text("")
-    (tmp_path / "notes.md").write_text("")
-
-    reflect_response = "Some reflection."
-    update_response = "<self>Updated identity.</self><new_reflection>ref</new_reflection>"
-
-    harness = _Harness(reflect_response, update_response)
-    with patch("aug.core.memory.MEMORY_DIR", tmp_path):
-        await run_deep_consolidation(harness)
-
-    assert "Updated identity." in (tmp_path / "self.md").read_text()
-    assert "Some reflection." in harness.calls[1][0]  # the update sees the reflection
-    assert [tier for _, tier, _ in harness.calls] == [ModelTier.FAST, ModelTier.FAST]
-
-
-# ---------------------------------------------------------------------------
-# run_deep_consolidation
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio

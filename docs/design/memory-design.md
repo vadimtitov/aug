@@ -44,10 +44,9 @@ What goes in it:
 
 What does not go here: operational rules, user facts, preferences. Those belong in `user.md`.
 
-How it's updated: by both light consolidation (when the user gives clear behavioral
-feedback — "be more concise", "less formal") and deep consolidation (when reflection
-surfaces something that has genuinely shifted). The threshold is meaningful refinement,
-not revolution. Small but genuine updates are welcome.
+How it's updated: by consolidation, when the user gives clear behavioral feedback ("be
+more concise", "less formal"). The threshold is meaningful refinement, not revolution.
+Small but genuine updates are welcome.
 
 ---
 
@@ -65,9 +64,8 @@ What goes in it:
 What does not go here: anything with an expiry date. If it's time-sensitive or currently
 active, it belongs in `context.md`.
 
-How it's updated: nightly by light consolidation, and weekly by deep consolidation.
-Each pass enforces a ~600 word budget — over-budget files must shed stale or redundant
-entries to make room for new ones.
+How it's updated: nightly by consolidation. Each pass enforces a ~600 word budget —
+over-budget files must shed stale or redundant entries to make room for new ones.
 
 ---
 
@@ -111,20 +109,12 @@ Capped at 100 lines (ring buffer — oldest entries dropped when full).
 
 ---
 
-### `reflections.md` — Deep consolidation diary
-
-Written by deep consolidation only. Never injected into the runtime system prompt. A
-running record of the agent's periodic reflections on the relationship and its own
-identity. Append-only.
-
----
-
 ## Consolidation
 
-Human memory consolidates in stages: fast tagging of salience during experience, slow
-pattern extraction offline. Two consolidation passes mirror this. Both are jobs
-(`aug/core/jobs.py`) on the `v13_kimi` profile, calling its `oneshot()` at the FAST tier;
-a run missed while AUG was down happens at the next startup.
+Human memory consolidates in stages: fast tagging of salience during experience (notes),
+pattern extraction offline (the dream). Consolidation is a job (`aug/core/jobs.py`) on
+`NEW_CONVERSATION_PROFILE`, calling its `oneshot()` at the MEDIUM tier; a run missed while
+AUG was down happens at the next startup.
 
 ### Light consolidation — nightly at 03:00 UTC
 
@@ -147,27 +137,6 @@ The LLM is explicitly instructed to omit any file tag if that file needs no chan
 Output tokens cost money; silence is the correct response when nothing has changed.
 
 Skipped entirely if `notes.md` is empty. Notes are cleared after the pass.
-
-### Deep consolidation — weekly on Sunday at 04:00 UTC
-
-A two-stage process. More reflective, more philosophical. Scope: the full picture across
-time.
-
-**Stage 1 — Reflect freely**
-
-The LLM reads all files plus `reflections.md` (the diary of past reflections) and writes
-a free reflection. No updates yet — just genuine thinking. Questions asked:
-
-- What has shifted about this person or the relationship?
-- What has solidified into patterns?
-- What in `self.md` feels stale, overstated, or no longer quite right?
-- Has something in the relationship moved that belongs in `self.md`?
-
-**Stage 2 — Update**
-
-Given the reflection, the LLM decides what to update across `self.md`, `user.md`, and
-`context.md`. Same cross-file deduplication rules and omit-on-no-change contract as light
-consolidation. Also appends the reflection to `reflections.md`.
 
 ---
 

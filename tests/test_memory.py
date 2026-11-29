@@ -14,8 +14,8 @@ def test_init_creates_files(tmp_path: Path) -> None:
     assert (memory_dir / "self.md").exists()
     assert (memory_dir / "user.md").exists()
     assert (memory_dir / "context.md").exists()
-    assert (memory_dir / "reflections.md").exists()
     assert (memory_dir / "notes.md").exists()
+    assert not (memory_dir / "reflections.md").exists()  # the deep dream is gone
 
 
 def test_init_does_not_create_memory_md(tmp_path: Path) -> None:

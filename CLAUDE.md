@@ -22,7 +22,7 @@ aug/
 │   │   ├── prompts.py          ← Every LLM-facing string; build_session_prompt() assembles a session's system prompt
 │   │   ├── workspace.py        ← Workspace layout + startup migration; session_prompt() reads it into a prompt
 │   │   ├── workspace_template/ ← AGENTS.md a fresh install starts with
-│   │   ├── memory.py           ← Memory file init, append_note(), light + deep consolidation (the dream)
+│   │   ├── memory.py           ← Memory file init, append_note(), nightly consolidation (the dream)
 │   │   ├── jobs.py             ← Background jobs: JOBS (which job, when, on which profile) + job_runner
 │   │   ├── registry.py         ← Profiles (v13_kimi, v13_glm, v14_claude_code, v14_codex…) + get_harness(); moves chats off deleted versions
 │   │   ├── harness/            ← Harness ABC + types (Message, TurnContext, TurnEnded…), ToolContext,
