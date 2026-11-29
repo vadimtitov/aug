@@ -2,8 +2,9 @@
 
     workspace/AGENTS.md          persona and approach; edited by the user (or the agent
                                  when asked), never by the dream
-    workspace/memory/            long-term memory, written only by the dream
-    workspace/memory/MEMORY.md   the index: one line per memory file
+    workspace/memory/            long-term memory, a tree of files the dream writes
+    workspace/memory/MEMORY.md   the root: hard rules and links to the hub files
+    workspace/memory/archive/    retired memory files, outside the tree
     workspace/skills/<name>/     agentskills.io skills
     workspace/files/             inbox and outbox (aug.utils.storage)
 
@@ -13,14 +14,30 @@ overwrites anything, so running it again changes nothing; the old folders are le
 where they are.  Each item is written to a temporary name and renamed into place, so a
 copy cut short (a full disk) is retried on the next boot rather than kept half-done, and
 one item that fails is logged and skipped rather than stopping the boot.
+
+Memory from before the tree (a flat MEMORY.md index) becomes a tree once: every
+top-level file but notes.md becomes a hub under a new root, keeping its line from the
+old index as its summary, and the old index itself is kept in ``archive/``.  The
+reflection files of the retired weekly dream move to ``archive/``.  Neither step ever
+overwrites a file.
 """
 
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 
-from aug.core.memory import cap_memory_index, init_memory_files
+from aug.core.memory import (
+    ARCHIVE,
+    NOTES,
+    Link,
+    build_root,
+    cap_memory_index,
+    excerpt,
+    init_memory_files,
+    is_tree_root,
+)
 from aug.core.prompts import MEMORY_INDEX_DESCRIPTIONS, build_session_prompt
 from aug.utils.data import AGENTS_MD, DATA_DIR, MEMORY_DIR, MEMORY_INDEX, SKILLS_DIR, WORKSPACE_DIR
 from aug.utils.skills import load_skills
@@ -34,6 +51,11 @@ _LEGACY_SKILLS_DIR = DATA_DIR / "skills"
 # The template's persona is everything above this heading; a migrated install keeps
 # its own persona (the old self.md) in its place.
 _PERSONA_END = "\n## "
+# Files of the retired weekly dream, moved to archive/.
+_REFLECTIONS = re.compile(r"reflections(-archive-.*)?\.md")
+# A line of the flat index: "- user.md: who the user is".
+_INDEX_LINE = re.compile(r"\s*[-*]\s*`?([^\s:`]+\.md)`?\s*(?::\s*(.*))?")
+_OLD_INDEX_ARCHIVED = "index-before-tree.md"
 
 
 def init_workspace() -> None:
@@ -45,8 +67,8 @@ def init_workspace() -> None:
     if not AGENTS_MD.exists():
         _write_new(AGENTS_MD, _initial_agents_md())
     init_memory_files()
-    if not MEMORY_INDEX.exists():
-        _write_new(MEMORY_INDEX, initial_memory_index())
+    _archive_reflections()
+    _migrate_memory_tree()
 
 
 def session_prompt(
@@ -68,17 +90,6 @@ def session_prompt(
     )
 
 
-def initial_memory_index() -> str:
-    """A MEMORY.md for the files in memory/ now, until the dream writes its own."""
-    lines = []
-    for path in sorted(MEMORY_DIR.glob("*.md")):
-        if path == MEMORY_INDEX:
-            continue
-        description = MEMORY_INDEX_DESCRIPTIONS.get(path.name)
-        lines.append(f"- {path.name}: {description}" if description else f"- {path.name}")
-    return "\n".join(lines) + "\n"
-
-
 def _migrate_memory() -> None:
     if not _LEGACY_MEMORY_DIR.is_dir():
         return
@@ -88,8 +99,63 @@ def _migrate_memory() -> None:
         if source.name.casefold() == MEMORY_INDEX.name.casefold():
             continue
         target = MEMORY_DIR / source.name
-        if not target.exists():
+        # A file the tree migration archived is not copied back in.
+        if not target.exists() and not (MEMORY_DIR / ARCHIVE / source.name).exists():
             _copy_into_place(source, target)
+
+
+def _archive_reflections() -> None:
+    for path in sorted(MEMORY_DIR.glob("*.md")):
+        if _REFLECTIONS.fullmatch(path.name):
+            target = _free_archive_path(path.name)
+            try:
+                os.rename(path, target)
+                logger.info("workspace: archived %s as %s", path.name, target.name)
+            except OSError:
+                logger.exception("workspace: could not archive %s", path)
+
+
+def _migrate_memory_tree() -> None:
+    """Turn a flat MEMORY.md index (or none) into the root of a memory tree, once."""
+    old = _read(MEMORY_INDEX)
+    if is_tree_root(old):
+        return
+    summaries = {}
+    for line in old.splitlines():
+        if m := _INDEX_LINE.fullmatch(line):
+            summaries.setdefault(m.group(1), (m.group(2) or "").strip())
+    on_disk = sorted(
+        p.name
+        for p in MEMORY_DIR.glob("*.md")
+        if p.is_file() and p != MEMORY_INDEX and p.name != NOTES and not p.name.startswith(".")
+    )
+    hubs = [name for name in summaries if name in on_disk]
+    hubs += [name for name in on_disk if name not in summaries]
+    links = [
+        Link.to(
+            name,
+            summaries.get(name)
+            or MEMORY_INDEX_DESCRIPTIONS.get(name)
+            or excerpt(_read(MEMORY_DIR / name)),
+        )
+        for name in hubs
+    ]
+    try:
+        if old:
+            _write_new(_free_archive_path(_OLD_INDEX_ARCHIVED), MEMORY_INDEX.read_text())
+        _write_new(MEMORY_INDEX, build_root("", links))
+    except OSError:
+        logger.exception("workspace: could not build the memory tree, will retry on the next start")
+
+
+def _free_archive_path(name: str) -> Path:
+    """archive/<name>, or archive/<stem>-<n>.md when that is taken: never an existing file."""
+    archive = MEMORY_DIR / ARCHIVE
+    archive.mkdir(parents=True, exist_ok=True)
+    target, stem, n = archive / name, Path(name).stem, 1
+    while target.exists():
+        target, n = archive / f"{stem}-{n}.md", n + 1
+    return target
 
 
 def _migrate_skills() -> None:

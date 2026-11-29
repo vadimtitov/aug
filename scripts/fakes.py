@@ -45,12 +45,14 @@ app = FastAPI()
 
 _BOT_USER = {"id": 999000, "is_bot": True, "first_name": "AUG", "username": "aug_fake_bot"}
 _SUMMARY = "Summary of the conversation so far (fake)."
-# What the dream (memory consolidation, a call without tools) gets back; {kind} is
-# "light" or "deep", so a light run after the deep one at boot still changes the files.
+# What the dream (memory consolidation, calls without tools) gets back, to both its
+# plan call and its edit call: each reads only its own block.  {kind} is "light" or
+# "deep", so a light run after the deep one at boot still changes the files.
 _DREAM = (
-    "<user>The tester sends scripted messages ({kind}).</user>"
-    "<memory_index>- user.md: the tester and their scripted messages ({kind})\n"
-    "- context.md: what is going on now</memory_index>"
+    '<plan><edit file="user.md"/></plan>'
+    '<ops><op type="rewrite" file="user.md">The tester sends scripted messages ({kind}).</op>'
+    '<op type="summary" file="user.md">the tester and their scripted messages ({kind})</op>'
+    "</ops>"
 )
 _FILE_HINT = re.compile(r"\[(?:Image|File) from user: [^\]]*\]")
 

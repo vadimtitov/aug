@@ -1,106 +1,108 @@
-"""Memory file management and consolidation (the dream).
+"""Long-term memory: a tree of markdown files, the notes, and the nightly dream.
 
 Files, in workspace/memory/ (the dream writes nothing outside it):
-  MEMORY.md      — The index: one line per file.  A snapshot goes into each session's
-                   prompt; the agent reads the files themselves when it needs them.
-  self.md        — AUG's own sense of itself, as it evolves.  The persona the agent runs
-                   with is AGENTS.md, which the dream never touches.
-  user.md        — Who the user is: profile, preferences, behavioural rules, env facts.
-  context.md     — Volatile: Present / Upcoming / Recent with dated entries.
-  notes.md       — Ring buffer of raw notes. Cleared after each consolidation.
+  MEMORY.md   — The root.  A ``## Hard rules`` section, then a links block naming the
+                hubs.  It goes into every session's prompt, capped at
+                MEMORY_INDEX_MAX_CHARS.
+  user.md, context.md, self.md, …
+              — Hubs, linked from the root.  A hub may link leaves; a leaf links nothing
+                (at most MAX_DEPTH levels under the root).
+  notes.md    — Ring buffer of raw notes the agent took (the note tool).  Outside the
+                tree; the dream removes the notes it filed.
+  archive/    — Retired files.  Outside the tree; the dream never reads it.
 
-Consolidation, a nightly job (aug/core/jobs.py) run through a harness's oneshot(),
-folds notes into context.md, user.md and self.md, and may rewrite MEMORY.md.
+A parent ends with its links block, one line per child, written only by code:
+
+    <!-- links -->
+    → home.md: the flat, the landlord, the boiler
+    <!-- /links -->
+
+The dream (``run_light_consolidation``, a nightly job in aug/core/jobs.py) is a fixed
+workflow, not an agent: one MEDIUM ``oneshot`` plans which files the notes touch, a
+second returns small edit ops on those files' bodies (the model never sees a links
+block).  Code validates every op, applies them in order in memory, rebuilds the links
+blocks and the root, and writes every changed file or none of them.  A failed attempt
+writes nothing and keeps the notes; it is retried once.
 """
 
+import html
 import logging
 import os
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aug.core.harness.base import Harness
 from aug.core.harness.types import ModelTier
-from aug.core.prompts import (
-    CONSOLIDATION_LIGHT_PROMPT,
-    CONSOLIDATION_LIGHT_SYSTEM,
-)
-from aug.utils.data import MEMORY_DIR, MEMORY_INDEX
+from aug.core.prompts import DREAM_EDIT_PROMPT, DREAM_PLAN_PROMPT, DREAM_SYSTEM
+from aug.utils.data import MEMORY_DIR
 
 logger = logging.getLogger(__name__)
 
-_NOTES_MAX_LINES = 100
-# MEMORY.md is cut to this many characters, so a long index can't bloat every prompt.
-MEMORY_INDEX_MAX_CHARS = 2000
+ROOT = "MEMORY.md"
+NOTES = "notes.md"
+ARCHIVE = "archive"
+LINKS_OPEN = "<!-- links -->"
+LINKS_CLOSE = "<!-- /links -->"
+HARD_RULES_HEADING = "## Hard rules"
+# The root is cut to this many characters in the session prompt, and the dream never
+# writes a longer one.
+MEMORY_INDEX_MAX_CHARS = 4000
+# Levels under the root: root → hub → leaf.
+MAX_DEPTH = 2
+
+_NOTES_MAX_LINES = 500
+_ATTEMPTS = 2
+# The plan prompt suggests splitting a file past this size.
+_SPLIT_HINT_CHARS = 4000
+_NAME = re.compile(r"[a-z0-9-]+\.md")
+_LINKS_BLOCK = re.compile(
+    rf"(?:^|\n){re.escape(LINKS_OPEN)}\n(.*?){re.escape(LINKS_CLOSE)}\s*\Z", re.DOTALL
+)
+_LINK = re.compile(r"→\s*(\S+?)\s*(?::\s*(.*))?")
+_PLAN_ITEM = re.compile(r"<(edit|create|root_rules)\b([^>]*?)/>")
+_OP_ITEM = re.compile(r"<op\b([^>]*)>(.*?)</op>|<root_rules>(.*?)</root_rules>", re.DOTALL)
+_REPLACE_BODY = re.compile(r"\s*<old>(.*?)</old>\s*<new>(.*?)</new>\s*", re.DOTALL)
+_ATTR = re.compile(r'\s*([a-z_]+)="([^"]*)"')
+_OP_ATTRS = {
+    "create": ({"file", "parent", "summary"}, set()),
+    "replace": ({"file"}, set()),
+    "append": ({"file"}, {"section"}),
+    "rewrite": ({"file"}, set()),
+    "summary": ({"file"}, set()),
+}
+
+
+class DreamError(Exception):
+    """The model's output, or the memory folder, failed a check: nothing was written."""
 
 
 # ---------------------------------------------------------------------------
-# Initialisation
+# Initialisation and notes
 # ---------------------------------------------------------------------------
 
 
 def init_memory_files() -> None:
     """Create memory files with defaults if they don't exist yet."""
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    (MEMORY_DIR / ARCHIVE).mkdir(exist_ok=True)
     _init("self.md", "")
     _init("user.md", _USER_MD)
     _init("context.md", _CONTEXT_MD)
-    _init("notes.md", "")
+    _init(NOTES, "")
 
 
 def append_note(content: str) -> None:
     """Append a timestamped note, dropping oldest entries beyond the cap."""
     now = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    path = MEMORY_DIR / "notes.md"
+    path = MEMORY_DIR / NOTES
     current = path.read_text().strip() if path.exists() else ""
     lines = [line for line in current.splitlines() if line.strip()]
     lines.append(f"[{now}] {content}")
     if len(lines) > _NOTES_MAX_LINES:
         lines = lines[-_NOTES_MAX_LINES:]
     path.write_text("\n".join(lines) + "\n")
-
-
-# ---------------------------------------------------------------------------
-# Consolidation
-# ---------------------------------------------------------------------------
-
-
-async def run_light_consolidation(harness: Harness) -> bool:
-    """Nightly pass: fold notes into context.md, user.md, and optionally self.md.
-
-    Passes all memory files as context so the LLM can make cross-file deduplication
-    decisions in a single call. Returns True if it ran, False if no notes to process.
-    """
-    notes = _read("notes.md")
-    if not notes.strip():
-        logger.info("Light consolidation: no notes, skipping.")
-        return False
-
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    text = await harness.oneshot(
-        CONSOLIDATION_LIGHT_PROMPT.format(
-            notes=notes,
-            self_md=_read("self.md"),
-            context=_read("context.md"),
-            user=_read("user.md"),
-            memory_index=_read(MEMORY_INDEX.name),
-            now=now,
-        ),
-        ModelTier.MEDIUM,
-        system=CONSOLIDATION_LIGHT_SYSTEM,
-    )
-    if updated := _extract("context", text):
-        _write("context.md", updated)
-    if updated := _extract("user", text):
-        _write("user.md", updated)
-    if updated := _extract("self", text):
-        _write("self.md", updated)
-    if updated := _extract("memory_index", text):
-        _write(MEMORY_INDEX.name, cap_memory_index(updated))
-
-    _drop_notes(notes)
-    logger.info("Light consolidation complete.")
-    return True
 
 
 def cap_memory_index(text: str) -> str:
@@ -110,6 +112,432 @@ def cap_memory_index(text: str) -> str:
         return text
     cut = text[:MEMORY_INDEX_MAX_CHARS]
     return cut[: cut.rfind("\n")] if "\n" in cut else cut
+
+
+# ---------------------------------------------------------------------------
+# The tree's file format
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Link:
+    """One line of a links block.  *line* is kept as read, so a line nobody changed is
+    written back byte for byte; *child* is None for a line that names no file."""
+
+    child: str | None
+    summary: str
+    line: str
+
+    @classmethod
+    def to(cls, child: str, summary: str) -> "Link":
+        summary = " ".join(summary.split())
+        return cls(child, summary, f"→ {child}: {summary}" if summary else f"→ {child}")
+
+
+def split_links(text: str) -> tuple[str, list[Link]]:
+    """A file's body and the lines of its links block (none when it has no block)."""
+    m = _LINKS_BLOCK.search(text)
+    if not m:
+        return text.strip(), []
+    links = []
+    for line in m.group(1).splitlines():
+        if not line.strip():
+            continue
+        parsed = _LINK.fullmatch(line.strip())
+        child = parsed.group(1) if parsed else None
+        summary = (parsed.group(2) or "").strip() if parsed else ""
+        links.append(Link(child, summary, line))
+    return text[: m.start()].strip(), links
+
+
+def join_links(body: str, links: list[Link]) -> str:
+    """A file's text: its body, then its links block when it has children."""
+    body = body.strip()
+    if not links:
+        return f"{body}\n" if body else ""
+    block = "\n".join([LINKS_OPEN, *(link.line for link in links), LINKS_CLOSE])
+    return f"{body}\n\n{block}\n" if body else f"{block}\n"
+
+
+def parse_root(text: str) -> tuple[str, list[Link]]:
+    """The root's hard rules and its hub links."""
+    body, links = split_links(text)
+    _, heading, rules = body.partition(HARD_RULES_HEADING)
+    return (rules if heading else body).strip(), links
+
+
+def build_root(rules: str, links: list[Link]) -> str:
+    rules = rules.strip()
+    return join_links(f"{HARD_RULES_HEADING}\n\n{rules}" if rules else HARD_RULES_HEADING, links)
+
+
+def is_tree_root(text: str) -> bool:
+    """True for a root in the tree format, False for the flat index it replaced."""
+    return LINKS_OPEN in text or text.lstrip().startswith(HARD_RULES_HEADING)
+
+
+def excerpt(body: str) -> str:
+    """A summary for a file that has none: its first line, without heading marks."""
+    line = next((x.strip().lstrip("#").strip() for x in body.splitlines() if x.strip()), "")
+    return line[:80]
+
+
+# ---------------------------------------------------------------------------
+# The dream
+# ---------------------------------------------------------------------------
+
+
+async def run_light_consolidation(harness: Harness) -> bool:
+    """The nightly dream: file the notes into the memory tree.
+
+    False when there are no notes (no model call, no write); True when a run wrote its
+    edits.  A failed attempt writes nothing and keeps the notes; it is retried once,
+    and when the retry fails too this raises DreamError, leaving the notes for the
+    next run."""
+    if not _read(NOTES).strip():
+        logger.info("dream: no notes, skipping.")
+        return False
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            written = await _dream(harness)
+        except DreamError as e:
+            logger.warning("dream: attempt %d/%d failed: %s", attempt, _ATTEMPTS, e)
+        except Exception:
+            logger.exception("dream: attempt %d/%d failed", attempt, _ATTEMPTS)
+        else:
+            logger.info("dream: done, wrote %s", ", ".join(written) or "no memory files")
+            return True
+    raise DreamError(f"dream failed {_ATTEMPTS} times; nothing written, notes kept")
+
+
+@dataclass(frozen=True)
+class PlannedCreate:
+    file: str
+    parent: str
+    summary: str
+
+
+@dataclass(frozen=True)
+class Plan:
+    edits: tuple[str, ...] = ()
+    creates: tuple[PlannedCreate, ...] = ()
+    root_rules: bool = False
+
+    @property
+    def files(self) -> set[str]:
+        return {*self.edits, *(c.file for c in self.creates)}
+
+    def is_empty(self) -> bool:
+        return not (self.edits or self.creates or self.root_rules)
+
+    def render(self) -> str:
+        lines = [f'<edit file="{name}"/>' for name in self.edits]
+        lines += [
+            f'<create file="{c.file}" parent="{c.parent}" summary="{html.escape(c.summary)}"/>'
+            for c in self.creates
+        ]
+        if self.root_rules:
+            lines.append("<root_rules/>")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Op:
+    """One edit the model asked for.  *kind* is an op type, or "root_rules"."""
+
+    kind: str
+    file: str
+    text: str = ""
+    old: str = ""
+    parent: str = ""
+    summary: str = ""
+    section: str = ""
+
+
+def parse_plan(text: str) -> Plan:
+    """The plan in the model's answer.  Raises DreamError unless it is exactly one
+    <plan> block holding only plan items."""
+    edits: list[str] = []
+    creates: list[PlannedCreate] = []
+    root_rules = False
+    for kind, attrs in _items(_PLAN_ITEM, _block("plan", text)):
+        values = _attrs(attrs)
+        if kind == "root_rules":
+            _expect(values, set(), kind)
+            root_rules = True
+        elif kind == "edit":
+            _expect(values, {"file"}, kind)
+            edits.append(values["file"])
+        else:
+            _expect(values, {"file", "parent", "summary"}, kind)
+            creates.append(PlannedCreate(values["file"], values["parent"], values["summary"]))
+    return Plan(tuple(dict.fromkeys(edits)), tuple(creates), root_rules)
+
+
+def parse_ops(text: str) -> list[Op]:
+    """The edit ops in the model's answer, in order.  Raises DreamError unless it is
+    exactly one <ops> block holding only well-formed ops."""
+    ops = []
+    for attrs, content, rules in _items(_OP_ITEM, _block("ops", text)):
+        if rules is not None:
+            ops.append(Op("root_rules", ROOT, text=rules.strip()))
+            continue
+        values = _attrs(attrs)
+        kind = values.pop("type", "")
+        if kind not in _OP_ATTRS:
+            raise DreamError(f"unknown op type {kind!r}")
+        required, optional = _OP_ATTRS[kind]
+        _expect(values, required, kind, optional)
+        if kind == "replace":
+            m = _REPLACE_BODY.fullmatch(content)
+            if not m:
+                raise DreamError(f"replace on {values['file']}: needs <old>…</old><new>…</new>")
+            ops.append(Op(kind, values["file"], old=m.group(1).strip(), text=m.group(2).strip()))
+        else:
+            ops.append(Op(kind, text=content.strip(), **values))
+    return ops
+
+
+class MemoryTree:
+    """The memory folder as one dream attempt sees it, read once.  Ops change it in
+    memory; ``commit()`` writes the result."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.raw: dict[str, str] = {}  # every file read, as it was read
+        self.bodies: dict[str, str] = {}
+        self.links: dict[str, list[Link]] = {}
+        self.parent: dict[str, str] = {}
+        self.depth: dict[str, int] = {ROOT: 0}
+        self.touched: set[str] = set()
+        self.created: set[str] = set()
+        self._load()
+
+    # -- reading ----------------------------------------------------------------
+
+    def files(self) -> list[str]:
+        """Every file in the tree, depth first, the root excepted."""
+        order: list[str] = []
+
+        def walk(parent: str) -> None:
+            for link in self.links.get(parent, []):
+                if self.parent.get(link.child or "") == parent:
+                    order.append(link.child)
+                    walk(link.child)
+
+        walk(ROOT)
+        return order
+
+    def render_map(self) -> str:
+        """Every file with its parent, size and summary, for the plan prompt."""
+        lines = []
+        for name in self.files():
+            parent = self.parent[name]
+            indent = "  " * (self.depth[name] - 1)
+            size = len(self.bodies[name])
+            lines.append(f"{indent}- {name} (parent {parent}, {size} chars): {self.summary(name)}")
+        return "\n".join(lines) or "(no files)"
+
+    def summary(self, name: str) -> str:
+        link = self._link(name)
+        return link.summary if link else ""
+
+    def rules(self) -> str:
+        return self._rules
+
+    # -- validation --------------------------------------------------------------
+
+    def check_plan(self, plan: Plan) -> None:
+        for name in plan.edits:
+            self._check_editable(name)
+        planned: set[str] = set()
+        for create in plan.creates:
+            self._check_new(create.file, planned)
+            if create.parent not in self.depth and create.parent not in planned:
+                raise DreamError(f"{create.file}: parent {create.parent} does not exist")
+            planned.add(create.file)
+
+    def apply(self, plan: Plan, ops: list[Op]) -> None:
+        """Apply *ops* in order.  Raises DreamError at the first op that fails a check."""
+        for op in ops:
+            for text in (op.text, op.old, op.summary, op.section):
+                if LINKS_OPEN in text or LINKS_CLOSE in text:
+                    raise DreamError(f"{op.kind} on {op.file}: touches a links block")
+            if op.kind == "root_rules":
+                self._rules = op.text
+                self.touched.add(ROOT)
+                continue
+            if op.file not in plan.files:
+                raise DreamError(f"{op.kind} on {op.file}: the file is not in the plan")
+            if op.kind == "create":
+                self._create(op.file, op.parent, op.summary, op.text)
+                continue
+            self._check_editable(op.file)
+            if op.kind == "replace":
+                self._replace(op.file, op.old, op.text)
+            elif op.kind == "append":
+                self._append(op.file, op.text, op.section)
+            elif op.kind == "rewrite":
+                self.bodies[op.file] = op.text
+            else:
+                self._set_summary(op.file, op.text)
+            self.touched.add(op.file)
+
+    # -- writing -----------------------------------------------------------------
+
+    def changes(self) -> dict[str, str]:
+        """The new text of every file whose text changed."""
+        out = {}
+        for name in sorted(self.touched - {ROOT}):
+            text = join_links(self.bodies[name], self.links[name])
+            if text != self.raw.get(name):
+                out[name] = text
+        if ROOT in self.touched:
+            root = build_root(self._rules, self.links[ROOT])
+            if len(root.strip()) > MEMORY_INDEX_MAX_CHARS:
+                raise DreamError(f"{ROOT} would be {len(root)} characters")
+            if root != self.raw.get(ROOT):
+                out[ROOT] = root
+        return out
+
+    def commit(self, watched: set[str], consumed_notes: str) -> list[str]:
+        """Write every changed file, or none: then drop *consumed_notes* from notes.md.
+
+        Aborts when any written or *watched* file changed on disk since it was read.
+        Each file is staged under a temporary name, then renamed into place; when any
+        step fails, the files already renamed get their old text back (a file this run
+        created is removed) and notes.md is left as it was.  Returns the names written."""
+        writes = self.changes()
+        for name in sorted(watched | set(writes)):
+            if _read_raw(self.folder / name) != self.raw.get(name):
+                raise DreamError(f"{name} changed on disk during the run")
+        staged: dict[str, Path] = {}
+        renamed: list[str] = []
+        try:
+            for name, text in writes.items():
+                staged[name] = self.folder / f".{name}.partial"
+                staged[name].write_bytes(text.encode())
+            for name, partial in staged.items():
+                os.replace(partial, self.folder / name)
+                renamed.append(name)
+            _drop_notes(consumed_notes)
+        except BaseException:
+            for partial in staged.values():
+                partial.unlink(missing_ok=True)
+            for name in renamed:
+                before = self.raw.get(name)
+                if before is None:
+                    (self.folder / name).unlink(missing_ok=True)
+                else:
+                    _write_raw(self.folder / name, before)
+            raise
+        return list(writes)
+
+    # -- private -----------------------------------------------------------------
+
+    def _load(self) -> None:
+        root = _read_raw(self.folder / ROOT)
+        if root is not None:
+            self.raw[ROOT] = root
+        self._rules, self.links[ROOT] = parse_root(root or "")
+        on_disk = sorted(
+            p.name
+            for p in self.folder.glob("*.md")
+            if p.is_file() and p.name not in (ROOT, NOTES) and not p.name.startswith(".")
+        )
+        for name in on_disk:
+            text = _read_raw(self.folder / name) or ""
+            self.raw[name] = text
+            self.bodies[name], self.links[name] = split_links(text)
+        # Follow the links down to MAX_DEPTH; a file linked twice belongs to the first.
+        level = [ROOT]
+        for depth in range(1, MAX_DEPTH + 1):
+            nxt = []
+            for parent in level:
+                for link in self.links[parent]:
+                    if link.child in self.bodies and link.child not in self.parent:
+                        self.parent[link.child] = parent
+                        self.depth[link.child] = depth
+                        nxt.append(link.child)
+            level = nxt
+        # A file nothing links to (a direct edit) is linked from the root.
+        for name in on_disk:
+            if name not in self.parent:
+                self.links[ROOT].append(Link.to(name, excerpt(self.bodies[name])))
+                self.parent[name], self.depth[name] = ROOT, 1
+                self.touched.add(ROOT)
+
+    def _link(self, name: str) -> Link | None:
+        parent = self.parent.get(name)
+        return next((x for x in self.links.get(parent, []) if x.child == name), None)
+
+    def _check_name(self, name: str) -> None:
+        if name in (ROOT, NOTES) or not _NAME.fullmatch(name):
+            raise DreamError(f"{name!r} is not a memory file the dream may write")
+        if (self.folder / name).resolve().parent != self.folder.resolve():
+            raise DreamError(f"{name!r} is outside the memory folder")
+
+    def _check_editable(self, name: str) -> None:
+        self._check_name(name)
+        if name not in self.bodies:
+            raise DreamError(f"{name} does not exist")
+
+    def _check_new(self, name: str, planned: set[str] | None = None) -> None:
+        self._check_name(name)
+        if name in self.bodies or name in (planned or set()) or (self.folder / name).exists():
+            raise DreamError(f"{name} already exists")
+
+    def _create(self, name: str, parent: str, summary: str, text: str) -> None:
+        self._check_new(name)
+        if parent == name:
+            raise DreamError(f"{name} cannot be its own parent")
+        if parent not in self.depth:
+            raise DreamError(f"{name}: parent {parent} does not exist")
+        depth = self.depth[parent] + 1
+        if depth > MAX_DEPTH:
+            raise DreamError(f"{name} under {parent} would be {depth} levels deep")
+        self.bodies[name], self.links[name] = text, []
+        self.parent[name], self.depth[name] = parent, depth
+        self.links[parent].append(Link.to(name, summary))
+        self.created.add(name)
+        self.touched |= {name, parent}
+
+    def _replace(self, name: str, old: str, new: str) -> None:
+        count = self.bodies[name].count(old) if old else 0
+        if count != 1:
+            raise DreamError(f"replace on {name}: the old text occurs {count} times, not once")
+        self.bodies[name] = self.bodies[name].replace(old, new)
+
+    def _append(self, name: str, text: str, section: str) -> None:
+        body = self.bodies[name].rstrip()
+        if not section:
+            self.bodies[name] = f"{body}\n{text}" if body else text
+            return
+        heading = section.strip()
+        level = len(heading) - len(heading.lstrip("#"))
+        lines = body.splitlines()
+        found = [i for i, line in enumerate(lines) if line.strip() == heading]
+        if not level or len(found) != 1:
+            raise DreamError(f"append on {name}: section {heading!r} found {len(found)} times")
+        end = next(
+            (
+                j
+                for j in range(found[0] + 1, len(lines))
+                if re.match(rf"#{{1,{level}}}\s", lines[j])
+            ),
+            len(lines),
+        )
+        head, tail = lines[:end], lines[end:]
+        while head and not head[-1].strip():
+            head.pop()
+        self.bodies[name] = "\n".join([*head, *text.splitlines(), *(["", *tail] if tail else [])])
+
+    def _set_summary(self, name: str, summary: str) -> None:
+        parent = self.parent[name]
+        self.links[parent] = [
+            Link.to(name, summary) if link.child == name else link for link in self.links[parent]
+        ]
+        self.touched.add(parent)
 
 
 # ---------------------------------------------------------------------------
@@ -136,28 +564,125 @@ _CONTEXT_MD = """\
 # ---------------------------------------------------------------------------
 
 
+async def _dream(harness: Harness) -> list[str]:
+    """One attempt: plan, edit, validate, write.  Returns the names written."""
+    notes = _read(NOTES)
+    tree = MemoryTree(MEMORY_DIR)
+    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    answer = await harness.oneshot(
+        DREAM_PLAN_PROMPT.format(
+            now=now,
+            notes=notes,
+            map=tree.render_map(),
+            rules=tree.rules() or "(none)",
+            split_chars=_SPLIT_HINT_CHARS,
+        ),
+        ModelTier.MEDIUM,
+        system=DREAM_SYSTEM,
+    )
+    plan = parse_plan(answer)
+    tree.check_plan(plan)
+    shown = {tree.parent[name] for name in plan.edits} - {ROOT}
+    ops: list[Op] = []
+    if not plan.is_empty():
+        answer = await harness.oneshot(
+            DREAM_EDIT_PROMPT.format(
+                now=now,
+                notes=notes,
+                plan=plan.render(),
+                rules=tree.rules() or "(none)",
+                files=_render_files(tree, plan.edits, shown),
+                root_max=MEMORY_INDEX_MAX_CHARS,
+            ),
+            ModelTier.MEDIUM,
+            system=DREAM_SYSTEM,
+        )
+        ops = parse_ops(answer)
+    tree.apply(plan, ops)
+    return tree.commit({ROOT, *plan.edits, *shown}, notes)
+
+
+def _render_files(tree: MemoryTree, edits: tuple[str, ...], parents: set[str]) -> str:
+    parts = [
+        f'<file name="{name}" parent="{tree.parent[name]}">\n{tree.bodies[name]}\n</file>'
+        for name in edits
+    ]
+    parts += [
+        f'<file name="{name}" role="parent, for context only">\n{tree.bodies[name]}\n</file>'
+        for name in sorted(parents - set(edits))
+    ]
+    return "\n\n".join(parts) or "(none: only new files)"
+
+
+def _block(tag: str, text: str) -> str:
+    found = re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
+    if len(found) != 1:
+        raise DreamError(f"expected one <{tag}> block, found {len(found)}")
+    return found[0]
+
+
+def _items(pattern: re.Pattern, text: str) -> list[tuple]:
+    """Every match of *pattern* in *text*, which must hold nothing else but whitespace."""
+    items, pos = [], 0
+    for m in pattern.finditer(text):
+        if text[pos : m.start()].strip():
+            raise DreamError(f"unexpected text: {text[pos : m.start()].strip()[:80]!r}")
+        items.append(m.groups())
+        pos = m.end()
+    if text[pos:].strip():
+        raise DreamError(f"unexpected text: {text[pos:].strip()[:80]!r}")
+    return items
+
+
+def _attrs(text: str) -> dict[str, str]:
+    values, pos = {}, 0
+    for m in _ATTR.finditer(text):
+        if m.start() != pos or m.group(1) in values:
+            raise DreamError(f"malformed attributes: {text!r}")
+        values[m.group(1)] = html.unescape(m.group(2))
+        pos = m.end()
+    if text[pos:].strip():
+        raise DreamError(f"malformed attributes: {text!r}")
+    return values
+
+
+def _expect(
+    values: dict[str, str], required: set[str], kind: str, optional: set[str] | None = None
+) -> None:
+    allowed = required | (optional or set())
+    if not required <= values.keys() or not values.keys() <= allowed:
+        raise DreamError(f"{kind}: needs {sorted(required)}, got {sorted(values)}")
+
+
 def _read(name: str) -> str:
     path: Path = MEMORY_DIR / name
     return path.read_text().strip() if path.exists() else ""
 
 
-def _write(name: str, content: str) -> None:
+def _read_raw(path: Path) -> str | None:
+    """*path*'s text exactly as on disk, or None when there is no such file."""
+    try:
+        return path.read_bytes().decode()
+    except FileNotFoundError:
+        return None
+
+
+def _write_raw(path: Path, text: str) -> None:
     """Write through a temporary file, so a session starting meanwhile never reads half."""
-    partial = MEMORY_DIR / f".{name}.partial"
-    partial.write_text(content.strip() + "\n")
-    os.replace(partial, MEMORY_DIR / name)
+    partial = path.with_name(f".{path.name}.partial")
+    try:
+        partial.write_bytes(text.encode())
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
 
 
 def _drop_notes(consumed: str) -> None:
     """Remove the notes a run read, keeping any written while it waited on the model."""
     done = set(consumed.splitlines())
-    kept = [line for line in _read("notes.md").splitlines() if line not in done]
-    _write("notes.md", "\n".join(kept))
-
-
-def _extract(tag: str, text: str) -> str | None:
-    m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
-    return m.group(1).strip() if m else None
+    kept = [line for line in _read(NOTES).splitlines() if line not in done]
+    _write_raw(MEMORY_DIR / NOTES, "\n".join(kept) + "\n" if kept else "")
 
 
 def _init(name: str, default: str) -> None:

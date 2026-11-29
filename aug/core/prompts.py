@@ -28,8 +28,10 @@ You run inside AUG's container. Your workspace, {workspace}, is shared by every 
 and kept across /clear:
 - {agents_md}: your persona and how you work (below). Change it only when the user asks.
 - {memory}: your long-term memory, markdown files rewritten each night from your notes. \
-MEMORY.md (below) says what each file holds; read a file with a shell command when it \
-could help. Only the nightly process writes here: to keep something, use the note tool.
+It is a tree: start at MEMORY.md (below) and follow the links blocks (lines \
+"→ <file>: <what it holds>" at the end of a file) down to the file you need; read a file \
+with a shell command when it could help. Only the nightly process writes here: to keep \
+something, use the note tool.
 - {skills}: your skills, one folder each{skills_note}.
 - {files}/inbox: every file the user sent you. {files}/outbox: a copy of every file you \
 sent.
@@ -51,12 +53,11 @@ SKILLS_INDEX_HEADER = "Available skills — call get_skill(name) to load full in
 # get_skill's first line: paths in a skill's instructions are relative to its folder.
 SKILL_FOLDER_HEADER = "Skill folder: {path}"
 
-# MEMORY.md's line for each file, until the dream writes its own index.
+# A hub's line in a new MEMORY.md, when the old index had none for it.
 MEMORY_INDEX_DESCRIPTIONS = {
     "user.md": "who the user is: profile, preferences, rules, household, systems, accounts",
     "context.md": "what is going on now: current focus, upcoming and recent events, dated",
     "self.md": "how I see myself, as it has evolved",
-    "notes.md": "raw notes not yet folded into the other files",
 }
 
 
@@ -107,88 +108,105 @@ def build_session_prompt(
 # Memory consolidation prompts
 # ---------------------------------------------------------------------------
 
-CONSOLIDATION_LIGHT_SYSTEM = """\
-You are the memory consolidation process for a personal AI assistant called AUG.
-Integrate notes from recent conversations into the persistent memory files.
-Write only what was actually observed — never invent, never infer beyond the evidence.
+# The nightly dream (aug/core/memory.py): a plan call, then an edit call.  The code
+# parses the answers strictly and validates every op before anything is written.
+DREAM_SYSTEM = """\
+You are the nightly memory process of a personal AI assistant. Its long-term memory is \
+a tree of markdown files: MEMORY.md is the root, holding the hard rules and a link to \
+each hub file; a hub may link leaf files; a leaf links nothing. You file the notes the \
+assistant took in recent conversations into this tree as small edits.
+
+Rules:
+- Record only what the notes or the files state. Never invent, never infer beyond the \
+evidence.
+- Each fact lives in exactly one file. When a fact moves, remove it from where it was.
+- Never store passwords, tokens, API keys or anything resembling a secret.
+- Every entry in context.md carries a date, [YYYY-MM-DD]. Remove entries for events \
+that have passed and entries older than 6 weeks, unless still clearly active.
+- self.md holds only the assistant's own identity and behaviour, never facts about \
+the user.
+- Hard rules are short standing instructions that apply in every conversation. Change \
+them only when the notes state such a rule.
+- A note not worth keeping needs no edit.
 """
 
-CONSOLIDATION_LIGHT_PROMPT = """\
+DREAM_PLAN_PROMPT = """\
 Current time: {now}
 
-Notes:
 <notes>
 {notes}
 </notes>
 
-Current files (read-only context — use to avoid duplication):
-<self>
-{self_md}
-</self>
-<context>
-{context}
-</context>
-<user>
-{user}
-</user>
-<memory_index>
-{memory_index}
-</memory_index>
+The tree, one line per file: its parent, its size and what it holds.
+<map>
+{map}
+</map>
 
-Update the files based on the notes. Rules:
+<hard_rules>
+{rules}
+</hard_rules>
 
-context.md rules:
-- All entries must carry an ISO date prefix: [YYYY-MM-DD].
-- Present: one entry describing what the user is focused on right now.
-- Upcoming: dated future events (trips, deadlines, interviews).
-- Recent: notable events from the past few weeks.
-- Prune aggressively: remove any entry whose date is more than 6 weeks ago (unless \
-still clearly active), any entry for an event that has already passed, and any entry \
-that has been absorbed as a permanent rule in user.md or self.md. Do not keep both.
-- Target: under 300 words total.
+Step 1 of 2: the plan. Decide which existing files the notes change, and which new \
+files they need. A new file has a parent: MEMORY.md for a new hub, or a hub for a \
+leaf (a leaf cannot have children). Create a file only for a topic no existing file \
+covers. A file over about {split_chars} characters may be split: plan to edit it and \
+to create its children.
 
-user.md rules:
-- Stable facts only: preferences, rules, household, systems, accounts, behavioural \
-patterns. If it has an expiry date, it belongs in context.md, not here.
-- Do not duplicate anything already in self.md.
-- Target: under 600 words total. If over budget, remove stale or redundant entries.
+Answer with only this block, one line per file, and an empty block when nothing \
+changes:
+<plan>
+<edit file="existing.md"/>
+<create file="new-topic.md" parent="existing.md" summary="one line: what it holds"/>
+<root_rules/>
+</plan>
+<root_rules/> means the hard rules change. File names are lowercase letters, digits \
+and hyphens, ending in .md. MEMORY.md and notes.md are not files you edit or create.
+"""
 
-self.md rules:
-- AUG's own identity, character, voice, and values only. No operational rules, no user facts.
-- Update only if the notes contain clear feedback about how AUG should behave, speak, \
-or present itself (e.g. "be more concise", "be funnier", "less formal").
-- Write in first-person prose.
+DREAM_EDIT_PROMPT = """\
+Current time: {now}
 
-Cross-file deduplication (critical):
-- If you write something to self.md, remove it from user.md and context.md.
-- If you write something to user.md, remove it from context.md if it was there.
-- Never keep the same fact in two files.
+<notes>
+{notes}
+</notes>
 
-MEMORY.md rules:
-- The index of the memory folder, read at the start of every conversation: one line \
-per file, "- <file name>: <what it holds>". Name the topics, people, places and projects \
-in each file, so the reader knows which file to open for a question.
-- Under 2000 characters in total.
-- Return it when a line no longer says what its file holds: after you changed the \
-file, or when the line is only a generic category.
+The plan:
+<plan>
+{plan}
+</plan>
 
-Only return a tag if you are actually changing that file. If a file needs no update, \
-omit its tag entirely — do not repeat its current content back. \
-Output tokens cost real money; silence is correct when nothing has changed.
+<hard_rules>
+{rules}
+</hard_rules>
 
-Return updated files (omit unchanged ones):
-<context>
-[full updated context.md, or omit if unchanged]
-</context>
-<user>
-[full updated user.md, or omit if unchanged]
-</user>
-<self>
-[full updated self.md, or omit if unchanged]
-</self>
-<memory_index>
-[full updated MEMORY.md, or omit if unchanged]
-</memory_index>
+The current text of the planned files, and of their parents for context:
+{files}
+
+Step 2 of 2: the edits. Return only what changes; never repeat text that stays. The \
+ops apply in order, each to the file as the ops before it left it:
+<op type="replace" file="x.md"><old>exact text</old><new>its replacement</new></op>
+  old must occur exactly once in the file.
+<op type="append" file="x.md">text</op>
+  adds text at the end of the file.
+<op type="append" file="x.md" section="## Heading">text</op>
+  adds text at the end of that existing section.
+<op type="create" file="x.md" parent="y.md" summary="one line">text</op>
+  a new file from the plan.
+<op type="rewrite" file="x.md">the whole new text</op>
+  only to split or restructure a file.
+<op type="summary" file="x.md">one line</op>
+  what the file holds, for its line in its parent's links, when that changed.
+<root_rules>the whole new hard rules</root_rules>
+  only when the hard rules change.
+
+Prefer replace and append over rewrite. Edit only files in the plan. Keep summaries to \
+one short line: MEMORY.md, the hard rules and every hub's summary, stays under \
+{root_max} characters.
+
+Answer with only this block:
+<ops>
+...
+</ops>
 """
 
 # ---------------------------------------------------------------------------

@@ -72,7 +72,6 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr("aug.core.workspace._LEGACY_MEMORY_DIR", legacy / "memory")
     monkeypatch.setattr("aug.core.workspace._LEGACY_SKILLS_DIR", legacy / "skills")
     monkeypatch.setattr("aug.core.memory.MEMORY_DIR", paths["MEMORY_DIR"])
-    monkeypatch.setattr("aug.core.memory.MEMORY_INDEX", paths["MEMORY_INDEX"])
     monkeypatch.setattr("aug.core.tools.skills.SKILLS_DIR", paths["SKILLS_DIR"])
     monkeypatch.setattr("aug.utils.skills.SKILLS_DIR", paths["SKILLS_DIR"])
     return root
