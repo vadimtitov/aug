@@ -457,10 +457,15 @@ class MemoryTree:
         if root is not None:
             self.raw[ROOT] = root
         self._rules, self.links[ROOT] = parse_root(root or "")
+        # A symlink is not a memory file: its target may be in archive/ or outside the
+        # folder, so it is neither read nor written.
         on_disk = sorted(
             p.name
             for p in self.folder.glob("*.md")
-            if p.is_file() and p.name not in (ROOT, NOTES) and not p.name.startswith(".")
+            if p.is_file()
+            and not p.is_symlink()
+            and p.name not in (ROOT, NOTES)
+            and not p.name.startswith(".")
         )
         for name in on_disk:
             text = _read_raw(self.folder / name) or ""
@@ -517,7 +522,8 @@ class MemoryTree:
 
     def _check_new(self, name: str, planned: set[str] | None = None) -> None:
         self._check_name(name)
-        if name in self.bodies or name in (planned or set()) or (self.folder / name).exists():
+        taken = name in self.bodies or name in (planned or set())
+        if taken or os.path.lexists(self.folder / name):
             raise DreamError(f"{name} already exists")
 
     def _create(self, name: str, parent: str, summary: str, text: str) -> None:

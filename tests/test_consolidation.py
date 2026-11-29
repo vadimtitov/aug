@@ -662,6 +662,45 @@ async def test_staging_never_writes_through_a_symlink(memory: Path, tmp_path: Pa
     assert body(memory, "home.md").endswith("\nx")
 
 
+async def test_a_symlink_into_the_archive_is_not_a_memory_file(memory: Path) -> None:
+    (memory / "archive" / "retired.md").write_text("an archived secret\n")
+    (memory / "hub.md").symlink_to(memory / "archive" / "retired.md")
+    before = snapshot(memory)
+    harness = _Harness(
+        plan(create("leaf.md", "hub.md")),
+        ops('<op type="create" file="leaf.md" parent="hub.md" summary="s">x</op>'),
+    )
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(harness)
+
+    assert all("an archived secret" not in prompt for prompt, _, _ in harness.calls)
+    assert (memory / "hub.md").is_symlink()
+    assert snapshot(memory) == before
+
+
+async def test_a_symlink_out_of_the_folder_is_never_read_or_written(
+    memory: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("text from outside\n")
+    (memory / "elsewhere.md").symlink_to(outside)
+    harness = _Harness(
+        plan(edit("elsewhere.md")),
+        ops('<op type="append" file="elsewhere.md">x</op>'),
+        plan(create("elsewhere.md", "user.md")),
+        ops('<op type="create" file="elsewhere.md" parent="user.md" summary="s">x</op>'),
+    )
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(harness)
+
+    assert all("text from outside" not in prompt for prompt, _, _ in harness.calls)
+    assert outside.read_text() == "text from outside\n"
+    assert (memory / "elsewhere.md").is_symlink()
+    assert (memory / "notes.md").read_text() == NOTES
+
+
 # ---------------------------------------------------------------------------
 # Parsing and the file format
 # ---------------------------------------------------------------------------
