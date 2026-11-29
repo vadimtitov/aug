@@ -229,11 +229,11 @@ async def test_a_migrated_tree_runs_the_dream(workspace: Path) -> None:
     _old_layout(workspace)
     init_workspace()
     reply = (
-        '<plan><edit file="recipes.md"/></plan>'
-        '<ops><op type="append" file="recipes.md">Waffles.</op></ops>'
+        '<plan><edit file="recipes.md"/></plan>',
+        '<ops><op type="append" file="recipes.md">Waffles.</op></ops>',
     )
 
-    assert await run_light_consolidation(_Dream(reply)) is True
+    assert await run_light_consolidation(_Dream(*reply)) is True
 
     assert (workspace / "memory" / "recipes.md").read_text() == "Pancakes.\nWaffles.\n"
 
@@ -337,13 +337,13 @@ async def test_session_prompt_previews_a_session_not_started_yet(workspace: Path
 
 
 class _Dream:
-    """A harness whose oneshot() always answers *text*."""
+    """A harness whose oneshot() answers *plan* to the plan call and *ops* after it."""
 
-    def __init__(self, text: str) -> None:
-        self.text = text
+    def __init__(self, plan: str, ops: str) -> None:
+        self.plan, self.ops = plan, ops
 
     async def oneshot(self, prompt, tier=None, *, system=""):
-        return self.text
+        return self.plan if "Step 1 of 2" in prompt else self.ops
 
 
 async def test_the_dream_writes_memory_only(workspace: Path) -> None:
@@ -351,12 +351,12 @@ async def test_the_dream_writes_memory_only(workspace: Path) -> None:
     append_note("the user got a bike")
     agents_before = (workspace / "AGENTS.md").read_text()
     reply = (
-        '<plan><edit file="user.md"/></plan>'
+        '<plan><edit file="user.md"/></plan>',
         '<ops><op type="rewrite" file="user.md">Has a bike.</op>'
-        '<op type="summary" file="user.md">who the user is: the bike</op></ops>'
+        '<op type="summary" file="user.md">who the user is: the bike</op></ops>',
     )
 
-    assert await run_light_consolidation(_Dream(reply)) is True
+    assert await run_light_consolidation(_Dream(*reply)) is True
 
     assert (workspace / "memory" / "user.md").read_text() == "Has a bike.\n"
     assert (

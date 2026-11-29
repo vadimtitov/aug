@@ -45,13 +45,12 @@ app = FastAPI()
 
 _BOT_USER = {"id": 999000, "is_bot": True, "first_name": "AUG", "username": "aug_fake_bot"}
 _SUMMARY = "Summary of the conversation so far (fake)."
-# What the dream (memory consolidation, calls without tools) gets back, to both its
-# plan call and its edit call: each reads only its own block.  {kind} is "light" or
-# "deep", so a light run after the deep one at boot still changes the files.
-_DREAM = (
-    '<plan><edit file="user.md"/></plan>'
-    '<ops><op type="rewrite" file="user.md">The tester sends scripted messages ({kind}).</op>'
-    '<op type="summary" file="user.md">the tester and their scripted messages ({kind})</op>'
+# What the dream (memory consolidation, calls without tools) gets back: its plan call
+# (step 1) a plan, its edit call the ops.  Each answer is only its own block.
+_DREAM_PLAN = '<plan><edit file="user.md"/></plan>'
+_DREAM_OPS = (
+    '<ops><op type="rewrite" file="user.md">The tester sends scripted messages.</op>'
+    '<op type="summary" file="user.md">the tester and their scripted messages</op>'
     "</ops>"
 )
 _FILE_HINT = re.compile(r"\[(?:Image|File) from user: [^\]]*\]")
@@ -173,9 +172,11 @@ async def transcriptions() -> dict:
 
 def _untooled_reply(messages: list[dict]) -> str:
     system = next((_text_of(m.get("content")) for m in messages if m.get("role") == "system"), "")
-    if "consolidation process" not in system:
+    if "nightly memory process" not in system:
         return _SUMMARY
-    return _DREAM.format(kind="deep" if "deep consolidation" in system else "light")
+    last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    prompt = _text_of(last.get("content")) if last else ""
+    return _DREAM_PLAN if "Step 1 of 2" in prompt else _DREAM_OPS
 
 
 def _match_script(messages: list[dict]) -> tuple[str | None, int]:

@@ -1,9 +1,11 @@
 """The dream v2: the memory tree, the plan and edit calls, validation and the write."""
 
+import threading
 from pathlib import Path
 
 import pytest
 
+import aug.core.memory as memory_module
 from aug.core.harness.types import ModelTier
 from aug.core.memory import (
     LINKS_OPEN,
@@ -12,7 +14,6 @@ from aug.core.memory import (
     ROOT,
     DreamError,
     Link,
-    MemoryTree,
     build_root,
     join_links,
     parse_ops,
@@ -74,7 +75,7 @@ class _Harness:
 
 
 def plan(*items: str) -> str:
-    return "Here is the plan.\n<plan>\n" + "\n".join(items) + "\n</plan>"
+    return "<plan>\n" + "\n".join(items) + "\n</plan>"
 
 
 def ops(*items: str) -> str:
@@ -102,12 +103,22 @@ def links(folder: Path, name: str) -> list[str]:
 
 
 def assert_tree_is_whole(folder: Path) -> None:
-    """S3: every memory file is reachable from the root, at most MAX_DEPTH down."""
-    tree = MemoryTree(folder)
-    assert not tree.touched, "a file was not linked from anywhere"
+    """S3, read from the links blocks on disk: every memory file is listed by exactly
+    one parent, is reachable from the root, and sits at most MAX_DEPTH down."""
     on_disk = {p.name for p in folder.glob("*.md")} - {ROOT, "notes.md"}
-    assert set(tree.files()) == on_disk
-    assert max(tree.depth.values()) <= MAX_DEPTH
+    listed_by: dict[str, list[str]] = {name: [] for name in on_disk}
+    for parent in [ROOT, *on_disk]:
+        for link in split_links((folder / parent).read_text())[1]:
+            if link.child in listed_by:
+                listed_by[link.child].append(parent)
+    assert all(len(parents) == 1 for parents in listed_by.values()), listed_by
+    depth, level = {ROOT: 0}, [ROOT]
+    while level:
+        level = [c for c, (p,) in listed_by.items() if p in level and c not in depth]
+        for child in level:
+            depth[child] = depth[listed_by[child][0]] + 1
+    assert set(depth) - {ROOT} == on_disk, "a file is not reachable from the root"
+    assert max(depth.values()) <= MAX_DEPTH
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +244,61 @@ async def test_ops_apply_in_order(memory: Path) -> None:
     assert body(memory, "home.md").endswith("Has a bike shed.")
 
 
+async def test_replace_keeps_the_whitespace_it_was_given(memory: Path) -> None:
+    (memory / "home.md").write_text("cat catalog\n")
+    harness = _Harness(
+        plan(edit("home.md")),
+        ops('<op type="replace" file="home.md"><old>cat </old><new>dog and </new></op>'),
+    )
+
+    await run_light_consolidation(harness)
+
+    assert body(memory, "home.md") == "dog and catalog"
+
+
+async def test_a_parent_may_be_planned_after_its_child(memory: Path) -> None:
+    harness = _Harness(
+        plan(create("cat.md", "pets.md"), create("pets.md", ROOT, "pets")),
+        ops(
+            '<op type="create" file="pets.md" parent="MEMORY.md" summary="pets">Pets.</op>',
+            '<op type="create" file="cat.md" parent="pets.md" summary="the cat">Pixel.</op>',
+        ),
+    )
+
+    await run_light_consolidation(harness)
+
+    assert links(memory, "pets.md") == ["→ cat.md: the cat"]
+    assert_tree_is_whole(memory)
+
+
+async def test_a_new_leaf_shows_its_parent_body(memory: Path) -> None:
+    harness = _Harness(
+        plan(create("pets.md", "user.md")),
+        ops('<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>'),
+    )
+
+    await run_light_consolidation(harness)
+
+    edit_prompt = harness.calls[1][0]
+    assert "- Plays chess." in edit_prompt
+    assert LINKS_OPEN not in edit_prompt
+
+
+async def test_a_tree_broken_by_hand_is_whole_after_a_run(memory: Path) -> None:
+    # home.md (a leaf) links a file a third level down, and context.md claims home.md
+    # as a second parent.
+    (memory / "deep.md").write_text("Too deep.\n")
+    (memory / "home.md").write_text(join_links("A flat.", [Link.to("deep.md", "deep")]))
+    (memory / "context.md").write_text(join_links("Now.", [Link.to("home.md", "again")]))
+
+    await run_light_consolidation(_Harness(plan()))
+
+    assert links(memory, "home.md") == []
+    assert links(memory, "context.md") == []
+    assert links(memory, ROOT)[-1] == "→ deep.md: Too deep."
+    assert_tree_is_whole(memory)
+
+
 async def test_a_new_hub_goes_under_the_root(memory: Path) -> None:
     harness = _Harness(
         plan(create("travel.md", ROOT, "trips")),
@@ -300,6 +366,41 @@ async def test_notes_added_during_the_run_survive(memory: Path) -> None:
     )
 
 
+async def test_a_note_identical_to_a_filed_one_survives(memory: Path) -> None:
+    first = NOTES.splitlines()[0]
+
+    def same_note_again(call: int) -> None:
+        if call == 0:
+            with (memory / "notes.md").open("a") as f:
+                f.write(f"{first}\n")
+
+    await run_light_consolidation(_Harness(plan(), during=same_note_again))
+
+    assert (memory / "notes.md").read_text() == f"{first}\n"
+
+
+async def test_a_note_taken_while_the_notes_are_cleaned_up_survives(
+    memory: Path, monkeypatch
+) -> None:
+    real_read = memory_module._read
+    writers: list[threading.Thread] = []
+
+    def read_then_note(name: str) -> str:
+        text = real_read(name)
+        if name == "notes.md" and len(writers) < 1 and memory_module._NOTES_LOCK.locked():
+            writers.append(threading.Thread(target=memory_module.append_note, args=["late"]))
+            writers[0].start()
+            writers[0].join(timeout=0.2)  # blocked on the lock until the cleanup is done
+        return text
+
+    monkeypatch.setattr(memory_module, "_read", read_then_note)
+
+    await run_light_consolidation(_Harness(plan()))
+    writers[0].join()
+
+    assert (memory / "notes.md").read_text().strip().endswith("] late")
+
+
 # ---------------------------------------------------------------------------
 # Retry
 # ---------------------------------------------------------------------------
@@ -354,6 +455,11 @@ async def test_a_model_error_counts_as_a_failed_attempt(memory: Path) -> None:
 _INVALID = {
     "unparseable": ("Sure, I updated the files!", ""),
     "two plan blocks": (plan() + plan(), ""),
+    "text after the plan": (plan() + '<edit file="user.md"/>', ""),
+    "text after the ops": (
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>') + "\nDone!",
+    ),
     "text inside the plan": (plan("edit user.md please"), ""),
     "bad name": (
         plan(create("Bad_Name.md", "user.md")),
@@ -488,8 +594,6 @@ async def test_a_parent_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> N
 async def test_a_failure_partway_through_writing_restores_everything(
     memory: Path, monkeypatch, fail_at: str
 ) -> None:
-    import aug.core.memory as memory_module
-
     real_replace = memory_module.os.replace
 
     def flaky_replace(src, dst):
@@ -513,6 +617,49 @@ async def test_a_failure_partway_through_writing_restores_everything(
         await run_light_consolidation(_Harness(*reply, *reply))
 
     assert snapshot(memory) == before  # context.md and pets.md were renamed, then undone
+
+
+async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, monkeypatch) -> None:
+    real_stage, real_replace = memory_module._stage, memory_module.os.replace
+    disk_full = False
+
+    def stage(folder, name, text):
+        if disk_full:
+            raise OSError(28, "No space left on device")
+        return real_stage(folder, name, text)
+
+    def replace(src, dst):
+        nonlocal disk_full
+        real_replace(src, dst)
+        disk_full = True  # from the first rename on, nothing can be written
+
+    monkeypatch.setattr(memory_module, "_stage", stage)
+    monkeypatch.setattr(memory_module.os, "replace", replace)
+    reply = [
+        plan(edit("context.md"), create("pets.md", "user.md")),
+        ops(
+            '<op type="append" file="context.md">- [2026-11-25] x</op>',
+            '<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>',
+        ),
+    ]
+    before = snapshot(memory)
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(_Harness(*reply, *reply))
+
+    assert snapshot(memory) == before
+
+
+async def test_staging_never_writes_through_a_symlink(memory: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched\n")
+    (memory / ".home.md.partial").symlink_to(outside)
+    harness = _Harness(plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>'))
+
+    await run_light_consolidation(harness)
+
+    assert outside.read_text() == "untouched\n"
+    assert body(memory, "home.md").endswith("\nx")
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +705,7 @@ def test_parse_ops_reads_each_op() -> None:
     parsed = parse_ops(
         ops(
             '<op type="replace" file="a.md"><old>x</old>\n<new>y</new></op>',
+            '<op type="replace" file="a.md"><old>\ncat \n</old><new> dog</new></op>',
             '<op type="append" file="a.md" section="## H">z</op>',
             "<root_rules>r</root_rules>",
         )
@@ -565,6 +713,7 @@ def test_parse_ops_reads_each_op() -> None:
 
     assert [(o.kind, o.file, o.old, o.text, o.section) for o in parsed] == [
         ("replace", "a.md", "x", "y", ""),
+        ("replace", "a.md", "cat ", " dog", ""),
         ("append", "a.md", "", "z", "## H"),
         ("root_rules", ROOT, "", "r", ""),
     ]
@@ -578,6 +727,8 @@ def test_parse_ops_reads_each_op() -> None:
         ops('<op type="replace" file="a.md">x</op>'),
         ops('<op type="create" file="a.md">x</op>'),
         ops('<op type="append" file=a.md>x</op>'),
+        "Here are the ops:\n" + ops(),
+        ops() + '<op type="delete" file="user.md">x</op>',
     ],
 )
 def test_parse_ops_is_strict(answer: str) -> None:

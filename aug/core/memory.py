@@ -29,6 +29,9 @@ import html
 import logging
 import os
 import re
+import tempfile
+import threading
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,7 +66,8 @@ _LINKS_BLOCK = re.compile(
 _LINK = re.compile(r"→\s*(\S+?)\s*(?::\s*(.*))?")
 _PLAN_ITEM = re.compile(r"<(edit|create|root_rules)\b([^>]*?)/>")
 _OP_ITEM = re.compile(r"<op\b([^>]*)>(.*?)</op>|<root_rules>(.*?)</root_rules>", re.DOTALL)
-_REPLACE_BODY = re.compile(r"\s*<old>(.*?)</old>\s*<new>(.*?)</new>\s*", re.DOTALL)
+# old and new are taken exactly as written, but for one line break just inside a tag.
+_REPLACE_BODY = re.compile(r"\s*<old>\n?(.*?)\n?</old>\s*<new>\n?(.*?)\n?</new>\s*", re.DOTALL)
 _ATTR = re.compile(r'\s*([a-z_]+)="([^"]*)"')
 _OP_ATTRS = {
     "create": ({"file", "parent", "summary"}, set()),
@@ -76,6 +80,11 @@ _OP_ATTRS = {
 
 class DreamError(Exception):
     """The model's output, or the memory folder, failed a check: nothing was written."""
+
+
+# notes.md is read and rewritten by the note tool (which may run in a worker thread)
+# and by the dream; one at a time, so neither loses the other's change.
+_NOTES_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -97,12 +106,13 @@ def append_note(content: str) -> None:
     """Append a timestamped note, dropping oldest entries beyond the cap."""
     now = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     path = MEMORY_DIR / NOTES
-    current = path.read_text().strip() if path.exists() else ""
-    lines = [line for line in current.splitlines() if line.strip()]
-    lines.append(f"[{now}] {content}")
-    if len(lines) > _NOTES_MAX_LINES:
-        lines = lines[-_NOTES_MAX_LINES:]
-    path.write_text("\n".join(lines) + "\n")
+    with _NOTES_LOCK:
+        current = path.read_text().strip() if path.exists() else ""
+        lines = [line for line in current.splitlines() if line.strip()]
+        lines.append(f"[{now}] {content}")
+        if len(lines) > _NOTES_MAX_LINES:
+            lines = lines[-_NOTES_MAX_LINES:]
+        path.write_text("\n".join(lines) + "\n")
 
 
 def cap_memory_index(text: str) -> str:
@@ -292,7 +302,7 @@ def parse_ops(text: str) -> list[Op]:
             m = _REPLACE_BODY.fullmatch(content)
             if not m:
                 raise DreamError(f"replace on {values['file']}: needs <old>…</old><new>…</new>")
-            ops.append(Op(kind, values["file"], old=m.group(1).strip(), text=m.group(2).strip()))
+            ops.append(Op(kind, values["file"], old=m.group(1), text=m.group(2)))
         else:
             ops.append(Op(kind, text=content.strip(), **values))
     return ops
@@ -353,9 +363,12 @@ class MemoryTree:
         planned: set[str] = set()
         for create in plan.creates:
             self._check_new(create.file, planned)
+            planned.add(create.file)
+        # A parent may be a file the same plan creates, listed before or after it; the
+        # ops still have to create the parent first.
+        for create in plan.creates:
             if create.parent not in self.depth and create.parent not in planned:
                 raise DreamError(f"{create.file}: parent {create.parent} does not exist")
-            planned.add(create.file)
 
     def apply(self, plan: Plan, ops: list[Op]) -> None:
         """Apply *ops* in order.  Raises DreamError at the first op that fails a check."""
@@ -404,33 +417,37 @@ class MemoryTree:
         """Write every changed file, or none: then drop *consumed_notes* from notes.md.
 
         Aborts when any written or *watched* file changed on disk since it was read.
-        Each file is staged under a temporary name, then renamed into place; when any
-        step fails, the files already renamed get their old text back (a file this run
-        created is removed) and notes.md is left as it was.  Returns the names written."""
+        Before anything is replaced, each file's new text and a backup of its old text
+        are staged under fresh temporary names; then the new texts are renamed into
+        place.  When any step fails, the files already renamed get their backups back by
+        rename, so the restore writes nothing (a file this run created is removed), and
+        notes.md is left as it was.  Returns the names written."""
         writes = self.changes()
         for name in sorted(watched | set(writes)):
             if _read_raw(self.folder / name) != self.raw.get(name):
                 raise DreamError(f"{name} changed on disk during the run")
         staged: dict[str, Path] = {}
+        backups: dict[str, Path] = {}
         renamed: list[str] = []
         try:
             for name, text in writes.items():
-                staged[name] = self.folder / f".{name}.partial"
-                staged[name].write_bytes(text.encode())
+                staged[name] = _stage(self.folder, name, text)
+                if name in self.raw:
+                    backups[name] = _stage(self.folder, name, self.raw[name])
             for name, partial in staged.items():
                 os.replace(partial, self.folder / name)
                 renamed.append(name)
             _drop_notes(consumed_notes)
         except BaseException:
-            for partial in staged.values():
-                partial.unlink(missing_ok=True)
             for name in renamed:
-                before = self.raw.get(name)
-                if before is None:
-                    (self.folder / name).unlink(missing_ok=True)
+                if name in backups:
+                    os.replace(backups.pop(name), self.folder / name)
                 else:
-                    _write_raw(self.folder / name, before)
+                    (self.folder / name).unlink(missing_ok=True)
             raise
+        finally:
+            for partial in [*staged.values(), *backups.values()]:
+                partial.unlink(missing_ok=True)
         return list(writes)
 
     # -- private -----------------------------------------------------------------
@@ -466,6 +483,22 @@ class MemoryTree:
                 self.links[ROOT].append(Link.to(name, excerpt(self.bodies[name])))
                 self.parent[name], self.depth[name] = ROOT, 1
                 self.touched.add(ROOT)
+        # Each file stays listed by its parent only: another line naming it (a second
+        # parent, a cycle, a link past MAX_DEPTH, a repeat) is dropped, so the tree a
+        # run writes has one parent per file.
+        for name, links in self.links.items():
+            seen: set[str] = set()
+            kept = []
+            for link in links:
+                if link.child in self.bodies and (
+                    self.parent.get(link.child) != name or link.child in seen
+                ):
+                    continue
+                seen.add(link.child or "")
+                kept.append(link)
+            if len(kept) != len(links):
+                self.links[name] = kept
+                self.touched.add(name)
 
     def _link(self, name: str) -> Link | None:
         parent = self.parent.get(name)
@@ -582,7 +615,9 @@ async def _dream(harness: Harness) -> list[str]:
     )
     plan = parse_plan(answer)
     tree.check_plan(plan)
-    shown = {tree.parent[name] for name in plan.edits} - {ROOT}
+    shown = {tree.parent[name] for name in plan.edits}
+    shown |= {c.parent for c in plan.creates if c.parent in tree.bodies}
+    shown -= {ROOT}
     ops: list[Op] = []
     if not plan.is_empty():
         answer = await harness.oneshot(
@@ -615,10 +650,11 @@ def _render_files(tree: MemoryTree, edits: tuple[str, ...], parents: set[str]) -
 
 
 def _block(tag: str, text: str) -> str:
-    found = re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.DOTALL)
-    if len(found) != 1:
-        raise DreamError(f"expected one <{tag}> block, found {len(found)}")
-    return found[0]
+    """The inside of the <tag> block that is the whole answer, whitespace aside."""
+    m = re.fullmatch(rf"\s*<{tag}>(.*)</{tag}>\s*", text, re.DOTALL)
+    if not m:
+        raise DreamError(f"the answer is not one <{tag}> block and nothing else")
+    return m.group(1)
 
 
 def _items(pattern: re.Pattern, text: str) -> list[tuple]:
@@ -667,11 +703,25 @@ def _read_raw(path: Path) -> str | None:
         return None
 
 
+def _stage(folder: Path, name: str, text: str) -> Path:
+    """*text* in a new temporary file next to *name*, created exclusively (an existing
+    file or symlink there is never written through)."""
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{name}.", suffix=".partial")
+    path = Path(tmp)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode())
+        path.chmod(0o644)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def _write_raw(path: Path, text: str) -> None:
     """Write through a temporary file, so a session starting meanwhile never reads half."""
-    partial = path.with_name(f".{path.name}.partial")
+    partial = _stage(path.parent, path.name, text)
     try:
-        partial.write_bytes(text.encode())
         os.replace(partial, path)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -679,10 +729,17 @@ def _write_raw(path: Path, text: str) -> None:
 
 
 def _drop_notes(consumed: str) -> None:
-    """Remove the notes a run read, keeping any written while it waited on the model."""
-    done = set(consumed.splitlines())
-    kept = [line for line in _read(NOTES).splitlines() if line not in done]
-    _write_raw(MEMORY_DIR / NOTES, "\n".join(kept) + "\n" if kept else "")
+    """Remove the notes a run read, once each, keeping any written while it waited on
+    the model (an identical note written later included)."""
+    with _NOTES_LOCK:
+        done = Counter(consumed.splitlines())
+        kept = []
+        for line in _read(NOTES).splitlines():
+            if done[line]:
+                done[line] -= 1
+            else:
+                kept.append(line)
+        _write_raw(MEMORY_DIR / NOTES, "\n".join(kept) + "\n" if kept else "")
 
 
 def _init(name: str, default: str) -> None:
