@@ -576,11 +576,24 @@ async def test_a_parent_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> N
             with (memory / "user.md").open("a") as f:
                 f.write("More by hand.\n")
 
+    seen_at_retry: dict[str, bytes] = {}
+
+    def during(call: int) -> None:
+        edit_by_hand(call)
+        if call == 2:  # the retry's plan call: the first attempt has finished
+            seen_at_retry.update(snapshot(memory))
+
     reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    before = snapshot(memory)
+    harness = _Harness(*reply, *reply, during=during)
 
-    # The retry reads the edited parent afresh and succeeds.
-    await run_light_consolidation(_Harness(*reply, *reply, during=edit_by_hand))
+    # The first attempt aborts, writing nothing; the retry reads the edited parent
+    # afresh and succeeds.
+    await run_light_consolidation(harness)
 
+    assert len(harness.calls) == 4
+    assert seen_at_retry.pop("user.md") == before.pop("user.md") + b"More by hand.\n"
+    assert seen_at_retry == before
     assert (memory / "user.md").read_text().endswith("More by hand.\n")
     assert body(memory, "home.md").endswith("\nx")
 
@@ -699,6 +712,57 @@ async def test_a_symlink_out_of_the_folder_is_never_read_or_written(
     assert outside.read_text() == "text from outside\n"
     assert (memory / "elsewhere.md").is_symlink()
     assert (memory / "notes.md").read_text() == NOTES
+
+
+async def test_a_symlinked_root_is_never_read(memory: Path) -> None:
+    (memory / "archive" / "old-root.md").write_text("## Hard rules\n\nAn archived rule.\n")
+    (memory / ROOT).unlink()
+    (memory / ROOT).symlink_to(memory / "archive" / "old-root.md")
+    before = snapshot(memory)
+    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    harness = _Harness(*reply, *reply)
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(harness)
+
+    assert harness.calls == []
+    assert (memory / ROOT).is_symlink()
+    assert snapshot(memory) == before
+
+
+async def test_symlinked_notes_are_never_read(memory: Path) -> None:
+    (memory / "archive" / "old-notes.md").write_text("an archived note\n")
+    (memory / "notes.md").unlink()
+    (memory / "notes.md").symlink_to(memory / "archive" / "old-notes.md")
+    before = snapshot(memory)
+    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    harness = _Harness(*reply, *reply)
+
+    with pytest.raises(DreamError):
+        await run_light_consolidation(harness)
+
+    assert harness.calls == []
+    assert (memory / "notes.md").is_symlink()
+    assert snapshot(memory) == before
+
+
+async def test_a_crlf_links_block_stays_a_links_block(memory: Path) -> None:
+    crlf = "# User\n- Likes tea.\n\n<!-- links -->\n→ home.md: the flat\n" + GARDEN_LINE
+    (memory / "user.md").write_bytes((crlf + "\n<!-- /links -->\n").replace("\n", "\r\n").encode())
+    user_before = (memory / "user.md").read_bytes()
+    harness = _Harness(plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>'))
+
+    await run_light_consolidation(harness)
+
+    assert all(LINKS_OPEN not in prompt for prompt, _, _ in harness.calls)
+    assert "home.md (parent user.md" in harness.calls[0][0]
+    assert (memory / "user.md").read_bytes() == user_before
+    assert [x.child for x in split_links((memory / ROOT).read_text())[1]] == [
+        "user.md",
+        "context.md",
+        "self.md",
+    ]
+    assert body(memory, "home.md").endswith("\nx")
 
 
 # ---------------------------------------------------------------------------

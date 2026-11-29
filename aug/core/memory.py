@@ -61,7 +61,7 @@ _ATTEMPTS = 2
 _SPLIT_HINT_CHARS = 4000
 _NAME = re.compile(r"[a-z0-9-]+\.md")
 _LINKS_BLOCK = re.compile(
-    rf"(?:^|\n){re.escape(LINKS_OPEN)}\n(.*?){re.escape(LINKS_CLOSE)}\s*\Z", re.DOTALL
+    rf"(?:^|\r?\n){re.escape(LINKS_OPEN)}\r?\n(.*?){re.escape(LINKS_CLOSE)}\s*\Z", re.DOTALL
 )
 _LINK = re.compile(r"→\s*(\S+?)\s*(?::\s*(.*))?")
 _PLAN_ITEM = re.compile(r"<(edit|create|root_rules)\b([^>]*?)/>")
@@ -204,6 +204,8 @@ async def run_light_consolidation(harness: Harness) -> bool:
     edits.  A failed attempt writes nothing and keeps the notes; it is retried once,
     and when the retry fails too this raises DreamError, leaving the notes for the
     next run."""
+    if (MEMORY_DIR / NOTES).is_symlink():
+        raise DreamError(f"{NOTES} is a symlink, not a memory file; nothing read")
     if not _read(NOTES).strip():
         logger.info("dream: no notes, skipping.")
         return False
@@ -453,12 +455,15 @@ class MemoryTree:
     # -- private -----------------------------------------------------------------
 
     def _load(self) -> None:
+        # A symlink is not a memory file: its target may be in archive/ or outside the
+        # folder, so it is never read.
+        if (self.folder / ROOT).is_symlink():
+            raise DreamError(f"{ROOT} is a symlink, not a memory file")
         root = _read_raw(self.folder / ROOT)
         if root is not None:
             self.raw[ROOT] = root
         self._rules, self.links[ROOT] = parse_root(root or "")
-        # A symlink is not a memory file: its target may be in archive/ or outside the
-        # folder, so it is neither read nor written.
+        # Nor is a symlinked hub or leaf read or written.
         on_disk = sorted(
             p.name
             for p in self.folder.glob("*.md")
