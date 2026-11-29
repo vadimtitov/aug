@@ -360,16 +360,23 @@ async def test_cancel_stops_the_running_tool() -> None:
 async def test_cancel_does_not_wait_for_a_tool_that_ignores_it(tool_name: str) -> None:
     harness, agent = _harness(_call(tool_name, {"seconds": 2}), AIMessage(content="next turn"))
 
-    async def cancel_soon() -> bool:
-        await asyncio.sleep(0.1)
-        return await harness.cancel("c1")
+    events: list = []
+    cancelled_at = 0.0
 
-    started = time.monotonic()
-    events, _ = await asyncio.wait_for(
-        asyncio.gather(_collect(harness.run(_msg("go"), "c1", TURN)), cancel_soon()), 3
-    )
+    async def cancel_once_the_tool_runs() -> None:
+        # Stop only once the tool is under way: a stop that lands earlier (a slow CI
+        # runner, a GC pause) cuts the turn before the tool and tests nothing here.
+        nonlocal cancelled_at
+        async for event in harness.run(_msg("go"), "c1", TURN):
+            events.append(event)
+            if isinstance(event, ToolStarted):
+                cancelled_at = time.monotonic()
+                assert await harness.cancel("c1") is True
 
-    assert time.monotonic() - started < 1
+    await asyncio.wait_for(cancel_once_the_tool_runs(), 3)
+
+    assert cancelled_at
+    assert time.monotonic() - cancelled_at < 1
     assert events[-1] == TurnEnded(cancelled=True)
     # The cut-off tool call doesn't break the session: the next turn runs normally.
     after = await _collect(harness.run(_msg("again"), "c1", TURN))
