@@ -110,6 +110,7 @@ _ENV_KEEP = (
     "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",
     "CLAUDE_CODE_BG_TASKS_REPORT_RUNNING",
     "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
     "DISABLE_AUTOUPDATER",
 )
 _CLI_ENV = {
@@ -121,12 +122,14 @@ _CLI_ENV = {
     "CLAUDE_CODE_BG_TASKS_REPORT_RUNNING": "0",
     # Wait for every MCP call, so a 30-minute approval wait stays inside its turn.
     "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0",
+    # Memory is AUG's (note, the dream): none of Claude's own.
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     # The CLI's version is pinned with the SDK.
     "DISABLE_AUTOUPDATER": "1",
 }
 # Flag settings: no messages from other Claude sessions (they could carry text between
-# chats).
-_CLI_SETTINGS = {"crossSessionInbound": "refuse"}
+# chats), and no auto-memory (memory is AUG's).
+_CLI_SETTINGS = {"crossSessionInbound": "refuse", "autoMemoryEnabled": False}
 
 
 @dataclass(frozen=True)
@@ -317,6 +320,7 @@ class ClaudeCodeHarness(Harness):
             strict_mcp_config=True,
             permission_mode="dontAsk",
             max_turns=1,
+            settings=json.dumps(_CLI_SETTINGS),
             cwd=str(folder),
             cli_path=str(_CLI_WRAPPER),
             env=await self._env(),
