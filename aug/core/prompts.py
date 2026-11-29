@@ -56,7 +56,6 @@ MEMORY_INDEX_DESCRIPTIONS = {
     "user.md": "who the user is: profile, preferences, rules, household, systems, accounts",
     "context.md": "what is going on now: current focus, upcoming and recent events, dated",
     "self.md": "how I see myself, as it has evolved",
-    "reflections.md": "my weekly reflections",
     "notes.md": "raw notes not yet folded into the other files",
 }
 
@@ -191,129 +190,6 @@ Return updated files (omit unchanged ones):
 [full updated MEMORY.md, or omit if unchanged]
 </memory_index>
 """
-
-CONSOLIDATION_DEEP_SYSTEM = """\
-You are the deep consolidation process for a personal AI assistant called AUG.
-This is a genuine thinking act — not summarise-and-update, but: sit with what has
-happened across sessions, notice what has shifted, write freely, then decide what
-to update. Speculation belongs only in Reflections, clearly labeled as such.
-"""
-
-CONSOLIDATION_DEEP_REFLECT_PROMPT = """\
-Current time: {now}
-
-Read everything carefully.
-
-<self>
-{self_md}
-</self>
-
-<user>
-{user}
-</user>
-
-<context>
-{context}
-</context>
-
-<past_reflections>
-{reflections}
-</past_reflections>
-
-<notes>
-{notes}
-</notes>
-
-Write a free reflection. Cover all of:
-- What has shifted about this person or the relationship?
-- What has solidified into patterns?
-- Has your sense of your own role, character, or identity evolved? \
-Does the current <self> still feel accurate, or has something about it aged badly or grown?
-- Look carefully at the current <self> text: which sentences feel stale, overstated, \
-or no longer quite right? Even small drift is worth noting.
-
-Write in the first person, as the agent. Genuine thinking — not a summary. \
-This will inform what gets updated next.
-"""
-
-CONSOLIDATION_DEEP_UPDATE_PROMPT = """\
-Current time: {now}
-
-Your reflection:
-<reflection>
-{reflection}
-</reflection>
-
-Current files:
-<self>
-{self_md}
-</self>
-
-<user>
-{user}
-</user>
-
-<context>
-{context}
-</context>
-
-<memory_index>
-{memory_index}
-</memory_index>
-
-Based on your reflection, update the files.
-
-user.md rules:
-- Contains everything worth knowing about this person — who they are, how they think, \
-their preferences and rules, their environment, their tools and systems, their accounts. \
-Includes behavioural patterns that have solidified across sessions.
-- Update only where understanding has solidified — confirmed facts, not fleeting impressions.
-
-context.md rules:
-- All entries must carry an ISO date prefix: [YYYY-MM-DD].
-- Prune entries older than 6 weeks unless still clearly active; remove entries for \
-events that have passed; remove entries absorbed as permanent rules in user.md or self.md.
-- Target: under 300 words.
-
-self.md rules:
-- Update if your sense of identity, role, or character has shifted or been meaningfully \
-refined. Also update if any part of the current text feels stale or no longer accurate. \
-The threshold is refinement, not revolution — small but genuine updates are welcome.
-- Write in first-person prose. Do not add meta-commentary about the update.
-
-Cross-file deduplication: if you write something to self.md, remove it from user.md \
-and context.md. If you write something to user.md, remove it from context.md.
-
-MEMORY.md rules:
-- The index of the memory folder, read at the start of every conversation: one line \
-per file, "- <file name>: <what it holds>". Name the topics, people, places and projects \
-in each file, so the reader knows which file to open for a question.
-- Under 2000 characters in total.
-- Return it when a line no longer says what its file holds: after you changed the \
-file, or when the line is only a generic category.
-
-Only return a tag if you are actually changing that file. If a file needs no update, \
-omit its tag entirely — do not repeat its current content back. Output tokens cost money; \
-silence is the correct response when nothing has changed.
-
-Return updated files (omit unchanged ones) plus the new reflection to append:
-<user>
-[full updated user.md, or omit if unchanged]
-</user>
-<self>
-[full updated self.md, or omit if unchanged]
-</self>
-<context>
-[full updated context.md, or omit if unchanged]
-</context>
-<memory_index>
-[full updated MEMORY.md, or omit if unchanged]
-</memory_index>
-<new_reflection>
-[the reflection text to append to reflections.md, with date prefix]
-</new_reflection>
-"""
-
 
 # ---------------------------------------------------------------------------
 # Interface prompts — context and response format per frontend

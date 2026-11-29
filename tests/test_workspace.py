@@ -12,7 +12,6 @@ from aug.core.harness.langgraph.harness import LangGraphHarness
 from aug.core.memory import (
     MEMORY_INDEX_MAX_CHARS,
     append_note,
-    run_deep_consolidation,
     run_light_consolidation,
 )
 from aug.core.tools.skills import get_skill
@@ -263,15 +262,15 @@ async def test_the_light_dream_writes_memory_and_its_index_only(workspace: Path)
     assert outside == [workspace / "AGENTS.md"]
 
 
-async def test_the_deep_dream_writes_context_and_a_capped_index(workspace: Path) -> None:
+async def test_the_dream_writes_context_and_a_capped_index(workspace: Path) -> None:
     init_workspace()
+    append_note("PR 4 is open")
     long_index = "\n".join(f"- f{i}.md: " + "y" * 80 for i in range(60))
     reply = (
-        "<context>## Present\n[2026-11-13] PR 4</context>"
-        f"<memory_index>{long_index}</memory_index><new_reflection>r</new_reflection>"
+        f"<context>## Present\n[2026-11-13] PR 4</context><memory_index>{long_index}</memory_index>"
     )
 
-    await run_deep_consolidation(_Dream(reply))
+    await run_light_consolidation(_Dream(reply))
 
     assert "PR 4" in (workspace / "memory" / "context.md").read_text()
     index = (workspace / "memory" / "MEMORY.md").read_text()

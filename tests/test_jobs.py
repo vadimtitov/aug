@@ -148,11 +148,30 @@ def test_is_due(last_run, now, due):
     assert _is_due(_DAILY, parse(last_run), parse(now)) is due
 
 
-def test_the_deep_dream_is_due_once_a_week():
-    deep = next(spec for spec in JOBS if spec.job == "dream_deep")
-    saturday = datetime(2026, 11, 14, 12, tzinfo=UTC)
-    after_sunday = datetime(2026, 11, 15, 5, tzinfo=UTC)
-    last = datetime(2026, 11, 8, 4, 0, 5, tzinfo=UTC)  # last Sunday's run
+def test_there_is_no_deep_dream():
+    assert "dream_deep" not in _JOB_FUNCTIONS
+    assert all(spec.job != "dream_deep" for spec in JOBS)
 
-    assert _is_due(deep, last, saturday) is False
-    assert _is_due(deep, last, after_sunday) is True
+
+async def test_an_old_state_with_a_deep_dream_run_still_schedules_the_rest(state):
+    """A state.json from when the deep dream ran: its entry is ignored."""
+    state.state = AppState.model_validate_json(
+        '{"jobs": {"dream_light": "2026-11-12T03:00:05+00:00",'
+        ' "dream_deep": "2026-11-08T04:00:05+00:00"}}'
+    )
+    calls: list[str] = []
+    runner = JobRunner(
+        functions={"dream_light": lambda harness: _record(calls, harness)},
+        harness_for=lambda name: f"harness:{name}",
+    )
+    await runner.start()
+    try:
+        await runner._catch_up
+        assert runner.scheduled() == ["dream_light"]
+        assert calls == ["harness:" + NEW_CONVERSATION_PROFILE]  # the light one was due
+    finally:
+        await runner.stop()
+
+
+async def _record(calls: list[str], harness: str) -> None:
+    calls.append(harness)

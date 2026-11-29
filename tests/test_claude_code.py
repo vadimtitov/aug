@@ -1219,3 +1219,31 @@ async def test_status_while_a_first_turn_ends_keeps_the_session_started(
     )
     stored = await store.load("ctx")
     assert stored.started and stored.context == ContextUsage(used=1, window=2)
+
+
+def _without_auto_memory(options: Any) -> bool:
+    """Claude's own auto-memory is off in *options*, by environment and by setting, and
+    the switch survives the CLI's environment cut."""
+    return (
+        options.env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1"
+        and "CLAUDE_CODE_DISABLE_AUTO_MEMORY" in cc._ENV_KEEP
+        and json.loads(options.settings)["autoMemoryEnabled"] is False
+    )
+
+
+async def test_a_session_has_claude_auto_memory_off(harness, fake_client):
+    fake_client.on_query = _reply("ok")
+    await _turn(harness)
+    assert _without_auto_memory(fake_client.instances[0].options)
+
+
+async def test_a_oneshot_has_claude_auto_memory_off(harness, monkeypatch):
+    seen: list[Any] = []
+
+    async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+        seen.append(options)
+        yield _result(result="answer")
+
+    monkeypatch.setattr(cc, "query", fake_query)
+    assert await harness.oneshot("question") == "answer"
+    assert _without_auto_memory(seen[0])

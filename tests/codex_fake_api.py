@@ -72,8 +72,10 @@ class FakeResponsesAPI:
 
 
 def codex_provider_config(url: str) -> dict[str, str]:
-    """CodexRuntime settings that send every model call to the fake API at *url*."""
+    """CodexRuntime settings that send every model call to the fake API at *url*, on
+    FAKE_MODEL as Codex's default: it is no model family, so AUG leaves the model out."""
     return {
+        "model": f'"{FAKE_MODEL}"',
         "model_provider": '"fake"',
         "model_providers.fake": (
             f'{{name="fake",base_url="{url}",wire_api="responses",env_key="FAKE_API_KEY"}}'

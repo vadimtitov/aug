@@ -1,7 +1,7 @@
 """Agent registry: one entry per profile (agent version).
 
 ``v13_kimi`` (kimi-k3) and ``v13_glm`` (glm-5.3) run on LangGraph; ``v14_claude_code``
-(Claude Opus 5.5) runs on Claude Code and ``v14_codex`` (GPT-6.1 Sol) on Codex.
+(Claude's ``opus``) runs on Claude Code and ``v14_codex`` (the ``sol`` family) on Codex.
 ``v15_kimi``, ``v15_glm``, ``v15_claude_code`` and ``v15_codex`` are the same four
 with the Home Assistant reflex.  All are built
 by ``_build_profiles()``, since their tool lists include whichever MCP servers
@@ -62,11 +62,15 @@ _FAST = "accounts/fireworks/models/glm-5p3-flash"
 # Describes images for v13_glm, whose model has no vision (describe_image).
 _VISION_DESCRIPTION_MODEL = _KIMI
 
-_CLAUDE_STRONG = "claude-opus-5-5"
-_CLAUDE_FAST = "claude-haiku-5-5"
+# The Claude Code CLI's aliases: always its newest model of each.
+_CLAUDE_STRONG = "opus"
+_CLAUDE_MEDIUM = "sonnet"
+_CLAUDE_FAST = "haiku"
 
-_CODEX_STRONG = "gpt-6.1-sol"
-_CODEX_FAST = "gpt-6-luna"
+# Codex model families: the Codex runtime resolves each to its newest model.
+_CODEX_STRONG = "sol"
+_CODEX_MEDIUM = "terra"
+_CODEX_FAST = "luna"
 
 # What a conversation with no agent selected (and no parent conversation's to inherit)
 # runs on, and what the background jobs run on: the newest Claude Code version.
@@ -170,10 +174,10 @@ _subagent_glm = AugAgent(
 
 # oneshot()'s model per tier, per profile.  A profile not listed calls its own model.
 _TIER_MODELS: dict[str, dict[ModelTier, str]] = {
-    "v13_kimi": {ModelTier.STRONG: _KIMI, ModelTier.FAST: _FAST},
-    "v13_glm": {ModelTier.STRONG: _GLM, ModelTier.FAST: _FAST},
-    "v15_kimi": {ModelTier.STRONG: _KIMI, ModelTier.FAST: _FAST},
-    "v15_glm": {ModelTier.STRONG: _GLM, ModelTier.FAST: _FAST},
+    "v13_kimi": {ModelTier.STRONG: _KIMI, ModelTier.MEDIUM: _KIMI, ModelTier.FAST: _FAST},
+    "v13_glm": {ModelTier.STRONG: _GLM, ModelTier.MEDIUM: _GLM, ModelTier.FAST: _FAST},
+    "v15_kimi": {ModelTier.STRONG: _KIMI, ModelTier.MEDIUM: _KIMI, ModelTier.FAST: _FAST},
+    "v15_glm": {ModelTier.STRONG: _GLM, ModelTier.MEDIUM: _GLM, ModelTier.FAST: _FAST},
 }
 
 # One instance for every profile that has it, so they share its HTTP clients.
@@ -362,7 +366,11 @@ def _build_profiles(mcp_tools: list[BaseTool]) -> dict[str, Profile]:
             builtin_tools=_CLAUDE_BUILTIN_TOOLS,
             tools=[*_AGENT_CLI_TOOLS, *_MCP_MANAGEMENT_TOOLS, *mcp_tools, *dev_tools],
             always_loaded=_ALWAYS_LOADED,
-            models={ModelTier.STRONG: _CLAUDE_STRONG, ModelTier.FAST: _CLAUDE_FAST},
+            models={
+                ModelTier.STRONG: _CLAUDE_STRONG,
+                ModelTier.MEDIUM: _CLAUDE_MEDIUM,
+                ModelTier.FAST: _CLAUDE_FAST,
+            },
             reflexes=tuple(reflexes),
         )
 
@@ -372,7 +380,11 @@ def _build_profiles(mcp_tools: list[BaseTool]) -> dict[str, Profile]:
             effort="medium",
             tools=[*_AGENT_CLI_TOOLS, *_MCP_MANAGEMENT_TOOLS, *mcp_tools, *dev_tools],
             always_loaded=_ALWAYS_LOADED,
-            models={ModelTier.STRONG: _CODEX_STRONG, ModelTier.FAST: _CODEX_FAST},
+            models={
+                ModelTier.STRONG: _CODEX_STRONG,
+                ModelTier.MEDIUM: _CODEX_MEDIUM,
+                ModelTier.FAST: _CODEX_FAST,
+            },
             reflexes=tuple(reflexes),
         )
 

@@ -13,6 +13,9 @@ container is the boundary, as on Claude Code), nothing loaded from ``~/.codex`` 
 workspace's AGENTS.md (it is in AUG's prompt), none of Codex's own memory, goals, apps,
 plugins or image generation (AUG has its own), the workspace's skills as Codex skills,
 and the guard hook on Codex's shell, patch and image tools.
+
+Profiles name model families (``sol``, ``terra``, ``luna``), not models: the runtime
+resolves each to the newest model of that family in Codex's own model list, once.
 """
 
 import asyncio
@@ -20,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -143,6 +147,10 @@ class CodexRuntime:
         self._users = 0
         self._keepalive: asyncio.Task[None] | None = None
         self._unsubscribing: dict[str, asyncio.Task[None]] = {}  # by thread id
+        # Codex's model slugs, listed once (empty if the list was unavailable).
+        self._model_slugs: tuple[str, ...] | None = None
+        self._models_lock = asyncio.Lock()
+        self._models: dict[str, str | None] = {}  # by family
 
     # -- life --------------------------------------------------------------------------
 
@@ -183,6 +191,21 @@ class CodexRuntime:
             logger.warning("codex app-server did not answer %s: restarting it", method)
             await self._stop(server)
             raise
+
+    async def model(self, family: str) -> str | None:
+        """The newest model of *family* (``sol``: ``gpt-6.1-sol`` over ``gpt-5.6-sol``)
+        in Codex's model list, asked for once per runtime.  None, with a warning once,
+        if the list is unavailable or has none: Codex then uses its own default."""
+        if family in self._models:
+            return self._models[family]
+        async with self._models_lock:
+            if family not in self._models:
+                if self._model_slugs is None:
+                    self._model_slugs = await self._list_models()
+                self._models[family] = _newest(family, self._model_slugs)
+                if self._models[family] is None:
+                    logger.warning("no codex model of family %r: using Codex's default", family)
+        return self._models[family]
 
     # -- threads -----------------------------------------------------------------------
 
@@ -267,6 +290,26 @@ class CodexRuntime:
         self._update_limits(result.get("rateLimits"))
 
     # -- internals ---------------------------------------------------------------------
+
+    async def _list_models(self) -> tuple[str, ...]:
+        """Every model slug in Codex's list, all pages; empty if it is unavailable."""
+        slugs: list[str] = []
+        cursor: str | None = None
+        try:
+            while True:
+                params: JsonObject = {"includeHidden": True}
+                if cursor:
+                    params["cursor"] = cursor
+                result = await self.request("model/list", params)
+                for entry in result.get("data") or []:
+                    if isinstance(entry, dict) and (slug := entry.get("model") or entry.get("id")):
+                        slugs.append(str(slug))
+                cursor = result.get("nextCursor")
+                if not cursor:
+                    return tuple(slugs)
+        except Exception as e:
+            logger.warning("codex model list unavailable: %r", e)
+            return ()
 
     def _unsubscribed(self, thread_id: str, task: asyncio.Task[None]) -> None:
         if self._unsubscribing.get(thread_id) is task:
@@ -426,6 +469,17 @@ class CodexRuntime:
             except Exception as e:
                 logger.warning("codex login refresh failed: %r", e)
             await asyncio.sleep(_REFRESH_EVERY_SECONDS)
+
+
+def _newest(family: str, slugs: tuple[str, ...]) -> str | None:
+    """The slug of *family* with the highest version (``gpt-<version>-<family>``)."""
+    pattern = re.compile(rf"[a-z]+-(\d+(?:\.\d+)*)-{re.escape(family)}")
+    versions = {
+        slug: tuple(int(n) for n in match.group(1).split("."))
+        for slug in slugs
+        if (match := pattern.fullmatch(slug))
+    }
+    return max(versions, key=versions.__getitem__) if versions else None
 
 
 async def _unsubscribe(server: CodexAppServer, thread_id: str) -> None:

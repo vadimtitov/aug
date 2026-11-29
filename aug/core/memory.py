@@ -7,14 +7,10 @@ Files, in workspace/memory/ (the dream writes nothing outside it):
                    with is AGENTS.md, which the dream never touches.
   user.md        — Who the user is: profile, preferences, behavioural rules, env facts.
   context.md     — Volatile: Present / Upcoming / Recent with dated entries.
-  reflections.md — Deep consolidation diary.
   notes.md       — Ring buffer of raw notes. Cleared after each consolidation.
 
-Consolidation, run as jobs (aug/core/jobs.py) through a harness's oneshot():
-  Light (nightly)  — folds notes into context.md, user.md, self.md.
-  Deep  (weekly)   — reflects across all files; updates self.md, user.md, context.md,
-                     appends to reflections.md.
-Both may rewrite MEMORY.md.
+Consolidation, a nightly job (aug/core/jobs.py) run through a harness's oneshot(),
+folds notes into context.md, user.md and self.md, and may rewrite MEMORY.md.
 """
 
 import logging
@@ -26,9 +22,6 @@ from pathlib import Path
 from aug.core.harness.base import Harness
 from aug.core.harness.types import ModelTier
 from aug.core.prompts import (
-    CONSOLIDATION_DEEP_REFLECT_PROMPT,
-    CONSOLIDATION_DEEP_SYSTEM,
-    CONSOLIDATION_DEEP_UPDATE_PROMPT,
     CONSOLIDATION_LIGHT_PROMPT,
     CONSOLIDATION_LIGHT_SYSTEM,
 )
@@ -52,7 +45,6 @@ def init_memory_files() -> None:
     _init("self.md", "")
     _init("user.md", _USER_MD)
     _init("context.md", _CONTEXT_MD)
-    _init("reflections.md", "")
     _init("notes.md", "")
 
 
@@ -94,7 +86,7 @@ async def run_light_consolidation(harness: Harness) -> bool:
             memory_index=_read(MEMORY_INDEX.name),
             now=now,
         ),
-        ModelTier.FAST,
+        ModelTier.MEDIUM,
         system=CONSOLIDATION_LIGHT_SYSTEM,
     )
     if updated := _extract("context", text):
@@ -109,54 +101,6 @@ async def run_light_consolidation(harness: Harness) -> bool:
     _drop_notes(notes)
     logger.info("Light consolidation complete.")
     return True
-
-
-async def run_deep_consolidation(harness: Harness) -> None:
-    """Weekly pass: reflect across all files, update what has genuinely shifted."""
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    notes = _read("notes.md")
-
-    # Stage 1 — reflect freely, no updates yet.
-    reflection = await harness.oneshot(
-        CONSOLIDATION_DEEP_REFLECT_PROMPT.format(
-            self_md=_read("self.md"),
-            user=_read("user.md"),
-            context=_read("context.md"),
-            reflections=_read("reflections.md"),
-            notes=notes,
-            now=now,
-        ),
-        ModelTier.FAST,
-        system=CONSOLIDATION_DEEP_SYSTEM,
-    )
-
-    # Stage 2 — given the reflection, decide what to update.
-    text = await harness.oneshot(
-        CONSOLIDATION_DEEP_UPDATE_PROMPT.format(
-            reflection=reflection,
-            self_md=_read("self.md"),
-            user=_read("user.md"),
-            context=_read("context.md"),
-            memory_index=_read(MEMORY_INDEX.name),
-            now=now,
-        ),
-        ModelTier.FAST,
-        system=CONSOLIDATION_DEEP_SYSTEM,
-    )
-    if updated := _extract("user", text):
-        _write("user.md", updated)
-    if updated := _extract("self", text):
-        _write("self.md", updated)
-    if updated := _extract("context", text):
-        _write("context.md", updated)
-    if updated := _extract("memory_index", text):
-        _write(MEMORY_INDEX.name, cap_memory_index(updated))
-    if new_reflection := _extract("new_reflection", text):
-        existing = _read("reflections.md")
-        _write("reflections.md", (existing + "\n\n" + new_reflection).strip())
-
-    _drop_notes(notes)
-    logger.info("Deep consolidation complete.")
 
 
 def cap_memory_index(text: str) -> str:

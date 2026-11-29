@@ -69,6 +69,7 @@ class Message:
 
 class ModelTier(Enum):
     STRONG = "strong"
+    MEDIUM = "medium"
     FAST = "fast"
 
 

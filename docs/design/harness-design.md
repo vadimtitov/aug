@@ -278,12 +278,11 @@ are live:
 ```python
 JOBS = [
     JobSpec(job="dream_light", cron="0 3 * * *", profile="v13_kimi"),
-    JobSpec(job="dream_deep", cron="0 4 * * sun", profile="v13_kimi"),
 ]
 ```
 
 `job_runner` schedules them at startup and, in the background, runs any job whose
-scheduled time passed since its last run (`state.json` `jobs`). `/consolidate` and
-`/consolidate_deep` call `job_runner.run()`; one run of a job at a time. Scheduled tasks
+scheduled time passed since its last run (`state.json` `jobs`). `/consolidate` calls
+`job_runner.run()`; one run of a job at a time. Scheduled tasks
 and reminders are not jobs: they belong to a chat and run on its profile through
 `fire_push`.

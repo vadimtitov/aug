@@ -1,15 +1,18 @@
 """The registry: the profiles, their tools, tiers, and the move off deleted versions."""
 
+import ast
 import inspect
+import re
 from unittest.mock import patch
 
 import pytest
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import MemorySaver
 
+from aug.core import registry
 from aug.core.agents.chat_agent import AugAgent
-from aug.core.harness.claude_code.harness import ClaudeCodeHarness
-from aug.core.harness.codex.harness import CodexHarness
+from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
+from aug.core.harness.codex.harness import CodexHarness, CodexProfile
 from aug.core.harness.types import ModelTier
 from aug.core.reflexes.homeassistant import HomeAssistantReflex
 from aug.core.registry import (
@@ -150,7 +153,68 @@ def test_oneshot_tiers(name, strong):
     harness = get_harness(name)
 
     assert harness.model_for(ModelTier.STRONG) == strong
+    assert harness.model_for(ModelTier.MEDIUM) == strong
     assert harness.model_for(ModelTier.FAST) == "accounts/fireworks/models/glm-5p3-flash"
+
+
+def test_every_profile_maps_every_tier():
+    configure_harnesses(MemorySaver())
+    for name in list_agents():
+        if name == "fake":
+            continue
+        profile = get_agent(name)
+        if isinstance(profile, ClaudeCodeProfile | CodexProfile):
+            models = profile.models
+        else:
+            models = registry._TIER_MODELS[name]
+        assert set(models) == set(ModelTier), name
+
+
+def test_claude_code_tiers_are_the_cli_aliases():
+    profile = get_agent("v15_claude_code")
+    assert profile.model == "opus"
+    assert dict(profile.models) == {
+        ModelTier.STRONG: "opus",
+        ModelTier.MEDIUM: "sonnet",
+        ModelTier.FAST: "haiku",
+    }
+
+
+def test_codex_tiers_are_model_families():
+    profile = get_agent("v15_codex")
+    assert profile.model == "sol"
+    assert dict(profile.models) == {
+        ModelTier.STRONG: "sol",
+        ModelTier.MEDIUM: "terra",
+        ModelTier.FAST: "luna",
+    }
+
+
+def test_no_versioned_model_id_in_the_agent_cli_profiles():
+    """The Claude Code and Codex model constants and profile builders in registry.py
+    name aliases and families, never a versioned model."""
+    tree = ast.parse(inspect.getsource(registry))
+    definitions = [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.FunctionDef) and node.name in ("claude_code", "codex"))
+        or (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id.startswith(("_CLAUDE_", "_CODEX_"))
+                for t in node.targets
+            )
+        )
+    ]
+    assert len(definitions) >= 8  # the two builders and six constants
+    literals = [
+        node.value
+        for definition in definitions
+        for node in ast.walk(definition)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    versioned = re.compile(r"claude-\w+-\d+-\d+|gpt-\d")
+    assert not [s for s in literals if versioned.search(s)]
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +276,7 @@ def test_the_claude_code_profile_runs_on_claude_code_with_its_own_tools():
     profile = get_agent("v14_claude_code")
 
     assert isinstance(harness, ClaudeCodeHarness)
-    assert profile.model == "claude-opus-5-5" and profile.effort == "high"
+    assert profile.model == "opus" and profile.effort == "high"
     names = {t.name for t in profile.tools}
     # Claude has its own shell, search and skill loading; AUG's web_fetch replaces WebFetch.
     assert not names & {"run_bash", "brave_search", "get_skill", "browser", "fetch_page"}
@@ -238,7 +302,7 @@ def test_the_codex_profile_runs_on_codex_with_its_own_tools():
     profile = get_agent("v14_codex")
 
     assert isinstance(harness, CodexHarness)
-    assert profile.model == "gpt-6.1-sol"
+    assert profile.model == "sol"
     assert not profile.reflexes
     names = {t.name for t in profile.tools}
     # Codex has its own shell, search and skill loading; no fetch tool of its own.

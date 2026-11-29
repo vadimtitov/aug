@@ -938,7 +938,6 @@ class TelegramInterface(
         bot_app.add_handler(CommandHandler("skills", self._handle_skills))
         bot_app.add_handler(CommandHandler("prompt", self._handle_prompt))
         bot_app.add_handler(CommandHandler("consolidate", self._handle_consolidate))
-        bot_app.add_handler(CommandHandler("consolidate_deep", self._handle_consolidate_deep))
         bot_app.add_handler(
             CallbackQueryHandler(self._handle_version_callback, pattern=r"^version:")
         )
@@ -1006,7 +1005,6 @@ class TelegramInterface(
                 ("codex_login", "Sign in to ChatGPT for the Codex agents"),
                 ("prompt", "Export current system prompt as a file"),
                 ("consolidate", "Run memory consolidation now"),
-                ("consolidate_deep", "Run deep (weekly) memory consolidation now"),
                 ("approvals", "List and revoke saved SSH command approvals"),
                 ("ssh", "Manage SSH targets"),
                 ("context_id", "Show the context ID (current session) of this chat"),
@@ -1302,18 +1300,6 @@ class TelegramInterface(
         except Exception:
             logger.exception("Manual consolidation failed")
             await update.message.reply_text("Consolidation failed — check logs.")  # type: ignore[union-attr]
-
-    @restricted
-    async def _handle_consolidate_deep(
-        self, update: Update, context: ContextTypes.DEFAULT_TYPE
-    ) -> None:
-        await update.message.reply_text("Running deep consolidation...")  # type: ignore[union-attr]
-        try:
-            await job_runner.run("dream_deep")
-            await update.message.reply_text("Done.")  # type: ignore[union-attr]
-        except Exception:
-            logger.exception("Manual deep consolidation failed")
-            await update.message.reply_text("Deep consolidation failed — check logs.")  # type: ignore[union-attr]
 
     # ------------------------------------------------------------------
     # Approval handlers (Slices 4 & 5)

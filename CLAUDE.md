@@ -22,7 +22,7 @@ aug/
 │   │   ├── prompts.py          ← Every LLM-facing string; build_session_prompt() assembles a session's system prompt
 │   │   ├── workspace.py        ← Workspace layout + startup migration; session_prompt() reads it into a prompt
 │   │   ├── workspace_template/ ← AGENTS.md a fresh install starts with
-│   │   ├── memory.py           ← Memory file init, append_note(), light + deep consolidation (the dream)
+│   │   ├── memory.py           ← Memory file init, append_note(), nightly consolidation (the dream)
 │   │   ├── jobs.py             ← Background jobs: JOBS (which job, when, on which profile) + job_runner
 │   │   ├── registry.py         ← Profiles (v13_kimi, v13_glm, v14_claude_code, v14_codex…) + get_harness(); moves chats off deleted versions
 │   │   ├── harness/            ← Harness ABC + types (Message, TurnContext, TurnEnded…), ToolContext,
@@ -277,6 +277,28 @@ depend on it, and migrating or removing it has a cost.
 Before adding a new setting, ask: is this actually going to be changed, or is it
 just a hardcoded value with extra steps? Default to hardcoding. Promote to config
 only when there is a clear, immediate reason.
+
+### Environment variables vs `settings.json`
+
+Once a value is configurable, this decides where it goes:
+
+- **Environment variables** (`aug/config.py`) describe the *deployment*: how this
+  container is wired into its host. Whoever deploys sets them; they are read at start,
+  a change needs a restart, and neither the user nor the agent edits them at runtime.
+  Examples: URLs of sibling services (`BROWSER_CDP_URL`, `DATABASE_URL`,
+  `LLM_BASE_URL`), the public `BASE_URL`, bootstrap credentials the app needs before
+  it can read anything else (`API_KEY`, `TELEGRAM_BOT_TOKEN`), container identity,
+  debug and dev switches.
+  Test: the same user moving AUG to another host would change it.
+- **`settings.json`** (`aug/utils/file_settings.py`) describes *behaviour*: choices the
+  user, or the agent on their behalf, makes about how AUG works. It lives in the data
+  volume and is editable at runtime. Examples: the agent per conversation, LLM model
+  choice, MCP servers, SSH targets, tool options. Secrets never go in it as plaintext:
+  use `hushed:` references.
+  Test: two users on identical hosts might want it different.
+
+LLM model selection is behaviour: when a model becomes configurable, it goes in
+`settings.json`, never in an environment variable. Until then, hardcode it.
 
 ## Key rules
 
