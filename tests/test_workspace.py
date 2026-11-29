@@ -11,7 +11,10 @@ from aug.core.harness import Address, Message, Sender, TextPart, TurnContext, Tu
 from aug.core.harness.langgraph.harness import LangGraphHarness
 from aug.core.memory import (
     MEMORY_INDEX_MAX_CHARS,
+    Link,
     append_note,
+    build_root,
+    parse_root,
     run_light_consolidation,
 )
 from aug.core.tools.skills import get_skill
@@ -41,25 +44,32 @@ def test_a_fresh_install_gets_the_template_and_an_index(workspace: Path) -> None
     init_workspace()
 
     assert (workspace / "AGENTS.md").read_text() == AGENTS_TEMPLATE.read_text()
-    index = (workspace / "memory" / "MEMORY.md").read_text()
-    assert "- user.md: " in index
-    assert "- context.md: " in index
+    root = (workspace / "memory" / "MEMORY.md").read_text()
+    assert root.startswith("## Hard rules\n\n<!-- links -->\n")
+    assert "→ user.md: " in root
+    assert "→ context.md: " in root
+    assert "notes.md" not in root
+    assert (workspace / "memory" / "archive").is_dir()
     assert (workspace / "skills").is_dir()
 
 
 def test_the_old_memory_and_skills_are_copied_in(workspace: Path) -> None:
     legacy = _legacy(workspace)
     (legacy / "memory").mkdir(parents=True)
-    (legacy / "memory" / "user.md").write_text("Vadim lives in London.")
+    (legacy / "memory" / "user.md").write_text("The user lives in a city.")
     (legacy / "memory" / "reflections-archive-2026-08.md").write_text("old")
     _skill(legacy / "skills", "homelab")
 
     init_workspace()
+    init_workspace()  # an archived file is not copied back in
 
-    assert (workspace / "memory" / "user.md").read_text() == "Vadim lives in London."
-    assert (workspace / "memory" / "reflections-archive-2026-08.md").exists()
+    assert (workspace / "memory" / "user.md").read_text() == "The user lives in a city."
+    archived = workspace / "memory" / "archive" / "reflections-archive-2026-08.md"
+    assert archived.read_text() == "old"
+    assert not (workspace / "memory" / "reflections-archive-2026-08.md").exists()
+    assert list((workspace / "memory" / "archive").glob("reflections*")) == [archived]
     assert (workspace / "skills" / "homelab" / "SKILL.md").exists()
-    assert "- reflections-archive-2026-08.md" in (workspace / "memory" / "MEMORY.md").read_text()
+    assert "reflections" not in (workspace / "memory" / "MEMORY.md").read_text()
     assert (legacy / "memory" / "user.md").exists()  # the old folders stay
 
 
@@ -94,7 +104,8 @@ def test_running_it_again_overwrites_nothing(workspace: Path) -> None:
     init_workspace()
     (workspace / "AGENTS.md").write_text("edited by the user")
     (workspace / "memory" / "user.md").write_text("written by the dream")
-    (workspace / "memory" / "MEMORY.md").write_text("- user.md: the dream's index")
+    root = build_root("", [Link.to("user.md", "the dream's index")])
+    (workspace / "memory" / "MEMORY.md").write_text(root)
     (workspace / "skills" / "homelab" / "SKILL.md").write_text("edited skill")
     (legacy / "memory" / "user.md").write_text("old fact, changed")
 
@@ -102,7 +113,7 @@ def test_running_it_again_overwrites_nothing(workspace: Path) -> None:
 
     assert (workspace / "AGENTS.md").read_text() == "edited by the user"
     assert (workspace / "memory" / "user.md").read_text() == "written by the dream"
-    assert (workspace / "memory" / "MEMORY.md").read_text() == "- user.md: the dream's index"
+    assert (workspace / "memory" / "MEMORY.md").read_text() == root
     assert (workspace / "skills" / "homelab" / "SKILL.md").read_text() == "edited skill"
 
 
@@ -137,6 +148,94 @@ def test_a_copy_cut_short_is_retried_on_the_next_start(workspace: Path, monkeypa
     monkeypatch.setattr("aug.core.workspace.shutil.copytree", real_copytree)
     init_workspace()
     assert (workspace / "skills" / "homelab" / "SKILL.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# The memory tree migration
+# ---------------------------------------------------------------------------
+
+_OLD_INDEX = """\
+# Memory index
+
+- user.md: who the user is: job, family, preferences
+- context.md: current focus and upcoming events
+- self.md: my own identity
+- notes.md: raw notes
+- reflections.md: weekly reflections
+- gardening.md: the allotment, what grows where
+"""
+
+_OLD_FILES = {
+    "user.md": "Works as a teacher.\n",
+    "context.md": "## Upcoming\n- [2026-12-01] Dentist appointment.\n",
+    "self.md": "I am a helpful assistant.\n",
+    "notes.md": "[2026-11-20 10:00:00 UTC] a note\n",
+    "reflections.md": "This week the user asked about plants.\n",
+    "reflections-archive-2026-08.md": "An older reflection.\n",
+    "gardening.md": "Tomatoes in bed two.\n",
+    "recipes.md": "Pancakes.\n",  # a file the old index never listed
+}
+
+
+def _old_layout(workspace: Path) -> Path:
+    folder = workspace / "memory"
+    (folder / "archive").mkdir(parents=True)
+    (folder / "archive" / "reflections.md").write_text("Archived earlier.\n")
+    (folder / "MEMORY.md").write_text(_OLD_INDEX)
+    for name, text in _OLD_FILES.items():
+        (folder / name).write_text(text)
+    return folder
+
+
+def _snapshot(folder: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_an_old_memory_layout_becomes_a_tree(workspace: Path) -> None:
+    folder = _old_layout(workspace)
+
+    init_workspace()
+
+    rules, hubs = parse_root((folder / "MEMORY.md").read_text())
+    assert rules == ""
+    assert [link.line for link in hubs] == [
+        "→ user.md: who the user is: job, family, preferences",
+        "→ context.md: current focus and upcoming events",
+        "→ self.md: my own identity",
+        "→ gardening.md: the allotment, what grows where",
+        "→ recipes.md: Pancakes.",
+    ]
+    for name in ("user.md", "context.md", "self.md", "notes.md", "gardening.md", "recipes.md"):
+        assert (folder / name).read_text() == _OLD_FILES[name]  # bodies untouched
+    archive = folder / "archive"
+    assert (archive / "index-before-tree.md").read_text() == _OLD_INDEX  # every old line kept
+    assert (archive / "reflections.md").read_text() == "Archived earlier.\n"  # not overwritten
+    assert (archive / "reflections-1.md").read_text() == _OLD_FILES["reflections.md"]
+    assert (archive / "reflections-archive-2026-08.md").read_text() == "An older reflection.\n"
+    assert not list(folder.glob("reflections*"))
+
+
+def test_the_tree_migration_is_idempotent(workspace: Path) -> None:
+    folder = _old_layout(workspace)
+    init_workspace()
+    after_first = _snapshot(folder)
+
+    init_workspace()
+
+    assert _snapshot(folder) == after_first
+
+
+async def test_a_migrated_tree_runs_the_dream(workspace: Path) -> None:
+    _old_layout(workspace)
+    init_workspace()
+    reply = (
+        '<plan><edit file="recipes.md"/></plan>',
+        '<ops><op type="append" file="recipes.md">Waffles.</op></ops>',
+    )
+
+    assert await run_light_consolidation(_Dream(*reply)) is True
+
+    assert (workspace / "memory" / "recipes.md").read_text() == "Pancakes.\nWaffles.\n"
 
 
 # ---------------------------------------------------------------------------
@@ -238,54 +337,46 @@ async def test_session_prompt_previews_a_session_not_started_yet(workspace: Path
 
 
 class _Dream:
-    """A harness whose oneshot() always answers *text*."""
+    """A harness whose oneshot() answers *plan* to the plan call and *ops* after it."""
 
-    def __init__(self, text: str) -> None:
-        self.text = text
+    def __init__(self, plan: str, ops: str) -> None:
+        self.plan, self.ops = plan, ops
 
     async def oneshot(self, prompt, tier=None, *, system=""):
-        return self.text
+        return self.plan if "Step 1 of 2" in prompt else self.ops
 
 
-async def test_the_light_dream_writes_memory_and_its_index_only(workspace: Path) -> None:
+async def test_the_dream_writes_memory_only(workspace: Path) -> None:
     init_workspace()
-    append_note("Vadim got a bike")
+    append_note("the user got a bike")
     agents_before = (workspace / "AGENTS.md").read_text()
-    reply = "<user>Has a bike.</user><memory_index>- user.md: bike, London</memory_index>"
+    reply = (
+        '<plan><edit file="user.md"/></plan>',
+        '<ops><op type="rewrite" file="user.md">Has a bike.</op>'
+        '<op type="summary" file="user.md">who the user is: the bike</op></ops>',
+    )
 
-    await run_light_consolidation(_Dream(reply))
+    assert await run_light_consolidation(_Dream(*reply)) is True
 
     assert (workspace / "memory" / "user.md").read_text() == "Has a bike.\n"
-    assert (workspace / "memory" / "MEMORY.md").read_text() == "- user.md: bike, London\n"
+    assert (
+        "→ user.md: who the user is: the bike\n" in (workspace / "memory" / "MEMORY.md").read_text()
+    )
     assert (workspace / "AGENTS.md").read_text() == agents_before
     outside = [p for p in workspace.rglob("*") if p.is_file() and "memory" not in p.parts]
     assert outside == [workspace / "AGENTS.md"]
 
 
-async def test_the_dream_writes_context_and_a_capped_index(workspace: Path) -> None:
+def test_the_session_prompt_holds_the_root_and_says_it_is_a_tree(workspace: Path) -> None:
     init_workspace()
-    append_note("PR 4 is open")
-    long_index = "\n".join(f"- f{i}.md: " + "y" * 80 for i in range(60))
-    reply = (
-        f"<context>## Present\n[2026-11-13] PR 4</context><memory_index>{long_index}</memory_index>"
-    )
 
-    await run_light_consolidation(_Dream(reply))
+    prompt = session_prompt("telegram")
 
-    assert "PR 4" in (workspace / "memory" / "context.md").read_text()
-    index = (workspace / "memory" / "MEMORY.md").read_text()
-    assert len(index) <= MEMORY_INDEX_MAX_CHARS + 1
-    assert index.endswith(".md: " + "y" * 80 + "\n")  # cut at a line break
-
-
-async def test_an_omitted_index_is_left_alone(workspace: Path) -> None:
-    init_workspace()
-    append_note("x")
-    before = (workspace / "memory" / "MEMORY.md").read_text()
-
-    await run_light_consolidation(_Dream("<user>u</user>"))
-
-    assert (workspace / "memory" / "MEMORY.md").read_text() == before
+    snapshot = prompt.split("<memory_index>")[1].split("</memory_index>")[0]
+    assert "## Hard rules" in snapshot
+    assert "→ user.md: " in snapshot
+    assert "follow the links blocks" in prompt
+    assert "use the note tool" in prompt
 
 
 # ---------------------------------------------------------------------------

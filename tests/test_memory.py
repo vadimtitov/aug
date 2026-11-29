@@ -99,3 +99,13 @@ def test_append_note_ring_buffer(tmp_path: Path) -> None:
     assert len(lines) == 5
     assert "note 2" in lines[0]
     assert "note 6" in lines[-1]
+
+
+def test_notes_keep_the_latest_500(tmp_path: Path) -> None:
+    with patch("aug.core.memory.MEMORY_DIR", tmp_path):
+        for i in range(502):
+            append_note(f"note {i}")
+
+    lines = (tmp_path / "notes.md").read_text().splitlines()
+    assert len(lines) == 500
+    assert lines[0].endswith("note 2")
