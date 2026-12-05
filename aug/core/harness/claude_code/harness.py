@@ -280,7 +280,7 @@ class ClaudeCodeHarness(Harness):
         record = await self._records.load(context_id)
         if record is not None:
             return record.prompt
-        return await asyncio.to_thread(_new_prompt, interface)
+        return await asyncio.to_thread(_new_prompt, interface, context_id)
 
     async def session_status(self, context_id: str) -> SessionStatus:
         """The context comes from the warm process; once that is closed, from what it
@@ -519,7 +519,7 @@ class ClaudeCodeHarness(Harness):
     # -- records -----------------------------------------------------------------------
 
     async def _new_record(self, context_id: str, reply_to: Address) -> _Record:
-        prompt = await asyncio.to_thread(_new_prompt, reply_to.interface)
+        prompt = await asyncio.to_thread(_new_prompt, reply_to.interface, context_id)
         skills = [
             f"{PLUGIN_NAME}:{s.name}" for s in await asyncio.to_thread(load_skills, SKILLS_DIR)
         ]
@@ -549,8 +549,8 @@ class ClaudeCodeHarness(Harness):
         await self._records.update(context_id, lambda r: replace(r, context=context))
 
 
-def _new_prompt(interface: str) -> str:
-    return session_prompt(interface, skills_index=False)
+def _new_prompt(interface: str, context_id: str) -> str:
+    return session_prompt(interface, context_id=context_id, skills_index=False)
 
 
 async def _render(message: Message) -> Content:

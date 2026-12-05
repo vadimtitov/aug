@@ -83,7 +83,7 @@ class ChatAgent(BaseAgent):
             seed=seed,
         ).bind_tools(self.tools)
 
-    def new_session_prompt(self, interface: str) -> str:
+    def new_session_prompt(self, interface: str, context_id: str = "") -> str:
         prompts = INTERFACE_PROMPTS.get(interface)
         interface_context = prompts.interface_context if prompts else ""
         parts = [self._system_prompt, interface_context]
@@ -200,8 +200,12 @@ class AugAgent(BaseAgent):
         """A new agent with this one's settings and *tools* added to its own."""
         return AugAgent(tools=[*self._base_tools, *tools], **self._settings)
 
-    def new_session_prompt(self, interface: str) -> str:
-        return session_prompt(interface, describes_images=bool(self._vision_description_model))
+    def new_session_prompt(self, interface: str, context_id: str = "") -> str:
+        return session_prompt(
+            interface,
+            context_id=context_id,
+            describes_images=bool(self._vision_description_model),
+        )
 
     def prompt_key(self) -> str:
         return f"AugAgent:describes_images={bool(self._vision_description_model)}"

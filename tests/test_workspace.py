@@ -17,6 +17,7 @@ from aug.core.memory import (
     parse_root,
     run_light_consolidation,
 )
+from aug.core.run import ISOLATED_CONTEXT_PREFIX
 from aug.core.tools.skills import get_skill
 from aug.core.workspace import AGENTS_TEMPLATE, init_workspace, session_prompt
 from aug.utils.skills import load_skill, write_skill_md
@@ -329,7 +330,32 @@ async def test_session_prompt_previews_a_session_not_started_yet(workspace: Path
     init_workspace()
     harness = LangGraphHarness(AugAgent(model="test-model"), MemorySaver())
 
-    assert await harness.session_prompt("never-used", "telegram") == session_prompt("telegram")
+    assert await harness.session_prompt("never-used", "telegram") == session_prompt(
+        "telegram", context_id="never-used"
+    )
+
+
+async def test_a_turn_names_its_own_context_id_in_the_session_prompt(workspace: Path) -> None:
+    init_workspace()
+    agent = AugAgent(model="test-model")
+    llm = _RecordingLLM()
+    agent._llm = llm
+
+    await _turn(LangGraphHarness(agent, MemorySaver()), "hi", "tg-111-1")
+
+    assert "/hooks/push" in _system(llm.calls[0])
+    assert _system(llm.calls[0]).count("tg-111-1") == 1
+
+
+def test_an_isolated_push_session_names_no_push_target(workspace: Path) -> None:
+    """An agent_isolated push runs in a throwaway context nothing can deliver to."""
+    init_workspace()
+
+    prompt = session_prompt("telegram", context_id=f"{ISOLATED_CONTEXT_PREFIX}0000-fake")
+
+    assert "/hooks/push" not in prompt
+    assert ISOLATED_CONTEXT_PREFIX not in prompt
+    assert prompt == session_prompt("telegram")
 
 
 # ---------------------------------------------------------------------------
