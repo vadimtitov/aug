@@ -230,7 +230,9 @@ class CodexHarness(Harness):
         record = await self._records.load(context_id)
         if record is not None:
             return record.prompt
-        return await asyncio.to_thread(session_prompt, interface, skills_index=False)
+        return await asyncio.to_thread(
+            session_prompt, interface, context_id=context_id, skills_index=False
+        )
 
     async def session_status(self, context_id: str) -> SessionStatus:
         """The context from the last model call (once the thread is closed, from what it
@@ -440,7 +442,9 @@ class CodexHarness(Harness):
         record = _Record(
             context_id=context_id,
             interface=reply_to.interface,
-            prompt=await asyncio.to_thread(session_prompt, reply_to.interface, skills_index=False),
+            prompt=await asyncio.to_thread(
+                session_prompt, reply_to.interface, context_id=context_id, skills_index=False
+            ),
             conversation_id=reply_to.conversation_id,
             chat_id=reply_to.chat_id,
         )

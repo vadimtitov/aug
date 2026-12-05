@@ -133,7 +133,7 @@ class LangGraphHarness(Harness):
         stored = values.get("session_prompt")
         if stored is not None and values.get("session_prompt_key") == self.agent.prompt_key():
             return stored
-        return await asyncio.to_thread(self.agent.new_session_prompt, interface)
+        return await asyncio.to_thread(self.agent.new_session_prompt, interface, context_id)
 
     async def session_status(self, context_id: str) -> SessionStatus:
         """The context is estimated with the count compaction itself goes by, plus the

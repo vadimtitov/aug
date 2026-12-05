@@ -329,7 +329,21 @@ async def test_session_prompt_previews_a_session_not_started_yet(workspace: Path
     init_workspace()
     harness = LangGraphHarness(AugAgent(model="test-model"), MemorySaver())
 
-    assert await harness.session_prompt("never-used", "telegram") == session_prompt("telegram")
+    assert await harness.session_prompt("never-used", "telegram") == session_prompt(
+        "telegram", context_id="never-used"
+    )
+
+
+async def test_a_turn_names_its_own_context_id_in_the_session_prompt(workspace: Path) -> None:
+    init_workspace()
+    agent = AugAgent(model="test-model")
+    llm = _RecordingLLM()
+    agent._llm = llm
+
+    await _turn(LangGraphHarness(agent, MemorySaver()), "hi", "tg-111-1")
+
+    assert "/hooks/push" in _system(llm.calls[0])
+    assert _system(llm.calls[0]).count("tg-111-1") == 1
 
 
 # ---------------------------------------------------------------------------

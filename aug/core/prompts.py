@@ -44,6 +44,13 @@ shell and the gateway adds the account's token.
 This prompt is fixed for the session: edits to these files show from the next session \
 (after /clear)."""
 
+# The environment's last line when the session has an id: the context_id /hooks/push
+# takes to deliver to this conversation.
+CURRENT_CONVERSATION_ID = (
+    'Current conversation id (the context_id for /hooks/push, interface "{interface}"): '
+    "{context_id}"
+)
+
 # How the environment text points at the skills: an index in the prompt, or the
 # harness's own skill listing (Claude Code loads the folder as a plugin).
 SKILLS_NOTE_INDEXED = " (index below)"
@@ -70,10 +77,12 @@ def build_session_prompt(
     skills: list[tuple[str, str]],
     describes_images: bool = False,
     skills_index: bool = True,
+    context_id: str = "",
 ) -> str:
     """A session's system prompt, built once when the session starts.  In order:
     environment facts, AGENTS.md, interface rules, the MEMORY.md snapshot, the skills
-    index (name, description pairs)."""
+    index (name, description pairs).  *context_id*, when given, ends the environment
+    facts as the id /hooks/push targets this conversation with."""
     paths = {
         "workspace": workspace,
         "agents_md": f"{workspace}/AGENTS.md",
@@ -93,8 +102,13 @@ def build_session_prompt(
         if skills and skills_index
         else ""
     )
+    environment = WORKSPACE_ENVIRONMENT.format(**paths)
+    if context_id:
+        environment += "\n\n" + CURRENT_CONVERSATION_ID.format(
+            interface=interface, context_id=context_id
+        )
     parts = [
-        ("environment", WORKSPACE_ENVIRONMENT.format(**paths)),
+        ("environment", environment),
         ("agents_md", agents_md),
         ("interface", interface_text),
         ("memory_index", memory_index),
@@ -291,6 +305,10 @@ INTERFACE_PROMPTS: dict[str, InterfacePrompts] = {
             - <blockquote>quote</blockquote>
 
             In plain text, escape: & → &amp;  < → &lt;  > → &gt;
+
+            Wrap file names, paths and anything that looks like a domain (e.g.
+            AGENTS.md) in <code>: in plain text and in other tags, Telegram turns them
+            into links that don't work.
 
             When you send images or files via tools (generate_image, edit_image,
             respond_with_file), do NOT reference them in your text using markdown

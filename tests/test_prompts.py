@@ -1,5 +1,8 @@
 """build_session_prompt: what goes into a session's system prompt, and in what order."""
 
+import pytest
+
+from aug.api.interfaces.telegram.interface import TelegramInterface, _parse_context_id
 from aug.core.prompts import INTERFACE_PROMPTS, build_session_prompt
 
 
@@ -61,3 +64,35 @@ def test_telegram_states_the_length_limit_not_a_style() -> None:
 
 def test_same_inputs_give_the_same_bytes() -> None:
     assert _build() == _build()
+
+
+def test_telegram_asks_for_file_names_in_code_tags() -> None:
+    telegram = INTERFACE_PROMPTS["telegram"].response_format
+    assert "<code>" in telegram
+    assert "file names" in telegram
+
+    for name, prompts in INTERFACE_PROMPTS.items():
+        if name != "telegram":
+            assert "file names" not in prompts.interface_context + prompts.response_format
+
+
+def _id_line(prompt: str) -> str:
+    return next(line for line in prompt.splitlines() if "/hooks/push" in line)
+
+
+@pytest.mark.parametrize("context_id", ["tg-111-2", "tg--100222-topic-3"])
+async def test_session_prompt_names_the_context_id_hooks_push_accepts(context_id: str) -> None:
+    prompt = _build(context_id=context_id)
+
+    named = _id_line(prompt).rsplit(": ", 1)[1]
+    assert named == context_id
+    assert '"telegram"' in _id_line(prompt)
+    assert _id_line(prompt) in prompt.split("</environment>")[0]
+    # /hooks/push hands a concrete id to the interface unchanged, which must parse it.
+    assert await TelegramInterface().resolve_context(named) == named
+    assert _parse_context_id(named)
+
+
+def test_no_context_id_means_no_id_line() -> None:
+    assert "/hooks/push" not in _build()
+    assert "/hooks/push" not in _build(context_id="")

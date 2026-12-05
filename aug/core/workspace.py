@@ -72,13 +72,18 @@ def init_workspace() -> None:
 
 
 def session_prompt(
-    interface: str, *, describes_images: bool = False, skills_index: bool = True
+    interface: str,
+    *,
+    context_id: str = "",
+    describes_images: bool = False,
+    skills_index: bool = True,
 ) -> str:
     """The system prompt for a new session, from the workspace as it is now.  Built once
     per session and kept with it, so nothing written later changes a running chat.
 
-    *skills_index* False leaves the skills index out, for a harness that lists the
-    workspace's skills itself."""
+    *context_id* is the session's own id, named in the prompt so callbacks can push back
+    to it.  *skills_index* False leaves the skills index out, for a harness that lists
+    the workspace's skills itself."""
     return build_session_prompt(
         workspace=str(WORKSPACE_DIR),
         agents_md=_read(AGENTS_MD),
@@ -87,6 +92,7 @@ def session_prompt(
         skills=[(s.name, s.description) for s in load_skills(SKILLS_DIR)],
         describes_images=describes_images,
         skills_index=skills_index,
+        context_id=context_id,
     )
 
 
