@@ -108,26 +108,61 @@ def build_session_prompt(
 # Memory consolidation prompts
 # ---------------------------------------------------------------------------
 
-# The nightly dream (aug/core/memory.py): a plan call, then an edit call.  The code
-# parses the answers strictly and validates every op before anything is written.
+# The nightly dream (aug/core/memory.py): the notes step (a plan call, then an edit
+# call), then the gardening step (one call).  The code parses the answers strictly and
+# validates every op before anything is written.
 DREAM_SYSTEM = """\
 You are the nightly memory process of a personal AI assistant. Its long-term memory is \
 a tree of markdown files: MEMORY.md is the root, holding the hard rules and a link to \
-each hub file; a hub may link leaf files; a leaf links nothing. You file the notes the \
-assistant took in recent conversations into this tree as small edits.
+each hub file; a hub may link leaf files; a leaf links nothing. Each night you file the \
+notes the assistant took in recent conversations into this tree, and review a few \
+existing files, as small edits.
+
+What goes where:
+- Memory files hold facts about the user's world: people, places, possessions, \
+preferences, history and current affairs.
+- A rule the user wants applied always is a hard rule, not an entry in a memory file.
+- The assistant's own behaviour belongs in its persona file, and procedures and how-tos \
+belong in skills. Neither is stored in memory, and you edit neither.
+- A note that states a procedure or a behaviour rule is never dropped: a rule the user \
+stated becomes a hard rule; anything else is filed as a fact under the most relevant \
+topic.
 
 Rules:
 - Record only what the notes or the files state. Never invent, never infer beyond the \
 evidence.
 - Each fact lives in exactly one file. When a fact moves, remove it from where it was.
 - Never store passwords, tokens, API keys or anything resembling a secret.
-- Every entry in context.md carries a date, [YYYY-MM-DD]. Remove entries for events \
-that have passed and entries older than 6 weeks.
-- self.md holds only the assistant's own identity and behaviour, never facts about \
-the user.
-- Hard rules are short standing instructions that apply in every conversation. Change \
-them only when the notes state such a rule.
-- A note not worth keeping needs no edit.
+- A fact that can go stale carries the month it was last known true: (as of YYYY-MM).
+- Every entry in context.md is a line "- [YYYY-MM-DD] …". Remove entries for events \
+that have passed. Entries dated more than 6 weeks ago are moved to an archive \
+automatically: when such an entry is still current, change its date to today.
+- Hard rules are short standing instructions that apply in every conversation.
+- Any other note not worth keeping needs no edit.
+"""
+
+# The edit ops, as both edit prompts describe them.
+_DREAM_OPS = """\
+The ops apply in order, each to the file as the ops before it left it:
+<op type="replace" file="x.md"><old>exact text</old><new>its replacement</new></op>
+  old must occur exactly once in the file.
+<op type="append" file="x.md">text</op>
+  adds text at the end of the file.
+<op type="append" file="x.md" section="## Heading">text</op>
+  adds text at the end of that existing section.
+<op type="create" file="x.md" parent="y.md" summary="one line">text</op>
+  a new file under MEMORY.md or a hub.
+<op type="rewrite" file="x.md">the whole new text</op>
+  only to split or restructure a file.
+<op type="summary" file="x.md">one line</op>
+  what the file holds, for its line in its parent's links.
+<root_rules>the whole new hard rules</root_rules>
+  only when the hard rules change.
+
+Every existing file whose text the ops change needs a summary op in the same answer, \
+describing the file as it will be (a new file's summary is in its create op). Prefer \
+replace and append over rewrite. Keep summaries to one short line: MEMORY.md, the hard \
+rules and every hub's summary, stays under {root_max} characters.
 """
 
 DREAM_PLAN_PROMPT = """\
@@ -163,7 +198,8 @@ changes:
 and hyphens, ending in .md. MEMORY.md and notes.md are not files you edit or create.
 """
 
-DREAM_EDIT_PROMPT = """\
+DREAM_EDIT_PROMPT = (
+    """\
 Current time: {now}
 
 <notes>
@@ -182,32 +218,54 @@ The plan:
 The current text of the planned files, and of their parents for context:
 {files}
 
-Step 2 of 2: the edits. Return only what changes; never repeat text that stays. The \
-ops apply in order, each to the file as the ops before it left it:
-<op type="replace" file="x.md"><old>exact text</old><new>its replacement</new></op>
-  old must occur exactly once in the file.
-<op type="append" file="x.md">text</op>
-  adds text at the end of the file.
-<op type="append" file="x.md" section="## Heading">text</op>
-  adds text at the end of that existing section.
-<op type="create" file="x.md" parent="y.md" summary="one line">text</op>
-  a new file from the plan.
-<op type="rewrite" file="x.md">the whole new text</op>
-  only to split or restructure a file.
-<op type="summary" file="x.md">one line</op>
-  what the file holds, for its line in its parent's links, when that changed.
-<root_rules>the whole new hard rules</root_rules>
-  only when the hard rules change.
-
-Prefer replace and append over rewrite. Edit only files in the plan. Keep summaries to \
-one short line: MEMORY.md, the hard rules and every hub's summary, stays under \
-{root_max} characters.
-
+Step 2 of 2: the edits. Return only what changes; never repeat text that stays. Edit \
+only files in the plan.
+"""
+    + _DREAM_OPS
+    + """
 Answer with only this block:
 <ops>
 ...
 </ops>
 """
+)
+
+DREAM_GARDEN_PROMPT = (
+    """\
+Today: {today}
+
+The tree, one line per file: its parent, its size and what it holds.
+<map>
+{map}
+</map>
+
+<hard_rules>
+{rules}
+</hard_rules>
+
+The files to review tonight:
+{files}
+
+Review these files and tidy them with small edits:
+- Remove duplicates, keeping each fact in its best home.
+- Remove facts that are superseded and events that have passed; the dates tell.
+- Move misplaced content: a rule the user wants applied always goes to the hard rules; \
+a fact about another topic is appended to that topic's file on the map and removed here.
+- Tighten wording without losing a fact.
+- Never invent. When unsure, keep.
+
+Return only what changes; never repeat text that stays. replace, rewrite and summary \
+apply to the files under review and files you create; append (with the summary it \
+needs) to any file on the map.
+"""
+    + _DREAM_OPS
+    + """
+Answer with only this block, and an empty block when nothing needs to change:
+<ops>
+...
+</ops>
+"""
+)
 
 # ---------------------------------------------------------------------------
 # Interface prompts — context and response format per frontend

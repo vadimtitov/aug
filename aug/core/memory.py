@@ -9,36 +9,54 @@ Files, in workspace/memory/ (the dream writes nothing outside it):
                 (at most MAX_DEPTH levels under the root).
   notes.md    — Ring buffer of raw notes the agent took (the note tool).  Outside the
                 tree; the dream removes the notes it filed.
-  archive/    — Retired files.  Outside the tree; the dream never reads it.
+  archive/    — Retired files.  Outside the tree; the dream never reads it, but code
+                appends expired context entries to archive/context-expired.md.
+  .review-state.json
+              — When the gardener last reviewed each file.  Code-owned, never memory.
 
 A parent ends with its links block, one line per child, written only by code:
 
     <!-- links -->
-    → home.md: the flat, the landlord, the boiler
+    - home.md: the flat, the landlord, the boiler
     <!-- /links -->
 
+(Older blocks used ``→ `` for ``- ``; both are read, and a block is written as a list.)
+
 The dream (``run_light_consolidation``, a nightly job in aug/core/jobs.py) is a fixed
-workflow, not an agent: one MEDIUM ``oneshot`` plans which files the notes touch, a
-second returns small edit ops on those files' bodies (the model never sees a links
-block).  Code validates every op, applies them in order in memory, rebuilds the links
-blocks and the root, and writes every changed file or none of them.  A failed attempt
-writes nothing and keeps the notes; it is retried once.
+workflow, not an agent, in two steps, each its own transaction:
+
+- the notes step: one MEDIUM ``oneshot`` plans which files the notes touch, a second
+  returns small edit ops on those files' bodies (the model never sees a links block);
+- the gardening step: one MEDIUM ``oneshot`` reviews the GARDEN_FILES files reviewed
+  longest ago and returns the same edit ops.
+
+Code validates every op, applies them in order in memory, moves expired context entries
+to the archive, rebuilds the links blocks and the root, and writes every changed file
+or none of them.  A failed attempt writes nothing (and keeps the notes); each step is
+retried once.
 """
 
 import html
+import json
 import logging
 import os
 import re
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from aug.core.harness.base import Harness
 from aug.core.harness.types import ModelTier
-from aug.core.prompts import DREAM_EDIT_PROMPT, DREAM_PLAN_PROMPT, DREAM_SYSTEM
+from aug.core.prompts import (
+    DREAM_EDIT_PROMPT,
+    DREAM_GARDEN_PROMPT,
+    DREAM_PLAN_PROMPT,
+    DREAM_SYSTEM,
+)
 from aug.utils.data import MEMORY_DIR
 
 logger = logging.getLogger(__name__)
@@ -46,6 +64,11 @@ logger = logging.getLogger(__name__)
 ROOT = "MEMORY.md"
 NOTES = "notes.md"
 ARCHIVE = "archive"
+CONTEXT = "context.md"
+# Where expired context entries go, appended, never deleted.
+CONTEXT_EXPIRED = f"{ARCHIVE}/context-expired.md"
+# When each file was last gardened.  Its name can never be a memory file's.
+REVIEW_STATE = ".review-state.json"
 LINKS_OPEN = "<!-- links -->"
 LINKS_CLOSE = "<!-- /links -->"
 HARD_RULES_HEADING = "## Hard rules"
@@ -54,6 +77,10 @@ HARD_RULES_HEADING = "## Hard rules"
 MEMORY_INDEX_MAX_CHARS = 4000
 # Levels under the root: root → hub → leaf.
 MAX_DEPTH = 2
+# Files the gardener reviews each night.
+GARDEN_FILES = 2
+# A context entry "- [YYYY-MM-DD] …" dated longer ago than this leaves context.md.
+CONTEXT_EXPIRY = timedelta(weeks=6)
 
 _NOTES_MAX_LINES = 500
 _ATTEMPTS = 2
@@ -63,7 +90,10 @@ _NAME = re.compile(r"[a-z0-9-]+\.md")
 _LINKS_BLOCK = re.compile(
     rf"(?:^|\r?\n){re.escape(LINKS_OPEN)}\r?\n(.*?){re.escape(LINKS_CLOSE)}\s*\Z", re.DOTALL
 )
-_LINK = re.compile(r"→\s*(\S+?)\s*(?::\s*(.*))?")
+# "- file: summary"; older blocks used "→" for "-".
+_LINK = re.compile(r"(?:→\s*|-\s+)(\S+?)\s*(?::\s*(.*))?")
+_OLD_LINK_MARK = "→"
+_DATED_ENTRY = re.compile(r"\s*- \[(\d{4}-\d{2}-\d{2})\].*")
 _PLAN_ITEM = re.compile(r"<(edit|create|root_rules)\b([^>]*?)/>")
 _OP_ITEM = re.compile(r"<op\b([^>]*)>(.*?)</op>|<root_rules>(.*?)</root_rules>", re.DOTALL)
 # old and new are taken exactly as written, but for one line break just inside a tag.
@@ -141,7 +171,7 @@ class Link:
     @classmethod
     def to(cls, child: str, summary: str) -> "Link":
         summary = " ".join(summary.split())
-        return cls(child, summary, f"→ {child}: {summary}" if summary else f"→ {child}")
+        return cls(child, summary, f"- {child}: {summary}" if summary else f"- {child}")
 
 
 def split_links(text: str) -> tuple[str, list[Link]]:
@@ -161,11 +191,12 @@ def split_links(text: str) -> tuple[str, list[Link]]:
 
 
 def join_links(body: str, links: list[Link]) -> str:
-    """A file's text: its body, then its links block when it has children."""
+    """A file's text: its body, then its links block when it has children.  An old
+    ``→`` line is written as a list item, its text after the mark kept as it was."""
     body = body.strip()
     if not links:
         return f"{body}\n" if body else ""
-    block = "\n".join([LINKS_OPEN, *(link.line for link in links), LINKS_CLOSE])
+    block = "\n".join([LINKS_OPEN, *(_list_line(link.line) for link in links), LINKS_CLOSE])
     return f"{body}\n\n{block}\n" if body else f"{block}\n"
 
 
@@ -198,28 +229,31 @@ def excerpt(body: str) -> str:
 
 
 async def run_light_consolidation(harness: Harness) -> bool:
-    """The nightly dream: file the notes into the memory tree.
+    """The nightly dream: file the notes into the memory tree, then garden it.
 
-    False when there are no notes (no model call, no write); True when a run wrote its
-    edits.  A failed attempt writes nothing and keeps the notes; it is retried once,
-    and when the retry fails too this raises DreamError, leaving the notes for the
-    next run."""
+    The two steps are separate transactions, each tried at most twice; a failed
+    attempt writes nothing.  The notes step is skipped when there are no notes; the
+    gardening step always runs, and its failure is only logged.  Returns False when
+    there were no notes, True when the notes were filed; raises DreamError when the
+    notes step failed twice, leaving the notes for the next run."""
     if (MEMORY_DIR / NOTES).is_symlink():
         raise DreamError(f"{NOTES} is a symlink, not a memory file; nothing read")
-    if not _read(NOTES).strip():
-        logger.info("dream: no notes, skipping.")
-        return False
-    for attempt in range(1, _ATTEMPTS + 1):
-        try:
-            written = await _dream(harness)
-        except DreamError as e:
-            logger.warning("dream: attempt %d/%d failed: %s", attempt, _ATTEMPTS, e)
-        except Exception:
-            logger.exception("dream: attempt %d/%d failed", attempt, _ATTEMPTS)
-        else:
-            logger.info("dream: done, wrote %s", ", ".join(written) or "no memory files")
-            return True
-    raise DreamError(f"dream failed {_ATTEMPTS} times; nothing written, notes kept")
+    has_notes = bool(_read(NOTES).strip())
+    filed = has_notes and await _retried("notes", lambda: _file_notes(harness))
+    if not has_notes:
+        logger.info("dream: no notes, skipping the notes step.")
+    await _retried("gardening", lambda: _garden(harness))
+    if has_notes and not filed:
+        raise DreamError(f"the notes step failed {_ATTEMPTS} times; nothing written, notes kept")
+    return has_notes
+
+
+def pick_for_garden(tree: "MemoryTree", reviewed: dict[str, str]) -> list[str]:
+    """The GARDEN_FILES files reviewed longest ago: never-reviewed first, then the
+    larger file.  *reviewed* maps a file to when it was last reviewed (ISO time)."""
+    return sorted(
+        tree.files(), key=lambda name: (reviewed.get(name, ""), -len(tree.raw[name]), name)
+    )[:GARDEN_FILES]
 
 
 @dataclass(frozen=True)
@@ -251,6 +285,20 @@ class Plan:
         if self.root_rules:
             lines.append("<root_rules/>")
         return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """The files one step's ops may target.  A file the step created may always be
+    edited."""
+
+    edit: frozenset[str]  # by any op
+    create: frozenset[str] | None = None  # the names it may create; None: any new name
+    append: frozenset[str] = frozenset()  # by append only (and the summary H2 asks for)
+
+    @classmethod
+    def of(cls, plan: Plan) -> "Scope":
+        return cls(frozenset(plan.edits), frozenset(c.file for c in plan.creates))
 
 
 @dataclass(frozen=True)
@@ -323,6 +371,8 @@ class MemoryTree:
         self.depth: dict[str, int] = {ROOT: 0}
         self.touched: set[str] = set()
         self.created: set[str] = set()
+        self.summarized: set[str] = set()
+        self.archived: dict[str, str] = {}  # new text of files in archive/
         self._load()
 
     # -- reading ----------------------------------------------------------------
@@ -372,8 +422,9 @@ class MemoryTree:
             if create.parent not in self.depth and create.parent not in planned:
                 raise DreamError(f"{create.file}: parent {create.parent} does not exist")
 
-    def apply(self, plan: Plan, ops: list[Op]) -> None:
-        """Apply *ops* in order.  Raises DreamError at the first op that fails a check."""
+    def apply(self, ops: list[Op], scope: Scope) -> None:
+        """Apply *ops* in order, each on a file *scope* allows.  Raises DreamError at the
+        first op that fails a check, or when a changed file has no summary op (H2)."""
         for op in ops:
             for text in (op.text, op.old, op.summary, op.section):
                 if LINKS_OPEN in text or LINKS_CLOSE in text:
@@ -382,11 +433,14 @@ class MemoryTree:
                 self._rules = op.text
                 self.touched.add(ROOT)
                 continue
-            if op.file not in plan.files:
-                raise DreamError(f"{op.kind} on {op.file}: the file is not in the plan")
             if op.kind == "create":
+                if scope.create is not None and op.file not in scope.create:
+                    raise DreamError(f"create {op.file}: the file is not in the plan")
                 self._create(op.file, op.parent, op.summary, op.text)
                 continue
+            allowed = op.file in scope.edit or op.file in self.created
+            if not allowed and not (op.kind in ("append", "summary") and op.file in scope.append):
+                raise DreamError(f"{op.kind} on {op.file}: not a file this step may change")
             self._check_editable(op.file)
             if op.kind == "replace":
                 self._replace(op.file, op.old, op.text)
@@ -396,6 +450,7 @@ class MemoryTree:
                 self.bodies[op.file] = op.text
             else:
                 self._set_summary(op.file, op.text)
+                self.summarized.add(op.file)
             self.touched.add(op.file)
         # Ops may assemble a marker out of pieces no single op holds.
         for name in self.touched - {ROOT}:
@@ -403,6 +458,37 @@ class MemoryTree:
             for marker in (LINKS_OPEN, LINKS_CLOSE):
                 if self.bodies[name].count(marker) > before.count(marker):
                     raise DreamError(f"the ops on {name} write a links block marker")
+        # H2: a summary describes its file, so a changed body brings a new summary.
+        for name in sorted(self.touched - {ROOT} - self.created):
+            changed = self.bodies[name] != split_links(self.raw.get(name, ""))[0]
+            if changed and name not in self.summarized:
+                raise DreamError(f"{name} changed but has no summary op")
+            only_appendable = name not in scope.edit and name in scope.append
+            if only_appendable and name in self.summarized and not changed:
+                raise DreamError(f"summary on {name}, which the ops did not change")
+
+    def expire_context(self, today: date) -> None:
+        """H1: move context entries "- [YYYY-MM-DD] …" dated more than CONTEXT_EXPIRY
+        before *today* out of context.md, appending them to CONTEXT_EXPIRED."""
+        if CONTEXT not in self.bodies:
+            return
+        kept, expired = [], []
+        for line in self.bodies[CONTEXT].splitlines():
+            dated = _DATED_ENTRY.fullmatch(line)
+            day = _parse_day(dated.group(1)) if dated else None
+            (expired if day and day < today - CONTEXT_EXPIRY else kept).append(line)
+        if not expired:
+            return
+        path = self.folder / CONTEXT_EXPIRED
+        if path.is_symlink():
+            raise DreamError(f"{CONTEXT_EXPIRED} is a symlink, not an archive file")
+        old = _read_raw(path)
+        if old is not None:
+            self.raw[CONTEXT_EXPIRED] = old
+        head = old if not old or old.endswith("\n") else f"{old}\n"
+        self.archived[CONTEXT_EXPIRED] = (head or "") + "\n".join(expired) + "\n"
+        self.bodies[CONTEXT] = "\n".join(kept)
+        self.touched.add(CONTEXT)
 
     # -- writing -----------------------------------------------------------------
 
@@ -413,6 +499,7 @@ class MemoryTree:
             text = join_links(self.bodies[name], self.links[name])
             if text != self.raw.get(name):
                 out[name] = text
+        out.update(self.archived)
         # The root is checked even when no op changed it: a hand-edited root may
         # already be too long.  It is written only when something changed it.
         root = build_root(self._rules, self.links[ROOT])
@@ -430,7 +517,8 @@ class MemoryTree:
         are staged under fresh temporary names; then the new texts are renamed into
         place.  When any step fails, the files already renamed get their backups back by
         rename, so the restore writes nothing (a file this run created is removed), and
-        notes.md is left as it was.  Returns the names written."""
+        notes.md is left as it was.  Notes are left alone when *consumed_notes* is
+        empty.  Returns the names written."""
         writes = self.changes()
         for name in sorted(watched | set(writes)):
             if _read_raw(self.folder / name) != self.raw.get(name):
@@ -440,13 +528,16 @@ class MemoryTree:
         renamed: list[str] = []
         try:
             for name, text in writes.items():
-                staged[name] = _stage(self.folder, name, text)
+                path = self.folder / name
+                path.parent.mkdir(exist_ok=True)  # archive/
+                staged[name] = _stage(path.parent, path.name, text)
                 if name in self.raw:
-                    backups[name] = _stage(self.folder, name, self.raw[name])
+                    backups[name] = _stage(path.parent, path.name, self.raw[name])
             for name, partial in staged.items():
                 os.replace(partial, self.folder / name)
                 renamed.append(name)
-            _drop_notes(consumed_notes)
+            if consumed_notes:
+                _drop_notes(consumed_notes)
         except BaseException:
             for name in renamed:
                 if name in backups:
@@ -615,11 +706,29 @@ _CONTEXT_MD = """\
 # ---------------------------------------------------------------------------
 
 
-async def _dream(harness: Harness) -> list[str]:
-    """One attempt: plan, edit, validate, write.  Returns the names written."""
+async def _retried(step: str, attempt: Callable[[], Awaitable[list[str]]]) -> bool:
+    """Run one step's *attempt* until it succeeds, at most _ATTEMPTS times.  A failed
+    attempt has written nothing.  True when an attempt succeeded."""
+    for n in range(1, _ATTEMPTS + 1):
+        try:
+            written = await attempt()
+        except DreamError as e:
+            logger.warning("dream: %s, attempt %d/%d failed: %s", step, n, _ATTEMPTS, e)
+        except Exception:
+            logger.exception("dream: %s, attempt %d/%d failed", step, n, _ATTEMPTS)
+        else:
+            logger.info("dream: %s done, wrote %s", step, ", ".join(written) or "nothing")
+            return True
+    return False
+
+
+async def _file_notes(harness: Harness) -> list[str]:
+    """One attempt at the notes step: plan, edit, validate, write.  Returns the names
+    written."""
     notes = _read(NOTES)
     tree = MemoryTree(MEMORY_DIR)
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    clock = _now()
+    now = clock.strftime("%Y-%m-%d %H:%M UTC")
     answer = await harness.oneshot(
         DREAM_PLAN_PROMPT.format(
             now=now,
@@ -651,8 +760,78 @@ async def _dream(harness: Harness) -> list[str]:
             system=DREAM_SYSTEM,
         )
         ops = parse_ops(answer)
-    tree.apply(plan, ops)
+    tree.apply(ops, Scope.of(plan))
+    tree.expire_context(clock.date())
     return tree.commit({ROOT, *plan.edits, *shown}, notes)
+
+
+async def _garden(harness: Harness) -> list[str]:
+    """One attempt at the gardening step: review the files reviewed longest ago,
+    validate the model's ops, write.  The review state changes only once the answer
+    was valid and everything it asked for is written.  Returns the names written."""
+    tree = MemoryTree(MEMORY_DIR)
+    reviewed = _read_review_state()
+    picked = pick_for_garden(tree, reviewed)
+    if not picked:
+        return []
+    clock = _now()
+    on_map = frozenset(tree.files())
+    answer = await harness.oneshot(
+        DREAM_GARDEN_PROMPT.format(
+            today=clock.strftime("%Y-%m-%d"),
+            map=tree.render_map(),
+            rules=tree.rules() or "(none)",
+            files=_render_files(tree, tuple(picked), set()),
+            root_max=MEMORY_INDEX_MAX_CHARS,
+        ),
+        ModelTier.MEDIUM,
+        system=DREAM_SYSTEM,
+    )
+    tree.apply(parse_ops(answer), Scope(frozenset(picked), append=on_map))
+    tree.expire_context(clock.date())
+    written = tree.commit({ROOT, *picked}, "")
+    stamp = clock.isoformat()
+    in_tree = set(tree.files())
+    state = {name: at for name, at in reviewed.items() if name in in_tree}
+    state.update({name: stamp for name in [*picked, *tree.created]})
+    try:
+        _write_raw(MEMORY_DIR / REVIEW_STATE, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        # The edits are written; these files are only reviewed again sooner.
+        logger.exception("dream: could not record which files were gardened")
+    return written
+
+
+def _read_review_state() -> dict[str, str]:
+    """When each file was last gardened; empty when unknown or unreadable."""
+    path = MEMORY_DIR / REVIEW_STATE
+    try:
+        state = json.loads(path.read_text()) if path.is_file() else {}
+    except (OSError, ValueError):
+        logger.warning("dream: %s is unreadable, every file counts as never reviewed", path)
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    return {k: v for k, v in state.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _parse_day(text: str) -> date | None:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _list_line(line: str) -> str:
+    """A links block line as a list item: "→ x.md: …" becomes "- x.md: …"."""
+    stripped = line.strip()
+    if stripped.startswith(_OLD_LINK_MARK):
+        return "- " + stripped[len(_OLD_LINK_MARK) :].lstrip()
+    return line
 
 
 def _render_files(tree: MemoryTree, edits: tuple[str, ...], parents: set[str]) -> str:
