@@ -67,9 +67,12 @@ def test_same_inputs_give_the_same_bytes() -> None:
 
 
 def test_telegram_asks_for_file_names_in_code_tags() -> None:
-    telegram = INTERFACE_PROMPTS["telegram"].response_format
-    assert "<code>" in telegram
-    assert "file names" in telegram
+    telegram = " ".join(INTERFACE_PROMPTS["telegram"].response_format.split())
+    assert (
+        "Wrap file names, paths and anything that looks like a domain (e.g. AGENTS.md) in "
+        "<code>: in plain text and in other tags, Telegram turns them into links that "
+        "don't work."
+    ) in telegram
 
     for name, prompts in INTERFACE_PROMPTS.items():
         if name != "telegram":

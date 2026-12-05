@@ -39,6 +39,7 @@ from aug.core.memory import (
     is_tree_root,
 )
 from aug.core.prompts import MEMORY_INDEX_DESCRIPTIONS, build_session_prompt
+from aug.core.run import ISOLATED_CONTEXT_PREFIX
 from aug.utils.data import AGENTS_MD, DATA_DIR, MEMORY_DIR, MEMORY_INDEX, SKILLS_DIR, WORKSPACE_DIR
 from aug.utils.skills import load_skills
 
@@ -82,7 +83,8 @@ def session_prompt(
     per session and kept with it, so nothing written later changes a running chat.
 
     *context_id* is the session's own id, named in the prompt so callbacks can push back
-    to it.  *skills_index* False leaves the skills index out, for a harness that lists
+    to it; a throwaway session's (an isolated push) is left out, as nothing can be
+    delivered to it.  *skills_index* False leaves the skills index out, for a harness that lists
     the workspace's skills itself."""
     return build_session_prompt(
         workspace=str(WORKSPACE_DIR),
@@ -92,7 +94,7 @@ def session_prompt(
         skills=[(s.name, s.description) for s in load_skills(SKILLS_DIR)],
         describes_images=describes_images,
         skills_index=skills_index,
-        context_id=context_id,
+        context_id="" if context_id.startswith(ISOLATED_CONTEXT_PREFIX) else context_id,
     )
 
 

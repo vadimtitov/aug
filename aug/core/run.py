@@ -19,6 +19,10 @@ MessageContent = str | list[dict[str, Any]]
 # allowing tools to access the run's control plane.
 AGENT_RUN_CONFIG_KEY = "agent_run"
 
+# Context ids of throwaway sessions (agent_isolated pushes).  Nothing can be delivered
+# to one, so it is never offered as a /hooks/push target.
+ISOLATED_CONTEXT_PREFIX = "push-isolated-"
+
 
 @dataclass
 class AgentRun:

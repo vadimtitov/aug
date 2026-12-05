@@ -45,7 +45,7 @@ from aug.core.harness import (
 from aug.core.harness.langgraph.harness import LangGraphHarness
 from aug.core.prompts import UNATTENDED_TIMED_OUT_MESSAGE
 from aug.core.registry import get_harness
-from aug.core.run import run_registry
+from aug.core.run import ISOLATED_CONTEXT_PREFIX, run_registry
 from aug.utils.app_ref import get_app
 from aug.utils.db import get_pool
 from aug.utils.tasks import ScheduledTask, get_task, mark_fired
@@ -174,7 +174,9 @@ async def fire_push(
     # target thread.  The orphaned checkpoints accumulate in Postgres; a periodic
     # cleanup job should purge push-isolated-* threads older than a few days.
     run_context_id = (
-        f"push-isolated-{uuid.uuid4()}" if push_type == "agent_isolated" else actual_context_id
+        f"{ISOLATED_CONTEXT_PREFIX}{uuid.uuid4()}"
+        if push_type == "agent_isolated"
+        else actual_context_id
     )
     turn = TurnContext(
         reply_to=Address(
