@@ -46,8 +46,8 @@ def test_a_fresh_install_gets_the_template_and_an_index(workspace: Path) -> None
     assert (workspace / "AGENTS.md").read_text() == AGENTS_TEMPLATE.read_text()
     root = (workspace / "memory" / "MEMORY.md").read_text()
     assert root.startswith("## Hard rules\n\n<!-- links -->\n")
-    assert "→ user.md: " in root
-    assert "→ context.md: " in root
+    assert "- user.md: " in root
+    assert "- context.md: " in root
     assert "notes.md" not in root
     assert (workspace / "memory" / "archive").is_dir()
     assert (workspace / "skills").is_dir()
@@ -199,11 +199,11 @@ def test_an_old_memory_layout_becomes_a_tree(workspace: Path) -> None:
     rules, hubs = parse_root((folder / "MEMORY.md").read_text())
     assert rules == ""
     assert [link.line for link in hubs] == [
-        "→ user.md: who the user is: job, family, preferences",
-        "→ context.md: current focus and upcoming events",
-        "→ self.md: my own identity",
-        "→ gardening.md: the allotment, what grows where",
-        "→ recipes.md: Pancakes.",
+        "- user.md: who the user is: job, family, preferences",
+        "- context.md: current focus and upcoming events",
+        "- self.md: my own identity",
+        "- gardening.md: the allotment, what grows where",
+        "- recipes.md: Pancakes.",
     ]
     for name in ("user.md", "context.md", "self.md", "notes.md", "gardening.md", "recipes.md"):
         assert (folder / name).read_text() == _OLD_FILES[name]  # bodies untouched
@@ -230,7 +230,8 @@ async def test_a_migrated_tree_runs_the_dream(workspace: Path) -> None:
     init_workspace()
     reply = (
         '<plan><edit file="recipes.md"/></plan>',
-        '<ops><op type="append" file="recipes.md">Waffles.</op></ops>',
+        '<ops><op type="append" file="recipes.md">Waffles.</op>'
+        '<op type="summary" file="recipes.md">pancakes and waffles</op></ops>',
     )
 
     assert await run_light_consolidation(_Dream(*reply)) is True
@@ -337,13 +338,16 @@ async def test_session_prompt_previews_a_session_not_started_yet(workspace: Path
 
 
 class _Dream:
-    """A harness whose oneshot() answers *plan* to the plan call and *ops* after it."""
+    """A harness whose oneshot() answers *plan* to the plan call, *ops* to the edit
+    call, and no ops to the gardening call."""
 
     def __init__(self, plan: str, ops: str) -> None:
         self.plan, self.ops = plan, ops
 
     async def oneshot(self, prompt, tier=None, *, system=""):
-        return self.plan if "Step 1 of 2" in prompt else self.ops
+        if "Step 1 of 2" in prompt:
+            return self.plan
+        return self.ops if "Step 2 of 2" in prompt else "<ops></ops>"
 
 
 async def test_the_dream_writes_memory_only(workspace: Path) -> None:
@@ -360,7 +364,7 @@ async def test_the_dream_writes_memory_only(workspace: Path) -> None:
 
     assert (workspace / "memory" / "user.md").read_text() == "Has a bike.\n"
     assert (
-        "→ user.md: who the user is: the bike\n" in (workspace / "memory" / "MEMORY.md").read_text()
+        "- user.md: who the user is: the bike\n" in (workspace / "memory" / "MEMORY.md").read_text()
     )
     assert (workspace / "AGENTS.md").read_text() == agents_before
     outside = [p for p in workspace.rglob("*") if p.is_file() and "memory" not in p.parts]
@@ -374,7 +378,7 @@ def test_the_session_prompt_holds_the_root_and_says_it_is_a_tree(workspace: Path
 
     snapshot = prompt.split("<memory_index>")[1].split("</memory_index>")[0]
     assert "## Hard rules" in snapshot
-    assert "→ user.md: " in snapshot
+    assert "- user.md: " in snapshot
     assert "follow the links blocks" in prompt
     assert "use the note tool" in prompt
 

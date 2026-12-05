@@ -7,12 +7,15 @@ from aug.core.memory import append_note
 
 @tool
 def note(content: str) -> str:
-    """Save a note for later memory consolidation: something worth remembering in a
-    future conversation.
+    """Save a note for long-term memory: something worth remembering in a future
+    conversation.
 
-    Keep each note brief and self-contained. A separate process folds notes
-    into persistent memory each night; they reach your prompt from the next
-    session after that, not in this one.
+    Each night the notes are filed into memory's topic files, which are read when
+    needed and are not part of the prompt. A rule the user wants applied always
+    should be noted as such: it is filed with the hard rules, which are in every
+    prompt. Procedures and how-tos belong in skills, not notes.
+
+    Keep each note brief and self-contained.
 
     NEVER record passwords, tokens, API keys, authentication credentials,
     RTSP URLs with embedded passwords, or anything resembling a secret —

@@ -188,3 +188,121 @@ retry (first attempt invalid then valid; both invalid), and notes added during a
 
 - The model never sees a links block: it gets bodies, and the code re-attaches the blocks.
 - A file written by hand that nothing links to is linked from the root on the next run.
+
+---
+
+# Addendum: Memory Layers, Gardener and Hygiene
+
+## Problem Statement
+
+The nightly dream files new notes into the memory tree, but it never revisits what is
+already there. Over time files collect duplicates, stale facts and content that belongs
+elsewhere, and summaries in links blocks drift from the files they describe.
+
+## Solution
+
+Define what memory is for, add a gardening step that reviews a few existing files each
+night, and move the hygiene rules that need no judgement from the prompt into code.
+
+Goals:
+- Memory stays clean for months and years without manual edits.
+- Each kind of knowledge has one home, and memory holds only facts.
+- Summaries always describe their file.
+- Expired items leave the live tree without anyone asking.
+- Memory files stay pleasant for a human to read.
+
+Non-goals:
+- An agentic dream: it stays a fixed workflow with validated edit ops.
+- Writing outside the memory folder: the dream never edits the persona file or skills.
+- Automatic restructuring of existing installs: a one-time cleanup is the operator's job.
+- A "hard rule" flag on the note tool.
+
+Concepts:
+- **Persona file**: the always-loaded file describing the agent's identity and way of
+  working (`AGENTS.md`). Only the user edits it.
+- **Hard rules**: the `## Hard rules` section of the root. Always in the prompt.
+- **Memory**: the tree of topic files, read on demand.
+- **Skills**: procedures and how-tos for systems and services.
+- **Gardening**: reviewing existing memory files for duplicates, stale facts and
+  misplaced content.
+- **Review state**: a code-owned record of when each file was last gardened.
+
+## Implementation Decisions
+
+### Layers
+- L1. Memory holds facts about the user's world: people, places, possessions,
+  preferences, history and current affairs.
+- L2. A rule the user wants applied always belongs in hard rules, not in a memory file.
+- L3. The agent's own behaviour belongs in the persona file. Procedures and how-tos
+  belong in skills. Neither is stored in memory.
+- L4. The dream prompts state L1–L3. The rule "`self.md` holds only the agent's identity
+  and behaviour" (R13) is removed, and `self.md`, if present, is an ordinary file.
+- L5. A note that is a procedure or a behaviour rule is never silently dropped: a
+  user-stated rule goes to hard rules; anything else is filed as a fact under the most
+  relevant topic.
+
+### Gardener
+- G1. Each nightly run has a gardening step, which also runs when there are no notes
+  (this replaces R10's skip: only the notes step is skipped). It runs after the notes
+  step and is a separate transaction: a gardening failure never undoes the notes step.
+- G2. Code picks the 2 files with the oldest review time; never-reviewed files count as
+  oldest, and ties go to the larger file. The root, `notes.md` and `archive/` are
+  excluded.
+- G3. One `MEDIUM` call. Input: the picked bodies, the map, the hard rules and today's
+  date. Output: the same edit ops as the notes step, plus optional `root_rules`.
+  `append` may target any file on the map (with the `summary` op H2 then requires).
+  Every other op is limited to the picked files and files created in the same step.
+- G4. Prompt rules for gardening: remove duplicates (keep the fact in its best home);
+  remove facts that are superseded or about events that have passed; move misplaced
+  content (rules to hard rules, other topics via `append` to the right file); tighten
+  wording without losing facts; never invent; when unsure, keep.
+- G5. Facts that can go stale carry a date (`as of YYYY-MM`). The notes step adds it,
+  and the gardener uses it.
+- G6. Same validation (R15–R22) and the same all-or-nothing write (R23) as the notes
+  step. Retry once, never alert.
+- G7. The review state is updated only after a successful write, or after a valid answer
+  with no ops. It lives in `memory/.review-state.json`, a code-owned file whose name
+  can't match a memory file. The dream never reads it as memory.
+
+### Hygiene (code)
+- H1. Entries in `context.md` shaped `- [YYYY-MM-DD] …` with a date more than 6 weeks
+  old are removed by code at write time, inside the same all-or-nothing write as the
+  step that writes. They are appended to `archive/context-expired.md`, never deleted.
+  An item that is still live must have its date refreshed by the model. (This replaces
+  the 6-week part of R13's `context.md` rule.)
+- H2. Any file whose body changes in a run must get a `summary` op in the same run,
+  unless it was created in that run. A missing summary fails validation. Hub summaries
+  update the root's hub lines.
+- H3. Links block lines are a Markdown list: `- <file>: <summary>` (this replaces R3's
+  `→` form). Code converts existing `→` lines when it next writes their block, keeping
+  the rest of each line; the parser accepts both forms.
+
+### Note tool
+- N1. The note tool description says: notes are filed nightly into topic files, which
+  are read on demand and are not part of the prompt; a rule the user wants applied
+  always should be noted as such, and it lands in hard rules; procedures belong in
+  skills, not notes.
+
+### Limits
+The limits (2 files per night, 6 weeks) are module constants in `aug/core/memory.py`.
+
+## Testing Decisions
+
+Tests mock the model at `oneshot` and run against a temporary workspace with a fake
+clock.
+
+Success criteria:
+- S1. A run with no notes still gardens 2 files and updates the review state (tested).
+- S2. Over N nights every file is reviewed at least once every ⌈files/2⌉ nights (tested
+  with a fake clock).
+- S3. A gardening failure leaves the notes step's result and every file byte-identical to
+  their state after the notes step (tested).
+- S4. A context entry older than 6 weeks leaves the live file and appears in
+  `archive/context-expired.md`. Newer and undated lines are untouched (tested).
+- S5. A changed body without a `summary` op fails validation and writes nothing (tested).
+- S6. Links blocks are written as a Markdown list, and old `→` blocks convert without
+  losing any line (tested).
+- S7. At most 3 `MEDIUM` calls per night, or 6 with retries.
+- S8. `make check` passes.
+
+These replace the original S2 (no notes: no model calls) and S8 (two calls a night).

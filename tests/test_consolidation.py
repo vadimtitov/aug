@@ -1,6 +1,7 @@
 """The dream v2: the memory tree, the plan and edit calls, validation and the write."""
 
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -26,8 +27,26 @@ from aug.core.memory import (
 NOTES = (
     "[2026-11-20 10:00:00 UTC] has a cat called Pixel\n[2026-11-21 09:00:00 UTC] dentist moved\n"
 )
-# A line written by hand, odd spacing and all: a run must leave it byte for byte.
+# A line written by hand in the old "→" form, odd spacing and all: a run that writes its
+# block turns it into a list item and keeps the rest byte for byte.
 GARDEN_LINE = "→ garden.md:   tomatoes,  the shed"
+GARDEN_ITEM = "- garden.md:   tomatoes,  the shed"
+
+
+def summary(name: str, text: str = "s") -> str:
+    return f'<op type="summary" file="{name}">{text}</op>'
+
+
+# The clock every run in this module sees.
+NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def notes_step_only(monkeypatch) -> None:
+    """These tests are about the notes step: a fixed clock, and no gardening (its own
+    tests are in test_gardener.py)."""
+    monkeypatch.setattr(memory_module, "_now", lambda: NOW)
+    monkeypatch.setattr(memory_module, "GARDEN_FILES", 0)
 
 
 @pytest.fixture
@@ -126,7 +145,7 @@ def assert_tree_is_whole(folder: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_no_notes_means_no_model_call_and_no_write(memory: Path) -> None:
+async def test_no_notes_skips_the_notes_step(memory: Path) -> None:
     (memory / "notes.md").write_text("")
     before = snapshot(memory)
     harness = _Harness()
@@ -157,6 +176,9 @@ async def test_every_op_type_in_one_run(memory: Path) -> None:
             '<op type="summary" file="home.md">the flat and its balcony</op>',
             '<op type="rewrite" file="self.md">I am a calm, helpful assistant.</op>',
             "<root_rules>Reply in the language the user writes in.\nUse metric units.</root_rules>",
+            summary("context.md", "what is going on now"),
+            summary("user.md", "who the user is, and what they do"),
+            summary("self.md", "how I see myself"),
         ),
     )
 
@@ -169,11 +191,12 @@ async def test_every_op_type_in_one_run(memory: Path) -> None:
     assert (memory / "pets.md").read_text() == "- A cat called Pixel.\n"
     assert (memory / "self.md").read_text() == "I am a calm, helpful assistant.\n"
     assert links(memory, "user.md") == [
-        "→ home.md: the flat and its balcony",
-        GARDEN_LINE,
-        "→ pets.md: Pixel the cat",
+        "- home.md: the flat and its balcony",
+        GARDEN_ITEM,
+        "- pets.md: Pixel the cat",
     ]
-    rules, _ = parse_root((memory / ROOT).read_text())
+    rules, hubs = parse_root((memory / ROOT).read_text())
+    assert hubs[0].line == "- user.md: who the user is, and what they do"
     assert rules == "Reply in the language the user writes in.\nUse metric units."
     assert (memory / "notes.md").read_text() == ""
     assert_tree_is_whole(memory)
@@ -206,6 +229,7 @@ async def test_a_file_is_split_into_children(memory: Path) -> None:
         ),
         ops(
             '<op type="rewrite" file="user.md"># User\n\n- Likes tea.</op>',
+            summary("user.md", "who the user is"),
             '<op type="create" file="work.md" parent="user.md" summary="job">'
             "- Works as a teacher.</op>",
             '<op type="create" file="hobbies.md" parent="user.md" summary="pastimes">'
@@ -217,10 +241,10 @@ async def test_a_file_is_split_into_children(memory: Path) -> None:
 
     assert body(memory, "user.md") == "# User\n\n- Likes tea."
     assert links(memory, "user.md") == [
-        "→ home.md: the flat",
-        GARDEN_LINE,
-        "→ work.md: job",
-        "→ hobbies.md: pastimes",
+        "- home.md: the flat",
+        GARDEN_ITEM,
+        "- work.md: job",
+        "- hobbies.md: pastimes",
     ]
     assert body(memory, "work.md") == "- Works as a teacher."
     assert_tree_is_whole(memory)
@@ -235,6 +259,7 @@ async def test_ops_apply_in_order(memory: Path) -> None:
             "<new>A cat called Pixel.</new></op>",
             '<op type="append" file="home.md">Has a garden shed.</op>',
             '<op type="replace" file="home.md"><old>garden shed</old><new>bike shed</new></op>',
+            summary("home.md"),
         ),
     )
 
@@ -248,7 +273,10 @@ async def test_replace_keeps_the_whitespace_it_was_given(memory: Path) -> None:
     (memory / "home.md").write_text("cat catalog\n")
     harness = _Harness(
         plan(edit("home.md")),
-        ops('<op type="replace" file="home.md"><old>cat </old><new>dog and </new></op>'),
+        ops(
+            '<op type="replace" file="home.md"><old>cat </old><new>dog and </new></op>',
+            summary("home.md"),
+        ),
     )
 
     await run_light_consolidation(harness)
@@ -267,7 +295,7 @@ async def test_a_parent_may_be_planned_after_its_child(memory: Path) -> None:
 
     await run_light_consolidation(harness)
 
-    assert links(memory, "pets.md") == ["→ cat.md: the cat"]
+    assert links(memory, "pets.md") == ["- cat.md: the cat"]
     assert_tree_is_whole(memory)
 
 
@@ -295,7 +323,7 @@ async def test_a_tree_broken_by_hand_is_whole_after_a_run(memory: Path) -> None:
 
     assert links(memory, "home.md") == []
     assert links(memory, "context.md") == []
-    assert links(memory, ROOT)[-1] == "→ deep.md: Too deep."
+    assert links(memory, ROOT)[-1] == "- deep.md: Too deep."
     assert_tree_is_whole(memory)
 
 
@@ -308,12 +336,14 @@ async def test_a_new_hub_goes_under_the_root(memory: Path) -> None:
     await run_light_consolidation(harness)
 
     _, hubs = parse_root((memory / ROOT).read_text())
-    assert [link.line for link in hubs][-1] == "→ travel.md: trips"
+    assert [link.line for link in hubs][-1] == "- travel.md: trips"
     assert_tree_is_whole(memory)
 
 
-async def test_untouched_link_lines_stay_byte_identical(memory: Path) -> None:
-    root_before = links(memory, ROOT)
+async def test_untouched_link_lines_keep_their_content(memory: Path) -> None:
+    # user.md's block is written: its old "→" lines become list items, the rest of each
+    # line as it was.  The root's block is not written at all.
+    root_before = (memory / ROOT).read_bytes()
     harness = _Harness(
         plan(create("pets.md", "user.md")),
         ops('<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>'),
@@ -321,9 +351,10 @@ async def test_untouched_link_lines_stay_byte_identical(memory: Path) -> None:
 
     await run_light_consolidation(harness)
 
-    assert links(memory, "user.md")[:2] == ["→ home.md: the flat", GARDEN_LINE]
-    assert links(memory, ROOT) == root_before
-    assert GARDEN_LINE + "\n" in (memory / "user.md").read_text()
+    assert links(memory, "user.md") == ["- home.md: the flat", GARDEN_ITEM, "- pets.md: pets"]
+    assert (memory / ROOT).read_bytes() == root_before
+    assert GARDEN_ITEM + "\n" in (memory / "user.md").read_text()
+    assert "→" not in (memory / "user.md").read_text()
 
 
 async def test_an_empty_plan_files_the_notes_and_writes_nothing(memory: Path) -> None:
@@ -344,7 +375,7 @@ async def test_a_file_written_by_hand_is_linked_from_the_root(memory: Path) -> N
 
     await run_light_consolidation(_Harness(plan()))
 
-    assert links(memory, ROOT)[-1] == "→ recipes.md: Recipes"
+    assert links(memory, ROOT)[-1] == "- recipes.md: Recipes"
     assert_tree_is_whole(memory)
 
 
@@ -355,7 +386,7 @@ async def test_notes_added_during_the_run_survive(memory: Path) -> None:
 
     harness = _Harness(
         plan(edit("home.md")),
-        ops('<op type="append" file="home.md">x</op>'),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
         during=note_mid_run,
     )
 
@@ -410,7 +441,7 @@ async def test_an_invalid_first_attempt_is_retried(memory: Path) -> None:
     harness = _Harness(
         "I could not decide.",
         plan(edit("home.md")),
-        ops('<op type="append" file="home.md">The balcony faces south.</op>'),
+        ops('<op type="append" file="home.md">The balcony faces south.</op>', summary("home.md")),
     )
 
     assert await run_light_consolidation(harness) is True
@@ -557,33 +588,42 @@ async def test_invalid_output_writes_nothing_and_keeps_the_notes(memory: Path, c
     assert snapshot(memory) == before
 
 
-async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path) -> None:
+async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path, caplog) -> None:
     rules = "\n".join(f"- Rule {i}: {'x' * 60}" for i in range(64))
     root = build_root(rules, parse_root((memory / ROOT).read_text())[1])
     assert len(root) > MEMORY_INDEX_MAX_CHARS
     (memory / ROOT).write_text(root)
     before = snapshot(memory)
-    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    reply = [
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
+    ]
     harness = _Harness(*reply, *reply)
 
     with pytest.raises(DreamError):
         await run_light_consolidation(harness)
 
     assert len(harness.calls) == 4
+    assert caplog.text.count(f"{ROOT} would be") == 2
     assert snapshot(memory) == before
 
 
-async def test_a_file_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> None:
+async def test_a_file_edited_by_hand_mid_run_aborts_the_run(memory: Path, caplog) -> None:
     def edit_by_hand(call: int) -> None:
         if call % 2 == 1:  # during every edit call
             with (memory / "home.md").open("a") as f:
                 f.write(f"Edited by hand {call}.\n")
 
-    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    reply = [
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
+    ]
     before = snapshot(memory)
 
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply, during=edit_by_hand))
+
+    assert caplog.text.count("home.md changed on disk during the run") == 2
 
     after = snapshot(memory)
     assert (
@@ -607,7 +647,10 @@ async def test_a_parent_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> N
         if call == 2:  # the retry's plan call: the first attempt has finished
             seen_at_retry.update(snapshot(memory))
 
-    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    reply = [
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
+    ]
     before = snapshot(memory)
     harness = _Harness(*reply, *reply, during=during)
 
@@ -618,7 +661,7 @@ async def test_a_parent_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> N
     assert len(harness.calls) == 4
     assert seen_at_retry.pop("user.md") == before.pop("user.md") + b"More by hand.\n"
     assert seen_at_retry == before
-    assert (memory / "user.md").read_text().endswith("More by hand.\n")
+    assert "More by hand.\n" in (memory / "user.md").read_text()
     assert body(memory, "home.md").endswith("\nx")
 
 
@@ -632,9 +675,12 @@ async def test_a_failure_partway_through_writing_restores_everything(
     memory: Path, monkeypatch, fail_at: str
 ) -> None:
     real_replace = memory_module.os.replace
+    failures = 0
 
     def flaky_replace(src, dst):
+        nonlocal failures
         if Path(dst).name == fail_at:
+            failures += 1
             raise OSError(28, "No space left on device")
         real_replace(src, dst)
 
@@ -643,8 +689,10 @@ async def test_a_failure_partway_through_writing_restores_everything(
         plan(edit("context.md"), edit("user.md"), create("pets.md", "user.md"), "<root_rules/>"),
         ops(
             '<op type="append" file="context.md">- [2026-11-25] x</op>',
+            summary("context.md"),
             '<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>',
             '<op type="append" file="user.md">- y</op>',
+            summary("user.md"),
             "<root_rules>New rule.</root_rules>",
         ),
     ]
@@ -653,15 +701,19 @@ async def test_a_failure_partway_through_writing_restores_everything(
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply))
 
+    assert failures == 2  # each attempt reached the write and failed there
     assert snapshot(memory) == before  # context.md and pets.md were renamed, then undone
 
 
 async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, monkeypatch) -> None:
     real_stage, real_replace = memory_module._stage, memory_module.os.replace
     disk_full = False
+    failures = 0
 
     def stage(folder, name, text):
+        nonlocal failures
         if disk_full:
+            failures += 1
             raise OSError(28, "No space left on device")
         return real_stage(folder, name, text)
 
@@ -676,6 +728,7 @@ async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, m
         plan(edit("context.md"), create("pets.md", "user.md")),
         ops(
             '<op type="append" file="context.md">- [2026-11-25] x</op>',
+            summary("context.md"),
             '<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>',
         ),
     ]
@@ -684,6 +737,7 @@ async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, m
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply))
 
+    assert failures == 2  # the first attempt failed after a rename, the retry at once
     assert snapshot(memory) == before
 
 
@@ -691,7 +745,9 @@ async def test_staging_never_writes_through_a_symlink(memory: Path, tmp_path: Pa
     outside = tmp_path / "outside.txt"
     outside.write_text("untouched\n")
     (memory / ".home.md.partial").symlink_to(outside)
-    harness = _Harness(plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>'))
+    harness = _Harness(
+        plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>', summary("home.md"))
+    )
 
     await run_light_consolidation(harness)
 
@@ -774,7 +830,10 @@ async def test_a_crlf_links_block_stays_a_links_block(memory: Path) -> None:
     crlf = "# User\n- Likes tea.\n\n<!-- links -->\n→ home.md: the flat\n" + GARDEN_LINE
     (memory / "user.md").write_bytes((crlf + "\n<!-- /links -->\n").replace("\n", "\r\n").encode())
     user_before = (memory / "user.md").read_bytes()
-    harness = _Harness(plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>'))
+    harness = _Harness(
+        plan(edit("context.md")),
+        ops('<op type="append" file="context.md">x</op>', summary("context.md")),
+    )
 
     await run_light_consolidation(harness)
 
@@ -786,7 +845,7 @@ async def test_a_crlf_links_block_stays_a_links_block(memory: Path) -> None:
         "context.md",
         "self.md",
     ]
-    assert body(memory, "home.md").endswith("\nx")
+    assert body(memory, "context.md").endswith("\nx")
 
 
 # ---------------------------------------------------------------------------
@@ -795,13 +854,28 @@ async def test_a_crlf_links_block_stays_a_links_block(memory: Path) -> None:
 
 
 def test_links_round_trip() -> None:
-    text = "Body.\n\n<!-- links -->\n→ a.md: first\n→ b.md:  second\n<!-- /links -->\n"
+    text = "Body.\n\n<!-- links -->\n- a.md: first\n- b.md:  second\n<!-- /links -->\n"
 
     body_text, parsed = split_links(text)
 
     assert body_text == "Body."
     assert [(x.child, x.summary) for x in parsed] == [("a.md", "first"), ("b.md", "second")]
     assert join_links(body_text, parsed) == text
+
+
+def test_an_old_links_block_is_read_and_written_as_a_list() -> None:
+    text = "Body.\n\n<!-- links -->\n→ a.md: first\n- b.md:  second\n→c.md\n<!-- /links -->\n"
+
+    body_text, parsed = split_links(text)
+
+    assert [(x.child, x.summary) for x in parsed] == [
+        ("a.md", "first"),
+        ("b.md", "second"),
+        ("c.md", ""),
+    ]
+    assert join_links(body_text, parsed) == (
+        "Body.\n\n<!-- links -->\n- a.md: first\n- b.md:  second\n- c.md\n<!-- /links -->\n"
+    )
 
 
 def test_a_file_without_links_is_all_body() -> None:
@@ -812,7 +886,7 @@ def test_a_file_without_links_is_all_body() -> None:
 def test_the_root_holds_hard_rules_and_hubs() -> None:
     root = build_root("Rule one.", [Link.to("user.md", "who")])
 
-    assert root.startswith("## Hard rules\n\nRule one.\n\n<!-- links -->\n→ user.md: who\n")
+    assert root.startswith("## Hard rules\n\nRule one.\n\n<!-- links -->\n- user.md: who\n")
     assert parse_root(root) == ("Rule one.", [Link.to("user.md", "who")])
 
 
