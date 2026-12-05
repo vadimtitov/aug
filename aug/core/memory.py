@@ -480,8 +480,11 @@ class MemoryTree:
         if not expired:
             return
         path = self.folder / CONTEXT_EXPIRED
-        if path.is_symlink():
-            raise DreamError(f"{CONTEXT_EXPIRED} is a symlink, not an archive file")
+        # A symlink, the archive folder's or the file's, may lead out of the folder.
+        if (self.folder / ARCHIVE).is_symlink() or path.is_symlink():
+            raise DreamError(f"{CONTEXT_EXPIRED} is behind a symlink, not an archive file")
+        if not path.resolve().is_relative_to(self.folder.resolve()):
+            raise DreamError(f"{CONTEXT_EXPIRED} is outside the memory folder")
         old = _read_raw(path)
         if old is not None:
             self.raw[CONTEXT_EXPIRED] = old

@@ -588,33 +588,42 @@ async def test_invalid_output_writes_nothing_and_keeps_the_notes(memory: Path, c
     assert snapshot(memory) == before
 
 
-async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path) -> None:
+async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path, caplog) -> None:
     rules = "\n".join(f"- Rule {i}: {'x' * 60}" for i in range(64))
     root = build_root(rules, parse_root((memory / ROOT).read_text())[1])
     assert len(root) > MEMORY_INDEX_MAX_CHARS
     (memory / ROOT).write_text(root)
     before = snapshot(memory)
-    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    reply = [
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
+    ]
     harness = _Harness(*reply, *reply)
 
     with pytest.raises(DreamError):
         await run_light_consolidation(harness)
 
     assert len(harness.calls) == 4
+    assert caplog.text.count(f"{ROOT} would be") == 2
     assert snapshot(memory) == before
 
 
-async def test_a_file_edited_by_hand_mid_run_aborts_the_run(memory: Path) -> None:
+async def test_a_file_edited_by_hand_mid_run_aborts_the_run(memory: Path, caplog) -> None:
     def edit_by_hand(call: int) -> None:
         if call % 2 == 1:  # during every edit call
             with (memory / "home.md").open("a") as f:
                 f.write(f"Edited by hand {call}.\n")
 
-    reply = [plan(edit("home.md")), ops('<op type="append" file="home.md">x</op>')]
+    reply = [
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x</op>', summary("home.md")),
+    ]
     before = snapshot(memory)
 
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply, during=edit_by_hand))
+
+    assert caplog.text.count("home.md changed on disk during the run") == 2
 
     after = snapshot(memory)
     assert (
@@ -666,9 +675,12 @@ async def test_a_failure_partway_through_writing_restores_everything(
     memory: Path, monkeypatch, fail_at: str
 ) -> None:
     real_replace = memory_module.os.replace
+    failures = 0
 
     def flaky_replace(src, dst):
+        nonlocal failures
         if Path(dst).name == fail_at:
+            failures += 1
             raise OSError(28, "No space left on device")
         real_replace(src, dst)
 
@@ -677,8 +689,10 @@ async def test_a_failure_partway_through_writing_restores_everything(
         plan(edit("context.md"), edit("user.md"), create("pets.md", "user.md"), "<root_rules/>"),
         ops(
             '<op type="append" file="context.md">- [2026-11-25] x</op>',
+            summary("context.md"),
             '<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>',
             '<op type="append" file="user.md">- y</op>',
+            summary("user.md"),
             "<root_rules>New rule.</root_rules>",
         ),
     ]
@@ -687,15 +701,19 @@ async def test_a_failure_partway_through_writing_restores_everything(
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply))
 
+    assert failures == 2  # each attempt reached the write and failed there
     assert snapshot(memory) == before  # context.md and pets.md were renamed, then undone
 
 
 async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, monkeypatch) -> None:
     real_stage, real_replace = memory_module._stage, memory_module.os.replace
     disk_full = False
+    failures = 0
 
     def stage(folder, name, text):
+        nonlocal failures
         if disk_full:
+            failures += 1
             raise OSError(28, "No space left on device")
         return real_stage(folder, name, text)
 
@@ -710,6 +728,7 @@ async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, m
         plan(edit("context.md"), create("pets.md", "user.md")),
         ops(
             '<op type="append" file="context.md">- [2026-11-25] x</op>',
+            summary("context.md"),
             '<op type="create" file="pets.md" parent="user.md" summary="pets">- A cat.</op>',
         ),
     ]
@@ -718,6 +737,7 @@ async def test_a_full_disk_after_the_renames_is_undone_by_rename(memory: Path, m
     with pytest.raises(DreamError):
         await run_light_consolidation(_Harness(*reply, *reply))
 
+    assert failures == 2  # the first attempt failed after a rename, the retry at once
     assert snapshot(memory) == before
 
 

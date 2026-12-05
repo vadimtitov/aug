@@ -501,6 +501,24 @@ async def test_the_notes_step_expires_entries_too(memory: Path) -> None:
     assert "Long ago" in (memory / CONTEXT_EXPIRED).read_text()
 
 
+async def test_an_archive_folder_symlinked_out_of_memory_is_never_written(
+    memory: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "context-expired.md").write_text("untouched\n")
+    (memory / "archive").rmdir()
+    (memory / "archive").symlink_to(outside, target_is_directory=True)
+    (memory / "context.md").write_text(_CONTEXT)
+    before = snapshot(memory)
+
+    await run_light_consolidation(_Harness(garden=[ops(), ops()]))
+
+    assert sorted(p.name for p in outside.iterdir()) == ["context-expired.md"]
+    assert (outside / "context-expired.md").read_text() == "untouched\n"
+    assert snapshot(memory) == before
+
+
 async def test_a_refreshed_entry_stays(memory: Path) -> None:
     (memory / "context.md").write_text("- [2026-01-05] Still looking for a flat.\n")
     harness = _Harness(
