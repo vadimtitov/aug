@@ -463,9 +463,18 @@ async def test_an_expiry_and_the_notes_step_are_written_together(memory: Path, m
     (memory / "context.md").write_text(_CONTEXT)
     (memory / "notes.md").write_text(NOTE)
     real_replace = memory_module.os.replace
+    failures = []
 
     def flaky_replace(src, dst):
         if Path(dst).name == "notes.md":
+            # Everything else is in place: the expiry and the notes step's edit.
+            context = body(memory, "context.md")
+            assert "Long ago" not in context and "Six weeks and a day ago" not in context
+            assert (memory / CONTEXT_EXPIRED).read_text() == (
+                "- [2026-10-10] Six weeks and a day ago.\n- [2026-01-05] Long ago.\n"
+            )
+            assert "A cat." in body(memory, "home.md")
+            failures.append(dst)
             raise OSError(28, "No space left on device")
         real_replace(src, dst)
 
@@ -480,6 +489,7 @@ async def test_an_expiry_and_the_notes_step_are_written_together(memory: Path, m
     with pytest.raises(DreamError):
         await run_light_consolidation(harness)
 
+    assert len(failures) == 2  # both attempts of the notes step reached the failure
     assert snapshot(memory) == before
     assert not (memory / CONTEXT_EXPIRED).exists()
 

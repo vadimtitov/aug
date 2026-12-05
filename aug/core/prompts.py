@@ -29,7 +29,7 @@ and kept across /clear:
 - {agents_md}: your persona and how you work (below). Change it only when the user asks.
 - {memory}: your long-term memory, markdown files rewritten each night from your notes. \
 It is a tree: start at MEMORY.md (below) and follow the links blocks (lines \
-"→ <file>: <what it holds>" at the end of a file) down to the file you need; read a file \
+"- <file>: <what it holds>" at the end of a file) down to the file you need; read a file \
 with a shell command when it could help. Only the nightly process writes here: to keep \
 something, use the note tool.
 - {skills}: your skills, one folder each{skills_note}.
