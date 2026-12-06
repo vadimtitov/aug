@@ -99,8 +99,9 @@ _OP_ITEM = re.compile(r"<op\b([^>]*)>(.*?)</op>|<root_rules>(.*?)</root_rules>",
 # old and new are taken exactly as written, but for one line break just inside a tag.
 _REPLACE_BODY = re.compile(r"\s*<old>\n?(.*?)\n?</old>\s*<new>\n?(.*?)\n?</new>\s*", re.DOTALL)
 _ATTR = re.compile(r'\s*([a-z_]+)="([^"]*)"')
-# An opening or closing tag of the op format, left over inside an op's text.
-_FORMAT_TAG = re.compile(r"<\s*/?\s*(?:op|old|new|root_rules)(?=[\s/>])[^>]*>", re.IGNORECASE)
+# An opening or closing tag of the op format, left over inside an op's text; an unclosed
+# one too ("x <op"), but not a longer tag name ("<option>", "<ops-log>").
+_FORMAT_TAG = re.compile(r"<\s*/?\s*(?:op|old|new|root_rules)(?![\w-])", re.IGNORECASE)
 _OP_ATTRS = {
     "create": ({"file", "parent", "summary"}, set()),
     "replace": ({"file"}, set()),

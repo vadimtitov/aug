@@ -585,6 +585,14 @@ _INVALID = {
             summary("home.md"),
         ),
     ),
+    "an unclosed <op at the end of append text": (
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x <op</op>', summary("home.md")),
+    ),
+    "an unclosed <op with attributes inside append text": (
+        plan(edit("home.md")),
+        ops('<op type="append" file="home.md">x <op type="summary"</op>', summary("home.md")),
+    ),
     "a </root_rules> inside root rules": (
         plan("<root_rules/>"),
         ops("<root_rules>Use metric units.</root_rules>\nUse kilograms.</root_rules>"),

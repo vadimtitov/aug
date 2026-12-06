@@ -411,8 +411,14 @@ async def test_a_changed_body_without_a_summary_fails_gardening(memory: Path) ->
             '<op type="append" file="user.md">- Has a cat.<op type="summary" file="user.md">x</op>',
             summary("user.md"),
         ),
+        ops('<op type="append" file="user.md">- Has a cat. <op</op>', summary("user.md")),
     ],
-    ids=["a stray </old> in a summary", "a multi-line summary", "a <op inside append text"],
+    ids=[
+        "a stray </old> in a summary",
+        "a multi-line summary",
+        "a <op inside append text",
+        "an unclosed <op at the end of append text",
+    ],
 )
 async def test_leftover_format_markup_fails_gardening(memory: Path, answer: str) -> None:
     before = snapshot(memory)
