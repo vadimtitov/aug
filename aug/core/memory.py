@@ -99,6 +99,9 @@ _OP_ITEM = re.compile(r"<op\b([^>]*)>(.*?)</op>|<root_rules>(.*?)</root_rules>",
 # old and new are taken exactly as written, but for one line break just inside a tag.
 _REPLACE_BODY = re.compile(r"\s*<old>\n?(.*?)\n?</old>\s*<new>\n?(.*?)\n?</new>\s*", re.DOTALL)
 _ATTR = re.compile(r'\s*([a-z_]+)="([^"]*)"')
+# An opening or closing tag of the op format, left over inside an op's text; an unclosed
+# one too ("x <op"), but not a longer tag name ("<option>", "<ops-log>").
+_FORMAT_TAG = re.compile(r"<\s*/?\s*(?:op|old|new|root_rules)(?![\w-])", re.IGNORECASE)
 _OP_ATTRS = {
     "create": ({"file", "parent", "summary"}, set()),
     "replace": ({"file"}, set()),
@@ -355,6 +358,8 @@ def parse_ops(text: str) -> list[Op]:
             ops.append(Op(kind, values["file"], old=m.group(1), text=m.group(2)))
         else:
             ops.append(Op(kind, text=content.strip(), **values))
+    for op in ops:
+        _check_op_text(op)
     return ops
 
 
@@ -868,6 +873,17 @@ def _items(pattern: re.Pattern, text: str) -> list[tuple]:
     if text[pos:].strip():
         raise DreamError(f"unexpected text: {text[pos:].strip()[:80]!r}")
     return items
+
+
+def _check_op_text(op: Op) -> None:
+    """Raises DreamError when *op*'s text holds a tag of the op format (the model mixed
+    up the format) or its summary spans more than one line."""
+    for text in (op.text, op.old, op.summary):
+        if m := _FORMAT_TAG.search(text):
+            raise DreamError(f"{op.kind} on {op.file}: leftover format markup {m.group()!r}")
+    summaries = [op.summary, op.text if op.kind == "summary" else ""]
+    if any("\n" in s or "\r" in s for s in summaries):
+        raise DreamError(f"{op.kind} on {op.file}: the summary is more than one line")
 
 
 def _attrs(text: str) -> dict[str, str]:

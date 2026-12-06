@@ -118,6 +118,11 @@ Concepts:
   between being read and being written (a direct edit, R8), the run aborts.
 - R22. Any failed check or unparseable output: nothing is written and the notes are kept.
   The error is logged.
+- R22a. Unparseable includes leftover format markup: an op's text (`text`, `old`, `new`,
+  a summary, the hard rules) holding an opening or closing `op`, `old`, `new` or
+  `root_rules` tag, in any case, with or without attributes and whitespace, fails the
+  whole answer. A summary must be one line. Other HTML and markdown (`<code>`, `<b>`,
+  `a < b`) is ordinary text.
 
 ### Write (code)
 - R23. All-or-nothing across files: keep the files the run touches as they were read;

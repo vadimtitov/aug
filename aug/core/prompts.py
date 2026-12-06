@@ -172,6 +172,7 @@ The ops apply in order, each to the file as the ops before it left it:
   what the file holds, for its line in its parent's links.
 <root_rules>the whole new hard rules</root_rules>
   only when the hard rules change.
+Never put these tags inside an op's text.
 
 Every existing file whose text the ops change needs a summary op in the same answer, \
 describing the file as it will be (a new file's summary is in its create op). Prefer \
