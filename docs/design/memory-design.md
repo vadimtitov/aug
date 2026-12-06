@@ -161,8 +161,10 @@ Runs every night after the notes step, notes or not.
   `memory/`; nothing targets the root, `notes.md`, `archive/` or a links block; only
   files the step may change are edited; `create` needs a new name and an existing (or
   earlier created) parent within the depth limit; `replace` needs its fragment exactly
-  once; every existing file whose body changed has a `summary` op (a hub's summary is its
-  line in the root); the built root stays within 4000 characters. Code then moves
+  once; no op's text (`old`, `new`, a summary, the hard rules) holds a tag of the op
+  format (`op`, `old`, `new`, `root_rules`, opening or closing, in any case), which
+  means the model mixed up the format; a summary is one line; every existing file
+  whose body changed has a `summary` op (a hub's summary is its line in the root); the built root stays within 4000 characters. Code then moves
   expired `context.md` entries to the archive, updates the parents' links blocks (other
   children's lines keep their content) and rebuilds the root.
 - **Write**, all or nothing: abort if any file the step read for the model, or the root,

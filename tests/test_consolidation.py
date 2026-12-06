@@ -566,6 +566,51 @@ _INVALID = {
         plan(edit("home.md")),
         ops('<op type="append" file="home.md" mode="fast">x</op>'),
     ),
+    # The model mixed up the op format: a tag of it is left in an op's text.
+    "a stray </old> in a summary": (
+        plan(edit("home.md")),
+        ops(
+            '<op type="append" file="home.md">x</op>',
+            summary("home.md", "the flat</old>"),
+        ),
+    ),
+    "a <new> inside create text": (
+        plan(create("pets.md", "user.md")),
+        ops('<op type="create" file="pets.md" parent="user.md" summary="s">A cat.<new>x</op>'),
+    ),
+    "a <op inside append text": (
+        plan(edit("home.md")),
+        ops(
+            '<op type="append" file="home.md">x <op type="summary" file="home.md">s</op>',
+            summary("home.md"),
+        ),
+    ),
+    "a </root_rules> inside root rules": (
+        plan("<root_rules/>"),
+        ops("<root_rules>Use metric units.</root_rules>\nUse kilograms.</root_rules>"),
+    ),
+    "a spaced, upper-case </root_rules> inside root rules": (
+        plan("<root_rules/>"),
+        ops("<root_rules>Use metric units.</ ROOT_RULES >\nUse kilograms.</root_rules>"),
+    ),
+    "a closing tag with attributes in replace": (
+        plan(edit("home.md")),
+        ops(
+            '<op type="replace" file="home.md"><old>flat</old><new>house</Old x="1"></new></op>',
+            summary("home.md"),
+        ),
+    ),
+    "a multi-line summary": (
+        plan(edit("home.md")),
+        ops(
+            '<op type="append" file="home.md">x</op>',
+            summary("home.md", "the flat\nwith a balcony"),
+        ),
+    ),
+    "a multi-line summary in create": (
+        plan(create("pets.md", "user.md")),
+        ops('<op type="create" file="pets.md" parent="user.md" summary="a cat\nPixel">x</op>'),
+    ),
     "a valid op, then an invalid one": (
         plan(edit("home.md"), edit("garden.md")),
         ops(
@@ -586,6 +631,22 @@ async def test_invalid_output_writes_nothing_and_keeps_the_notes(memory: Path, c
         await run_light_consolidation(_Harness(*replies, *replies))
 
     assert snapshot(memory) == before
+
+
+async def test_html_and_markdown_that_is_not_the_op_format_is_kept(memory: Path) -> None:
+    text = "Runs `make` in <code>~/src</code>, <b>bold</b>, a < b, <option>, <newer>, <ops-log>."
+    harness = _Harness(
+        plan(edit("home.md")),
+        ops(
+            f'<op type="append" file="home.md">{text}</op>',
+            summary("home.md", "the flat, a <b>balcony</b> and a < b"),
+        ),
+    )
+
+    assert await run_light_consolidation(harness) is True
+
+    assert body(memory, "home.md").endswith(text)
+    assert "- home.md: the flat, a <b>balcony</b> and a < b" in links(memory, "user.md")
 
 
 async def test_an_oversize_root_edited_by_hand_blocks_a_body_edit(memory: Path, caplog) -> None:
