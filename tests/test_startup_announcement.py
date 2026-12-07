@@ -188,6 +188,7 @@ def _boot(announce: bool) -> MagicMock:
     with (
         patch("aug.app.get_settings", return_value=settings),
         patch("aug.app.create_pool", new=AsyncMock(return_value=mock_pool)),
+        patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(MagicMock())),
         patch("aug.app.init_workspace"),
         patch("aug.app.job_runner", new=MagicMock(start=AsyncMock(), stop=AsyncMock())),

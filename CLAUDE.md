@@ -50,9 +50,11 @@ aug/
 │   │   ├── schemas/            ← Pydantic request/response models
 │   │   ├── routers/            ← FastAPI routers (chat, threads, files, hooks)
 │   │   └── interfaces/         ← BaseInterface + Telegram + REST: receive, build a Message, render events
+│   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
+│   │   │                          migrations/ (Alembic, numbered 0001…) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
-│       ├── db.py               ← asyncpg pool + schema bootstrap
+│       ├── db.py               ← asyncpg pool for the queries not yet behind aug/storage (goes in A5)
 │       ├── storage.py          ← File storage abstraction
 │       ├── logging.py          ← JSON (prod) / human-readable (dev) structured logging
 │       ├── data.py             ← DATA_DIR, WORKSPACE_DIR and the paths inside it, read_data_file() / write_data_file()
@@ -216,6 +218,37 @@ The user does not have time to manually test every tool. **You are expected to t
    - External service fails or times out → clean error, no crash
    - Empty / None return from underlying library → handled explicitly
    - Ambiguous success (task ran but produced no result) → treated as failure, not success
+
+---
+
+## Storage
+
+All AUG tables live in one database behind `aug/storage` (design:
+`docs/design/storage.md`). AUG migrates it to the newest schema at boot, before
+anything uses it; a failed migration stops the boot.
+
+**Adding or changing a table:**
+
+1. Declare it in `aug/storage/schema.py` (short comment saying what it holds).
+2. `make migration m="add conversations"` — autogenerates the next numbered file in
+   `aug/storage/migrations/versions/` against `DATABASE_URL`, which must be at the
+   newest migration (`make migrate`; the dev compose exposes postgres on localhost:5432).
+3. Review the generated file: it is a draft. Existing installs must survive it
+   (inspect before create, data steps idempotent), and its `downgrade()` must undo it.
+4. Commit it with the `schema.py` change. `tests/test_storage.py` fails if the two
+   disagree.
+
+Rules:
+- Every AUG table is declared in `schema.py`, nowhere else.
+- Every schema change is a migration — never `CREATE`/`ALTER` from application code.
+- No SQL outside `aug/storage`. True once A5 lands; until then only the existing
+  asyncpg queries (`aug/utils/db.py`'s pool) remain outside, and nothing new joins them.
+- Alembic never touches tables it does not own (LangGraph's checkpoints): `env.py`
+  only sees `schema.metadata`.
+- Alembic is configured in code (`aug/storage/database.py`), not `alembic.ini`; run it
+  through `make migrate` / `make migration` (`python -m aug.storage`).
+- PostgreSQL tests: `@pytest.mark.postgres`, skipped unless `TEST_POSTGRES_URL` is set
+  (see `tests/test_storage_postgres.py`).
 
 ---
 

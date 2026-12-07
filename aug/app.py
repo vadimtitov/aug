@@ -2,7 +2,7 @@
 
 Startup sequence:
 1. Configure structured logging.
-2. Open Postgres connection pool.
+2. Open the database, migrate it to the newest schema, open the asyncpg pool.
 3. Create LangGraph Postgres checkpointer (shared across all agents).
 4. Mount API routers.
 5. Optionally start Telegram polling bot.
@@ -55,6 +55,7 @@ from aug.core.registry import (
 )
 from aug.core.skill_deps import warm_all_skills
 from aug.core.workspace import init_workspace
+from aug.storage import open_database, set_database
 from aug.utils.app_ref import set_app
 from aug.utils.db import create_pool, set_pool
 from aug.utils.logging import configure_logging, set_correlation_id
@@ -140,7 +141,12 @@ async def lifespan(app: FastAPI):
     logger.info("AUG %s starting up…", __version__)
     init_workspace()
 
-    # Database pool
+    # Database — migrated before anything reads or writes it. A failed migration
+    # raises MigrationError and stops the boot.
+    database = await open_database(get_settings().DATABASE_URL)
+    set_database(database)
+
+    # asyncpg pool, for the queries that have not moved to aug.storage yet
     pool = await create_pool(get_settings().DATABASE_URL)
     app.state.db_pool = pool
     set_pool(pool)
@@ -237,6 +243,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     await pool.close()
+    await database.dispose()
     logger.info("AUG shutdown complete.")
 
 
