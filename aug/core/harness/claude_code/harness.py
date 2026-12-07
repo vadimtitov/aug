@@ -429,7 +429,9 @@ class ClaudeCodeHarness(Harness):
             setting_sources=[],
             tools=builtin,
             allowed_tools=[*builtin, *(f"mcp__{server}" for server in AUG_SERVERS)],
-            permission_mode="dontAsk",
+            # The CLI never vetoes an allowed tool call; the guard hook still refuses
+            # blocked paths and commands.
+            permission_mode="bypassPermissions",
             mcp_servers=aug_mcp_servers(self.profile.tools, self.profile.always_loaded, calls),
             strict_mcp_config=True,
             plugins=[{"type": "local", "path": str(plugin)}],
