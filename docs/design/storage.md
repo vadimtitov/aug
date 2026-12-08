@@ -16,8 +16,12 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   numbered `0001`, `0002`, …
 - Types are portable; PostgreSQL gets JSONB and the server defaults only it evaluates
   (`postgres_only`). AUG runs on PostgreSQL; the schema also builds on SQLite.
-- Alembic sees only the tables in `schema.py`. Other tables in the same database
-  (LangGraph's checkpoints) are never created, changed or dropped by a migration.
+- Every table in the database is AUG's except a fixed, named set of foreign ones
+  (`FOREIGN_TABLES` in `database.py`: LangGraph's `checkpoints`, `checkpoint_blobs`,
+  `checkpoint_writes`, `checkpoint_migrations`, and `alembic_version`), which no
+  migration ever creates, changes or drops. So a table removed from `schema.py` shows
+  up in `make migration` as a drop. A new non-AUG table sharing the database must be
+  added to that set first.
 
 ## End state
 
@@ -62,4 +66,7 @@ Each step that moves data ships its import as a data migration in the same PR.
 - Upgrading an install: **back up** the database (and `data/`) → **migrate** (start the
   new version, or `make migrate`) → **verify** (`/health`, the logs' "Database schema
   at …" line, a quick look at the moved data).
-- Downgrades exist for development; production rolls back by restoring the backup.
+- Downgrades exist for development (`0002` onwards); production rolls back by restoring
+  the backup. The baseline `0001` has none: it adopted tables that installs already
+  had, so its `downgrade()` refuses rather than drop them — to start over, drop the
+  database.

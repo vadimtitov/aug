@@ -2,9 +2,10 @@
 
 This file is the schema: each table, column, type, default, key and index AUG keeps in
 its database is declared here, on the one ``metadata``. A change here needs a migration
-(``make migration m="..."``, see CLAUDE.md → Storage). Tables in the same database that
-AUG does not declare here — LangGraph's checkpoint tables — are not AUG's, and
-migrations never touch them.
+(``make migration m="..."``, see CLAUDE.md → Storage). Every other table in the
+database is AUG's too, except the foreign ones named in ``database.FOREIGN_TABLES``
+(LangGraph's checkpoint tables), which migrations never touch: removing a table from
+this file makes the next migration drop it.
 
 Types are portable (the schema builds on SQLite too); PostgreSQL gets JSONB for JSON
 and server defaults only it can evaluate (``postgres_only``). The raw-SQL inserts that

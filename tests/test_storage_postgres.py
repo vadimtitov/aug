@@ -11,18 +11,28 @@ Each test runs in a database of its own, dropped afterwards.
 """
 
 import os
-from uuid import uuid4
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
-from sqlalchemy import Connection, inspect, make_url
+from alembic import command
+from sqlalchemy import inspect, make_url, text
 
-from aug.storage import Database
-from aug.storage.database import migration_options
+from aug.storage import Database, MigrationError, open_database
+from aug.storage import database as database_module
+from aug.storage.database import alembic_config
 from aug.storage.schema import metadata
 from tests.fixtures.legacy_schema import LEGACY_SCHEMA_STATEMENTS
+from tests.fixtures.storage import (
+    PENDING_IDX_PREDICATE,
+    index_predicates,
+    schema_differences,
+    use_temp_migrations,
+    with_widgets,
+)
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
 
@@ -33,7 +43,7 @@ pytestmark = [
 
 
 @pytest.fixture
-async def database_url():
+async def database_url() -> AsyncIterator[str]:
     """URL of a new, empty database on the test server; dropped after the test."""
     assert _SERVER_URL
     server = make_url(_SERVER_URL)
@@ -53,7 +63,7 @@ async def test_fresh_database_upgrades_to_metadata(database_url: str) -> None:
         await db.migrate()
 
         async with db.connect() as conn:
-            assert await conn.run_sync(_diff) == []
+            assert await conn.run_sync(schema_differences) == []
             # The raw-SQL inserts rely on these server defaults.
             row = (
                 await conn.exec_driver_sql(
@@ -84,7 +94,7 @@ async def test_legacy_database_upgrades_without_touching_rows(database_url: str)
     try:
         await db.migrate()
         async with db.connect() as sa_conn:
-            assert await sa_conn.run_sync(_diff) == []
+            assert await sa_conn.run_sync(schema_differences) == []
     finally:
         await db.dispose()
 
@@ -111,7 +121,7 @@ async def test_legacy_database_missing_later_columns_gets_them(database_url: str
     try:
         await db.migrate()
         async with db.connect() as sa_conn:
-            assert await sa_conn.run_sync(_diff) == []
+            assert await sa_conn.run_sync(schema_differences) == []
     finally:
         await db.dispose()
 
@@ -131,7 +141,7 @@ async def test_tables_aug_does_not_own_are_untouched(database_url: str) -> None:
     try:
         await db.migrate()
         async with db.connect() as sa_conn:
-            assert await sa_conn.run_sync(_diff) == []
+            assert await sa_conn.run_sync(schema_differences) == []
             columns = await sa_conn.run_sync(
                 lambda c: [col["name"] for col in inspect(c).get_columns("checkpoints")]
             )
@@ -153,7 +163,137 @@ async def test_tables_aug_does_not_own_are_untouched(database_url: str) -> None:
         await conn.close()
 
 
-async def _snapshot_with_rows(conn: asyncpg.Connection) -> dict[str, list]:
+async def test_pending_reminders_index_is_partial(database_url: str) -> None:
+    db = Database(database_url)
+    try:
+        await db.migrate()
+        async with db.connect() as conn:
+            predicates = await conn.run_sync(index_predicates, "reminders")
+    finally:
+        await db.dispose()
+
+    assert predicates == {"reminders_pending_idx": PENDING_IDX_PREDICATE["postgresql"]}
+
+
+async def test_baseline_refuses_downgrade_of_a_legacy_database(database_url: str) -> None:
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        for statement in LEGACY_SCHEMA_STATEMENTS:
+            await conn.execute(statement)
+        before = await _snapshot_with_rows(conn)
+    finally:
+        await conn.close()
+
+    db = Database(database_url)
+    try:
+        await db.migrate()
+        async with db.connect() as sa_conn:
+            with pytest.raises(NotImplementedError, match="drop the database"):
+                await sa_conn.run_sync(lambda c: command.downgrade(alembic_config(c), "base"))
+            await sa_conn.rollback()
+    finally:
+        await db.dispose()
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert await _snapshot(conn) == before
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+    finally:
+        await conn.close()
+
+
+async def test_generated_migration_applies_on_postgres(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_temp_migrations(tmp_path, monkeypatch)
+    target = with_widgets()
+    db = Database(database_url)
+    try:
+        await db.migrate()
+        monkeypatch.setattr(database_module, "metadata", target)
+        path = await db.make_migration("add widgets")
+        await db.migrate()
+
+        assert path.name.startswith("0002_")
+        async with db.begin() as conn:
+            assert await conn.run_sync(schema_differences, target) == []
+            row = (
+                await conn.execute(
+                    text("INSERT INTO widgets (label) VALUES ('w') RETURNING id, created_at")
+                )
+            ).one()
+            assert isinstance(row.id, UUID)
+            assert row.created_at is not None
+    finally:
+        await db.dispose()
+
+
+async def test_failed_migration_leaves_database_as_it_was(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = use_temp_migrations(tmp_path, monkeypatch)
+    db = await open_database(database_url)
+    try:
+        async with db.begin() as conn:
+            await conn.execute(
+                text("INSERT INTO threads VALUES ('rest-1', 'v13_kimi', NOW(), NOW())")
+            )
+    finally:
+        await db.dispose()
+    (versions / "0002_broken.py").write_text(_BROKEN_MIGRATION)
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        before = await _snapshot(conn)
+        tables_before = await _table_names(conn)
+    finally:
+        await conn.close()
+
+    with pytest.raises(MigrationError, match="0002 failed halfway"):
+        await open_database(database_url)
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert await _snapshot(conn) == before
+        assert await _table_names(conn) == tables_before
+        assert "widgets" not in tables_before
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+    finally:
+        await conn.close()
+
+
+# Creates a table, rewrites rows, then fails: none of it may survive.
+_BROKEN_MIGRATION = """
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0002"
+down_revision = "0001"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.create_table("widgets", sa.Column("id", sa.Integer(), primary_key=True))
+    op.execute("INSERT INTO widgets VALUES (1)")
+    op.execute("UPDATE threads SET agent_version = 'changed'")
+    op.execute("DELETE FROM oauth_states")
+    raise RuntimeError("0002 failed halfway")
+
+
+def downgrade() -> None:
+    op.drop_table("widgets")
+"""
+
+
+async def _table_names(conn: asyncpg.Connection) -> list[str]:
+    rows = await conn.fetch(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+    )
+    return [row["tablename"] for row in rows]
+
+
+async def _snapshot_with_rows(conn: asyncpg.Connection) -> dict[str, list[dict[str, Any]]]:
     """Put a row in every legacy table, then snapshot all of them."""
     await conn.execute(
         """
@@ -172,16 +312,11 @@ async def _snapshot_with_rows(conn: asyncpg.Connection) -> dict[str, list]:
     return await _snapshot(conn)
 
 
-async def _snapshot(conn: asyncpg.Connection) -> dict[str, list]:
+async def _snapshot(conn: asyncpg.Connection) -> dict[str, list[dict[str, Any]]]:
     return {
         table: [dict(r) for r in await conn.fetch(f"SELECT * FROM {table} ORDER BY 1")]
         for table in sorted(metadata.tables)
     }
-
-
-def _diff(conn: Connection) -> list:
-    context = MigrationContext.configure(conn, opts=migration_options(conn))
-    return compare_metadata(context, metadata)
 
 
 def _dsn(url: str) -> str:

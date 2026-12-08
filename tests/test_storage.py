@@ -1,20 +1,31 @@
 """aug.storage on SQLite: migrations build schema.metadata exactly, and only it."""
 
+from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from alembic import command
-from alembic.autogenerate import compare_metadata
-from alembic.migration import MigrationContext
+from fastapi import FastAPI
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateTable, DefaultClause
 
+from aug.app import lifespan
 from aug.storage import Database, MigrationError, get_database, open_database
 from aug.storage import database as database_module
-from aug.storage.database import alembic_config, migration_options
+from aug.storage.database import FOREIGN_TABLES, alembic_config, migration_options
 from aug.storage.schema import metadata, reminders, scheduled_tasks
+from tests.fixtures.storage import (
+    PENDING_IDX_PREDICATE,
+    index_predicates,
+    schema_differences,
+    use_temp_migrations,
+    with_widgets,
+    without,
+)
 
 _AUG_TABLES = {
     "threads",
@@ -27,7 +38,7 @@ _AUG_TABLES = {
 
 
 @pytest.fixture
-async def database(tmp_path: Path):
+async def database(tmp_path: Path) -> AsyncIterator[Database]:
     db = Database(f"sqlite+aiosqlite:///{tmp_path / 'aug.db'}")
     yield db
     await db.dispose()
@@ -56,7 +67,7 @@ async def test_upgrade_on_empty_database_matches_metadata(database: Database) ->
     await database.migrate()
 
     async with database.connect() as conn:
-        assert await conn.run_sync(_diff) == []
+        assert await conn.run_sync(schema_differences) == []
         assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
         assert (await conn.execute(text("SELECT version_num FROM alembic_version"))).all() == [
             ("0001",)
@@ -68,16 +79,78 @@ async def test_migrate_twice_is_a_no_op(database: Database) -> None:
     await database.migrate()
 
     async with database.connect() as conn:
-        assert await conn.run_sync(_diff) == []
+        assert await conn.run_sync(schema_differences) == []
 
 
-async def test_downgrade_drops_everything_0001_created(database: Database) -> None:
+async def test_baseline_refuses_downgrade_and_keeps_its_tables(database: Database) -> None:
+    await database.migrate()
+    async with database.begin() as conn:
+        await conn.execute(text("INSERT INTO threads VALUES ('rest-1', 'v13_kimi', 0, 0)"))
+
+    async with database.connect() as conn:
+        with pytest.raises(NotImplementedError, match="drop the database"):
+            await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "base"))
+        await conn.rollback()
+
+    async with database.connect() as conn:
+        assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
+        assert (await conn.execute(text("SELECT thread_id FROM threads"))).all() == [("rest-1",)]
+
+
+async def test_table_removed_from_schema_is_reported(database: Database) -> None:
+    async with database.begin() as conn:
+        for name in FOREIGN_TABLES - {"alembic_version"}:
+            await conn.execute(text(f"CREATE TABLE {name} (id TEXT PRIMARY KEY)"))
     await database.migrate()
 
     async with database.connect() as conn:
-        await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "base"))
-        await conn.commit()
-        assert set(await conn.run_sync(_table_names)) == {"alembic_version"}
+        differences = await conn.run_sync(schema_differences, without("threads"))
+
+    assert [(d[0], d[1].name) for d in differences] == [("remove_table", "threads")]
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "default"),
+    [
+        ("scheduled_tasks", "enabled", None),
+        ("oauth_tokens", "created_at", None),
+        ("oauth_tokens", "scopes", None),
+        ("oauth_tokens", "scopes", "read"),
+    ],
+)
+async def test_changed_server_default_is_reported(
+    database: Database, table: str, column: str, default: str | None
+) -> None:
+    await database.migrate()
+    target = without(table, column, server_default=None)
+    if default is not None:
+        target.tables[table].c[column].server_default = DefaultClause(default)
+
+    async with database.connect() as conn:
+        differences = await conn.run_sync(schema_differences, target)
+
+    assert [(d[0][0], d[0][2], d[0][3]) for d in differences] == [("modify_default", table, column)]
+
+
+async def test_pending_reminders_index_is_partial(database: Database) -> None:
+    await database.migrate()
+
+    async with database.connect() as conn:
+        predicates = await conn.run_sync(index_predicates, "reminders")
+
+    assert predicates == {"reminders_pending_idx": PENDING_IDX_PREDICATE["sqlite"]}
+
+
+async def test_full_index_in_place_of_partial_is_reported(database: Database) -> None:
+    await database.migrate()
+    async with database.begin() as conn:
+        await conn.execute(text("DROP INDEX reminders_pending_idx"))
+        await conn.execute(text("CREATE INDEX reminders_pending_idx ON reminders (trigger_at)"))
+
+    async with database.connect() as conn:
+        assert await conn.run_sync(schema_differences) == [
+            ("index_predicate", "reminders_pending_idx", None, "fired = 0")
+        ]
 
 
 async def test_tables_aug_does_not_own_are_left_alone(database: Database) -> None:
@@ -88,12 +161,14 @@ async def test_tables_aug_does_not_own_are_left_alone(database: Database) -> Non
     await database.migrate()
 
     async with database.connect() as conn:
-        assert await conn.run_sync(_diff) == []
+        assert await conn.run_sync(schema_differences) == []
         rows = (await conn.execute(text("SELECT thread_id FROM checkpoints"))).all()
         assert rows == [("t1",)]
 
 
-async def test_failed_migration_raises_migration_error(database: Database, monkeypatch) -> None:
+async def test_failed_migration_raises_migration_error(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def broken(connection: Connection) -> None:
         raise ValueError("boom")
 
@@ -110,6 +185,80 @@ async def test_open_database_waits_and_migrates(tmp_path: Path) -> None:
             assert _AUG_TABLES <= set(await conn.run_sync(_table_names))
     finally:
         await db.dispose()
+
+
+async def test_open_database_disposes_engine_when_migration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(connection: Connection) -> None:
+        raise ValueError("boom")
+
+    disposed: list[Database] = []
+    original_dispose = Database.dispose
+
+    async def recording_dispose(self: Database) -> None:
+        disposed.append(self)
+        await original_dispose(self)
+
+    monkeypatch.setattr(database_module, "_upgrade_to_head", broken)
+    monkeypatch.setattr(Database, "dispose", recording_dispose)
+
+    with pytest.raises(MigrationError, match="boom"):
+        await open_database(f"sqlite+aiosqlite:///{tmp_path / 'aug.db'}")
+
+    assert len(disposed) == 1
+
+
+async def test_lifespan_disposes_database_when_later_startup_fails() -> None:
+    database = MagicMock(dispose=AsyncMock())
+
+    with (
+        _lifespan_patches(open_database=AsyncMock(return_value=database)),
+        patch("aug.app.create_pool", new=AsyncMock(side_effect=OSError("pool down"))),
+    ):
+        with pytest.raises(OSError, match="pool down"):
+            async with lifespan(FastAPI()):
+                pass
+
+    database.dispose.assert_awaited_once()
+
+
+async def test_lifespan_stops_before_anything_else_when_migration_fails() -> None:
+    create_pool = AsyncMock()
+
+    with (
+        _lifespan_patches(open_database=AsyncMock(side_effect=MigrationError("boom"))),
+        patch("aug.app.create_pool", new=create_pool),
+    ):
+        with pytest.raises(MigrationError):
+            async with lifespan(FastAPI()):
+                pass
+
+    create_pool.assert_not_awaited()
+
+
+async def test_generated_migration_applies_on_sqlite(
+    database: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = use_temp_migrations(tmp_path, monkeypatch)
+    await database.migrate()
+    target = with_widgets()
+    monkeypatch.setattr(database_module, "metadata", target)
+
+    path = await database.make_migration("add widgets")
+    await database.migrate()
+
+    assert path == versions / path.name
+    assert path.name.startswith("0002_")
+    source = path.read_text()
+    assert "postgres_only('gen_random_uuid()')" in source
+    assert "sa.func.now()" in source
+    async with database.begin() as conn:
+        assert await conn.run_sync(schema_differences, target) == []
+        await conn.execute(text("INSERT INTO widgets (id, label) VALUES (x'01', 'w')"))
+        row = (await conn.execute(text("SELECT label, created_at FROM widgets"))).one()
+        assert row.label == "w"
+        assert row.created_at is not None
 
 
 async def test_wait_until_ready_gives_up(tmp_path: Path) -> None:
@@ -140,16 +289,23 @@ def test_plain_postgres_url_uses_asyncpg() -> None:
     assert db.url == "postgresql+asyncpg://u:p@localhost:5432/aug"
 
 
-def test_get_database_before_startup_raises(monkeypatch) -> None:
+def test_get_database_before_startup_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(database_module, "_database", None)
 
     with pytest.raises(RuntimeError, match="not initialized"):
         get_database()
 
 
-def _diff(conn: Connection) -> list:
-    context = MigrationContext.configure(conn, opts=migration_options(conn))
-    return compare_metadata(context, metadata)
+def _lifespan_patches(open_database: AsyncMock) -> ExitStack:
+    """The lifespan up to the database, with everything before it stubbed."""
+    stack = ExitStack()
+    settings = MagicMock(DEBUG=True, DATABASE_URL="postgresql+asyncpg://t:t@localhost/t")
+    stack.enter_context(patch("aug.app.get_settings", return_value=settings))
+    stack.enter_context(patch("aug.app.configure_logging"))
+    stack.enter_context(patch("aug.app.init_workspace"))
+    stack.enter_context(patch("aug.app.set_database"))
+    stack.enter_context(patch("aug.app.open_database", new=open_database))
+    return stack
 
 
 def _table_names(conn: Connection) -> list[str]:

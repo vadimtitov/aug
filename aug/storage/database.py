@@ -15,8 +15,9 @@ from typing import Any
 from alembic import command
 from alembic.autogenerate.api import AutogenContext
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Connection, text
+from sqlalchemy import Column, Connection, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.sql.functions import FunctionElement
@@ -27,6 +28,19 @@ from aug.storage.schema import metadata
 logger = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+# Tables in AUG's database that AUG does not own, so migrations never create, change
+# or drop them: LangGraph's checkpointer tables, and Alembic's own revision table.
+# Every other table is AUG's — removing one from schema.py makes autogenerate drop it.
+FOREIGN_TABLES = frozenset(
+    {
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "checkpoint_migrations",
+        "alembic_version",
+    }
+)
 
 _READY_TIMEOUT_SECONDS = 90.0
 _MAX_RETRY_DELAY_SECONDS = 10.0
@@ -78,9 +92,10 @@ class Database:
         logger.info("Database schema at %s", _head_revision())
 
     async def make_migration(self, message: str) -> Path:
-        """Write the next numbered migration: what ``schema.metadata`` declares that the
-        database (which must be at the newest migration) does not have yet. Returns the
-        new file, to review before committing."""
+        """Write the next numbered migration: how the database (which must be at the
+        newest migration) differs from ``schema.metadata`` — what it lacks, and AUG
+        tables it has that are no longer declared. Returns the new file, to review
+        before committing."""
         async with self.engine.connect() as conn:
             return await conn.run_sync(_autogenerate, message)
 
@@ -97,26 +112,33 @@ class Database:
 
 
 async def open_database(url: str) -> Database:
-    """Connect to ``url``, wait until it answers and migrate it to the newest schema."""
+    """Connect to ``url``, wait until it answers and migrate it to the newest schema.
+
+    If either step fails the engine is disposed before the error propagates.
+    """
     database = Database(url)
-    await database.wait_until_ready()
-    await database.migrate()
+    try:
+        await database.wait_until_ready()
+        await database.migrate()
+    except BaseException:
+        await database.dispose()
+        raise
     return database
 
 
 def migration_options(connection: Connection) -> dict[str, Any]:
     """How Alembic sees AUG's schema — shared by ``env.py`` and the schema tests.
 
-    Alembic only ever looks at the tables declared in ``schema.metadata``; other
-    tables in the same database (LangGraph's checkpoints) are invisible to it.
-    Server defaults are compared on PostgreSQL only: Alembic's SQLite comparison
-    misreads an empty-string default as a change. Generated migrations keep
-    ``postgres_only`` and SQL function defaults portable (see ``_render_item``).
+    Every table in the database is AUG's except ``FOREIGN_TABLES``, which Alembic
+    never sees: a table dropped from ``schema.py`` shows up as a removal. Server
+    defaults are compared on every dialect (see ``_compare_server_default`` for the
+    one SQLite quirk). Generated migrations keep ``postgres_only`` and SQL function
+    defaults portable (see ``_render_item``).
     """
     return {
         "target_metadata": metadata,
         "include_name": _is_owned,
-        "compare_server_default": connection.dialect.name == "postgresql",
+        "compare_server_default": _compare_server_default,
         "render_as_batch": connection.dialect.name == "sqlite",
         "render_item": _render_item,
     }
@@ -186,7 +208,29 @@ def _render_item(type_: str, obj: object, autogen_context: AutogenContext) -> st
     return False
 
 
+def _compare_server_default(
+    context: MigrationContext,
+    inspected_column: Column[Any],
+    metadata_column: Column[Any],
+    inspected_default: str | None,
+    metadata_default: DefaultClause | None,
+    rendered_metadata_default: str | None,
+) -> bool | None:
+    """Alembic's own comparison (``None``), except one SQLite false positive.
+
+    SQLite reflects an empty-string default as ``('')``, which Alembic reads as
+    differing from the declared ``""``; that pair is equal (``False`` = no change).
+    """
+    if (
+        context.dialect.name == "sqlite"
+        and inspected_default == "('')"
+        and rendered_metadata_default == ""
+    ):
+        return False
+    return None
+
+
 def _is_owned(name: str | None, type_: str, parent_names: dict[str, str | None]) -> bool:
     if type_ == "table":
-        return name in metadata.tables
+        return name not in FOREIGN_TABLES
     return True

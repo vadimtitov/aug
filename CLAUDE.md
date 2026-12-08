@@ -234,7 +234,8 @@ anything uses it; a failed migration stops the boot.
    `aug/storage/migrations/versions/` against `DATABASE_URL`, which must be at the
    newest migration (`make migrate`; the dev compose exposes postgres on localhost:5432).
 3. Review the generated file: it is a draft. Existing installs must survive it
-   (inspect before create, data steps idempotent), and its `downgrade()` must undo it.
+   (inspect before create, data steps idempotent), and its `downgrade()` must undo it
+   (only the baseline `0001` has no downgrade).
 4. Commit it with the `schema.py` change. `tests/test_storage.py` fails if the two
    disagree.
 
@@ -243,8 +244,10 @@ Rules:
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL outside `aug/storage`. True once A5 lands; until then only the existing
   asyncpg queries (`aug/utils/db.py`'s pool) remain outside, and nothing new joins them.
-- Alembic never touches tables it does not own (LangGraph's checkpoints): `env.py`
-  only sees `schema.metadata`.
+- Every table in the database is AUG's except `FOREIGN_TABLES` in
+  `aug/storage/database.py` (LangGraph's checkpoint tables, `alembic_version`), which
+  Alembic never touches. Removing a table from `schema.py` generates its drop; a new
+  non-AUG table in the same database goes into `FOREIGN_TABLES` first.
 - Alembic is configured in code (`aug/storage/database.py`), not `alembic.ini`; run it
   through `make migrate` / `make migration` (`python -m aug.storage`).
 - PostgreSQL tests: `@pytest.mark.postgres`, skipped unless `TEST_POSTGRES_URL` is set

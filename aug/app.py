@@ -146,104 +146,107 @@ async def lifespan(app: FastAPI):
     database = await open_database(get_settings().DATABASE_URL)
     set_database(database)
 
-    # asyncpg pool, for the queries that have not moved to aug.storage yet
-    pool = await create_pool(get_settings().DATABASE_URL)
-    app.state.db_pool = pool
-    set_pool(pool)
+    # The engine is disposed however startup or shutdown ends.
+    try:
+        # asyncpg pool, for the queries that have not moved to aug.storage yet
+        pool = await create_pool(get_settings().DATABASE_URL)
+        app.state.db_pool = pool
+        set_pool(pool)
 
-    # LangGraph Postgres checkpointer
-    # Strip the +asyncpg driver suffix — psycopg expects a plain postgres:// URI.
-    dsn = re.sub(r"^postgresql\+asyncpg://", "postgresql://", get_settings().DATABASE_URL)
-    async with _checkpointer_context(dsn) as checkpointer:
-        app.state.checkpointer = checkpointer
+        # LangGraph Postgres checkpointer
+        # Strip the +asyncpg driver suffix — psycopg expects a plain postgres:// URI.
+        dsn = re.sub(r"^postgresql\+asyncpg://", "postgresql://", get_settings().DATABASE_URL)
+        async with _checkpointer_context(dsn) as checkpointer:
+            app.state.checkpointer = checkpointer
 
-        # OAuth — provider registry, and the transport the flow uses (None = default).
-        app.state.oauth_providers = ProviderRegistry(PROVIDERS_FILE)
-        app.state.oauth_transport = None
-        # Both public OAuth endpoints are unauthenticated by necessity — see the
-        # design doc.  Per client IP, refused before any database work happens.
-        app.state.oauth_start_limiter = RateLimiter(limit=30, per_seconds=3600)
-        app.state.oauth_callback_limiter = RateLimiter(limit=10, per_seconds=60)
+            # OAuth — provider registry, and the transport the flow uses (None = default).
+            app.state.oauth_providers = ProviderRegistry(PROVIDERS_FILE)
+            app.state.oauth_transport = None
+            # Both public OAuth endpoints are unauthenticated by necessity — see the
+            # design doc.  Per client IP, refused before any database work happens.
+            app.state.oauth_start_limiter = RateLimiter(limit=30, per_seconds=3600)
+            app.state.oauth_callback_limiter = RateLimiter(limit=10, per_seconds=60)
 
-        # Interface registry — keyed by interface name, used for proactive notifications
-        app.state.interfaces = {}
+            # Interface registry — keyed by interface name, used for proactive notifications
+            app.state.interfaces = {}
 
-        # Live browser view — lazy; the screencast only runs while someone watches.
-        app.state.browser_view_hub = BrowserViewHub(get_settings().BROWSER_CDP_URL)
+            # Live browser view — lazy; the screencast only runs while someone watches.
+            app.state.browser_view_hub = BrowserViewHub(get_settings().BROWSER_CDP_URL)
 
-        # Before Telegram starts polling, so no message reaches a deleted agent version.
-        migrate_conversations()
+            # Before Telegram starts polling, so no message reaches a deleted agent version.
+            migrate_conversations()
 
-        # Before Telegram starts polling, so the first message already finds a harness.
-        # Agents rebuilt by configure_mcp_tools() below get fresh harnesses on first use.
-        configure_harnesses(checkpointer)
+            # Before Telegram starts polling, so the first message already finds a harness.
+            # Agents rebuilt by configure_mcp_tools() below get fresh harnesses on first use.
+            configure_harnesses(checkpointer)
 
-        telegram = TelegramInterface()
-        await telegram.start_polling(app)
+            telegram = TelegramInterface()
+            await telegram.start_polling(app)
 
-        # MCP servers — connects before the profiles' tool lists are finalized, so
-        # the agent that gets built (or resumed from a checkpoint) sees whichever
-        # servers were actually reachable this boot. Bounded by its own overall
-        # deadline; a server that never comes up just isn't in the tool list.
-        mcp_manager = MCPManager()
-        await mcp_manager.load_all(base_tool_names=base_tool_names())
-        configure_mcp_tools(mcp_manager.tools)
-        harness_stack = AsyncExitStack()
-        for harness in harnesses():
-            await harness_stack.enter_async_context(
-                harness.running(on_unsolicited=deliver_unsolicited)
+            # MCP servers — connects before the profiles' tool lists are finalized, so
+            # the agent that gets built (or resumed from a checkpoint) sees whichever
+            # servers were actually reachable this boot. Bounded by its own overall
+            # deadline; a server that never comes up just isn't in the tool list.
+            mcp_manager = MCPManager()
+            await mcp_manager.load_all(base_tool_names=base_tool_names())
+            configure_mcp_tools(mcp_manager.tools)
+            harness_stack = AsyncExitStack()
+            for harness in harnesses():
+                await harness_stack.enter_async_context(
+                    harness.running(on_unsolicited=deliver_unsolicited)
+                )
+            set_mcp_manager(mcp_manager)
+            app.state.mcp_manager = mcp_manager
+            mcp_outcomes = await mcp_manager.reconcile_operations()
+
+            set_app(app)
+            await job_runner.start()
+            scheduler_task = await start_scheduler(app)
+
+            # Pre-resolve installed skills' PEP 723 dependencies so the first agent run after
+            # a rebuild doesn't stall on downloads. Background + best-effort: never blocks
+            # startup, runs off the event loop (uv shells out, which is blocking).
+            warmup_task = asyncio.create_task(asyncio.to_thread(warm_all_skills))
+
+            # Loopback token gateway — lets the agent use OAuth credentials it cannot read.
+            gateway_task = asyncio.create_task(serve_gateway(app.state))
+
+            announce_task = asyncio.create_task(_announce_startup(app, mcp_outcomes))
+
+            sys.stdout.flush()
+            sys.stdout.write(_BANNER)
+            sys.stdout.flush()
+            settings = get_settings()
+            mcp_active = sum(1 for h in mcp_manager.health.values() if h.status == "active")
+            logger.info(
+                "AUG startup complete — version=%s telegram=%s brave=%s gmail=%s portainer=%s "
+                "mcp_servers=%d/%d mcp_tools=%d",
+                __version__,
+                bool(settings.TELEGRAM_BOT_TOKEN),
+                bool(settings.BRAVE_API_KEY),
+                bool(settings.GMAIL_CLIENT_ID),
+                bool(settings.PORTAINER_URL),
+                mcp_active,
+                len(mcp_manager.health),
+                len(mcp_manager.tools),
             )
-        set_mcp_manager(mcp_manager)
-        app.state.mcp_manager = mcp_manager
-        mcp_outcomes = await mcp_manager.reconcile_operations()
+            yield
 
-        set_app(app)
-        await job_runner.start()
-        scheduler_task = await start_scheduler(app)
+            gateway_task.cancel()
+            announce_task.cancel()
+            await job_runner.stop()
+            scheduler_task.cancel()
+            warmup_task.cancel()
+            await stop_scheduler(app)
+            await telegram.stop_polling(app)
+            await harness_stack.aclose()
+            await app.state.browser_view_hub.aclose()
+            await mcp_manager.aclose()
 
-        # Pre-resolve installed skills' PEP 723 dependencies so the first agent run after
-        # a rebuild doesn't stall on downloads. Background + best-effort: never blocks
-        # startup, runs off the event loop (uv shells out, which is blocking).
-        warmup_task = asyncio.create_task(asyncio.to_thread(warm_all_skills))
-
-        # Loopback token gateway — lets the agent use OAuth credentials it cannot read.
-        gateway_task = asyncio.create_task(serve_gateway(app.state))
-
-        announce_task = asyncio.create_task(_announce_startup(app, mcp_outcomes))
-
-        sys.stdout.flush()
-        sys.stdout.write(_BANNER)
-        sys.stdout.flush()
-        settings = get_settings()
-        mcp_active = sum(1 for h in mcp_manager.health.values() if h.status == "active")
-        logger.info(
-            "AUG startup complete — version=%s telegram=%s brave=%s gmail=%s portainer=%s "
-            "mcp_servers=%d/%d mcp_tools=%d",
-            __version__,
-            bool(settings.TELEGRAM_BOT_TOKEN),
-            bool(settings.BRAVE_API_KEY),
-            bool(settings.GMAIL_CLIENT_ID),
-            bool(settings.PORTAINER_URL),
-            mcp_active,
-            len(mcp_manager.health),
-            len(mcp_manager.tools),
-        )
-        yield
-
-        gateway_task.cancel()
-        announce_task.cancel()
-        await job_runner.stop()
-        scheduler_task.cancel()
-        warmup_task.cancel()
-        await stop_scheduler(app)
-        await telegram.stop_polling(app)
-        await harness_stack.aclose()
-        await app.state.browser_view_hub.aclose()
-        await mcp_manager.aclose()
-
-    # Shutdown
-    await pool.close()
-    await database.dispose()
+        # Shutdown
+        await pool.close()
+    finally:
+        await database.dispose()
     logger.info("AUG shutdown complete.")
 
 

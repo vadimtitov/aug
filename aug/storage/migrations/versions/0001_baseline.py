@@ -13,6 +13,9 @@ The old boot also copied unfired future ``reminders`` into ``scheduled_tasks``. 
 step is gone: nothing has written ``reminders`` since the reminder loop was removed,
 and the copy ran (idempotently) on every boot since, so there is nothing left to move.
 
+There is no way back from the baseline: ``downgrade()`` refuses, because on an
+adopted install it would drop tables (and rows) this migration never created.
+
 Defined here in full rather than imported from ``schema.py``: a migration describes
 the schema as it was at its revision, and ``schema.py`` moves on.
 """
@@ -53,10 +56,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    for name, table, _columns, _options in _INDEXES:
-        op.drop_index(name, table_name=table)
-    for name in reversed(_TABLES):
-        op.drop_table(name)
+    # Most installs had these tables, and their rows, long before this migration
+    # adopted them; dropping them here would destroy production data.
+    raise NotImplementedError("0001 is the baseline; to start over drop the database")
 
 
 def _threads() -> list[SchemaItem]:
