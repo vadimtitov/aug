@@ -249,7 +249,7 @@ Rules:
   Alembic never touches. Removing a table from `schema.py` generates its drop; a new
   non-AUG table in the same database goes into `FOREIGN_TABLES` first.
 - Alembic is configured in code (`aug/storage/database.py`), not `alembic.ini`; AUG applies
-  migrations at boot; new ones are written with `make migration` (`python -m aug.storage`).
+  migrations at boot; new ones are written with `make migration` (`scripts/make_migration.py`).
 - PostgreSQL tests: `@pytest.mark.postgres`, skipped unless `TEST_POSTGRES_URL` is set
   (see `tests/test_storage_postgres.py`).
 

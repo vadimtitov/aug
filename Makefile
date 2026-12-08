@@ -33,7 +33,7 @@ format:
 # Brings DATABASE_URL to the newest migration first, then writes the next one. Review it.
 migration:
 	@test -n "$(m)" || (echo 'usage: make migration m="what changed"' && exit 1)
-	.venv/bin/python -m aug.storage migration -m "$(m)"
+	.venv/bin/python scripts/make_migration.py -m "$(m)"
 	.venv/bin/ruff format aug/storage/migrations/versions
 	.venv/bin/ruff check --fix aug/storage/migrations/versions
 

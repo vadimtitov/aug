@@ -1,10 +1,10 @@
-"""Write the next migration from the command line, against ``DATABASE_URL``.
+"""Write the next migration, against ``DATABASE_URL``. A developer tool, not part of AUG.
 
-    python -m aug.storage migration -m "message"
+Usage: make_migration.py -m "message"   (``make migration m="..."`` calls this)
 
 Brings the database to the newest migration first, then autogenerates the next one
-from how it differs from ``schema.py``. ``make migration m="..."`` calls this. Applying
-migrations needs no command: AUG migrates at boot.
+from how it differs from ``schema.py``. Applying migrations needs no command: AUG
+migrates at boot.
 """
 
 import argparse
@@ -16,10 +16,8 @@ from aug.storage.database import Database
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m aug.storage")
-    commands = parser.add_subparsers(dest="command", required=True)
-    migration = commands.add_parser("migration", help="autogenerate the next migration")
-    migration.add_argument("-m", "--message", required=True)
+    parser = argparse.ArgumentParser(description="Autogenerate the next migration.")
+    parser.add_argument("-m", "--message", required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     asyncio.run(_write_migration(args.message))
