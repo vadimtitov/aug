@@ -64,7 +64,7 @@ Each step that moves data ships its import as a data migration in the same PR.
   a database that already has (part of) the schema — every install from before
   migrations — is brought up to date without touching rows.
 - Upgrading an install: **back up** the database (and `data/`) → **migrate** (start the
-  new version, or `make migrate`) → **verify** (`/health`, the logs' "Database schema
+  new version; it migrates at boot) → **verify** (`/health`, the logs' "Database schema
   at …" line, a quick look at the moved data).
 - Downgrades exist for development (`0002` onwards); production rolls back by restoring
   the backup. The baseline `0001` has none: it adopted tables that installs already

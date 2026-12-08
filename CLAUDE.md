@@ -231,8 +231,8 @@ anything uses it; a failed migration stops the boot.
 
 1. Declare it in `aug/storage/schema.py` (short comment saying what it holds).
 2. `make migration m="add conversations"` — autogenerates the next numbered file in
-   `aug/storage/migrations/versions/` against `DATABASE_URL`, which must be at the
-   newest migration (`make migrate`; the dev compose exposes postgres on localhost:5432).
+   `aug/storage/migrations/versions/` against `DATABASE_URL` (the dev compose exposes
+   postgres on localhost:5432), after bringing that database to the newest migration.
 3. Review the generated file: it is a draft. Existing installs must survive it
    (inspect before create, data steps idempotent), and its `downgrade()` must undo it
    (only the baseline `0001` has no downgrade).
@@ -248,8 +248,8 @@ Rules:
   `aug/storage/database.py` (LangGraph's checkpoint tables, `alembic_version`), which
   Alembic never touches. Removing a table from `schema.py` generates its drop; a new
   non-AUG table in the same database goes into `FOREIGN_TABLES` first.
-- Alembic is configured in code (`aug/storage/database.py`), not `alembic.ini`; run it
-  through `make migrate` / `make migration` (`python -m aug.storage`).
+- Alembic is configured in code (`aug/storage/database.py`), not `alembic.ini`; AUG applies
+  migrations at boot; new ones are written with `make migration` (`python -m aug.storage`).
 - PostgreSQL tests: `@pytest.mark.postgres`, skipped unless `TEST_POSTGRES_URL` is set
   (see `tests/test_storage_postgres.py`).
 

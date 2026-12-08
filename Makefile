@@ -1,4 +1,4 @@
-.PHONY: run down rebuild test lint format check logs shell migrate migration
+.PHONY: run down rebuild test lint format check logs shell migration
 
 # Build and start — streams aug + postgres logs, suppresses chromium noise
 run:
@@ -29,12 +29,8 @@ lint:
 format:
 	.venv/bin/ruff format .
 
-# Upgrade the database at DATABASE_URL to the newest migration (AUG also does this at boot)
-migrate:
-	.venv/bin/python -m aug.storage migrate
-
 # Write the next migration from schema.py changes: make migration m="add conversations"
-# Needs DATABASE_URL at the newest migration (make migrate first). Review the file.
+# Brings DATABASE_URL to the newest migration first, then writes the next one. Review it.
 migration:
 	@test -n "$(m)" || (echo 'usage: make migration m="what changed"' && exit 1)
 	.venv/bin/python -m aug.storage migration -m "$(m)"
