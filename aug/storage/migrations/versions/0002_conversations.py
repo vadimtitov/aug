@@ -196,7 +196,9 @@ def downgrade() -> None:
             [
                 {
                     "thread_id": row.conversation_id.removeprefix("rest-"),
-                    "agent_version": row.agent_version or _NO_SELECTION,
+                    "agent_version": (
+                        _NO_SELECTION if row.agent_version is None else row.agent_version
+                    ),
                     "created_at": _utc(row.created_at),
                     "updated_at": _utc(row.updated_at),
                 }

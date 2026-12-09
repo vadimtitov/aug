@@ -323,12 +323,18 @@ async def test_rows_already_in_conversations_are_kept(at_0001: Database, data_di
 async def test_downgrade_restores_threads_and_upgrade_imports_again(
     at_0001: Database, data_dir: Path
 ) -> None:
-    await _add_threads(at_0001, ("abc", "v13_kimi", _T1, _T2), ("dflt", "default", _T1, _T2))
+    await _add_threads(
+        at_0001,
+        ("abc", "v13_kimi", _T1, _T2),
+        ("dflt", "default", _T1, _T2),
+        ("empty", "", _T1, _T2),
+    )
     files = _write(data_dir, settings=_SETTINGS, state=_STATE)
     await at_0001.migrate()
     imported = await _conversations(at_0001)
-    # A thread's "default" is no selection, stored as NULL.
+    # A thread's "default" is no selection, stored as NULL; an empty name is kept.
     assert _shape(imported["rest-dflt"]) == ("rest_api", None, 0)
+    assert _shape(imported["rest-empty"]) == ("rest_api", "", 0)
 
     async with at_0001.connect() as conn:
         await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0001"))
@@ -344,6 +350,7 @@ async def test_downgrade_restores_threads_and_upgrade_imports_again(
     ] == [
         ("abc", "v13_kimi", _T1, _T2),
         ("dflt", "default", _T1, _T2),
+        ("empty", "", _T1, _T2),
         (
             "legacy",
             "v11_kimi",
@@ -363,6 +370,7 @@ async def test_downgrade_restores_threads_and_upgrade_imports_again(
 
     again = await _conversations(at_0001)
     assert {k: _shape(r) for k, r in again.items()} == {k: _shape(r) for k, r in imported.items()}
+    assert _shape(again["rest-empty"]) == ("rest_api", "", 0)
     assert (again["rest-abc"]["created_at"], again["rest-abc"]["updated_at"]) == (_T1, _T2)
 
 
