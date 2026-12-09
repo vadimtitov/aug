@@ -30,7 +30,9 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   (`postgres_only`). AUG runs on PostgreSQL; the schema and the data
   modules also run on SQLite (the tests use it): uuids and "now" are computed in
   Python, and every datetime is bound as UTC and returned timezone-aware (SQLite
-  stores it naive).
+  stores it naive). "Now" comes only from `timestamps.now(session)`, which takes the
+  session's connection first: a call may wait for a pooled connection without limit,
+  and a time read before that wait would let an expired claim through.
 - Every table in the database is AUG's except a fixed, named set of foreign ones
   (`FOREIGN_TABLES` in `database.py`: LangGraph's `checkpoints`, `checkpoint_blobs`,
   `checkpoint_writes`, `checkpoint_migrations`, and `alembic_version`), which no

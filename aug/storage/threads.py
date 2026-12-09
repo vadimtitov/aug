@@ -22,8 +22,8 @@ class Thread:
 
 async def create(thread_id: str, agent_version: str) -> Thread:
     """Record a new thread bound to ``agent_version``, created now."""
-    stamp = now()
     async with get_database().session() as session, session.begin():
+        stamp = await now(session)
         session.add(
             schema.Thread(
                 thread_id=thread_id,

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aug.storage import schema
 from aug.storage.database import get_database
@@ -70,7 +71,7 @@ async def create_start_token(token: str, provider: str, account: str) -> None:
                 token=token,
                 provider=provider,
                 account=account,
-                expires_at=now() + _CLAIMABLE_FOR,
+                expires_at=await now(session) + _CLAIMABLE_FOR,
             )
         )
 
@@ -78,12 +79,13 @@ async def create_start_token(token: str, provider: str, account: str) -> None:
 async def claim_start_token(token: str) -> ClaimedStartToken | None:
     """Consume a start-link token, or ``None`` if there is no live one."""
     table = schema.OAuthStartToken
-    statement = (
-        sa.delete(table)
-        .where(table.token == token, table.expires_at > now())
-        .returning(table.provider, table.account)
-    )
-    row = await _claim(statement)
+    async with get_database().session() as session, session.begin():
+        statement = (
+            sa.delete(table)
+            .where(table.token == token, table.expires_at > await now(session))
+            .returning(table.provider, table.account)
+        )
+        row = await _claim(session, statement)
     return ClaimedStartToken(provider=row.provider, account=row.account) if row else None
 
 
@@ -105,7 +107,7 @@ async def create_state(
                 code_verifier=code_verifier,
                 redirect_uri=redirect_uri,
                 issuer=issuer,
-                expires_at=now() + _CLAIMABLE_FOR,
+                expires_at=await now(session) + _CLAIMABLE_FOR,
             )
         )
 
@@ -117,14 +119,15 @@ async def claim_state(state: str) -> ClaimedState | None:
     callbacks with the same state cannot both get the row.
     """
     table = schema.OAuthState
-    statement = (
-        sa.delete(table)
-        .where(table.state == state, table.expires_at > now())
-        .returning(
-            table.provider, table.account, table.code_verifier, table.redirect_uri, table.issuer
+    async with get_database().session() as session, session.begin():
+        statement = (
+            sa.delete(table)
+            .where(table.state == state, table.expires_at > await now(session))
+            .returning(
+                table.provider, table.account, table.code_verifier, table.redirect_uri, table.issuer
+            )
         )
-    )
-    row = await _claim(statement)
+        row = await _claim(session, statement)
     if row is None:
         return None
     return ClaimedState(
@@ -173,36 +176,36 @@ async def save_token(
     table = schema.OAuthToken
     database = get_database()
     insert = _insert_for(database.engine.dialect.name)
-    stamp = now()
-    statement = insert(table).values(
-        provider=provider,
-        account=account,
-        access_token_enc=access_token_enc,
-        refresh_token_enc=refresh_token_enc,
-        token_type=token_type,
-        scopes=scopes,
-        expires_at=utc_or_none(expires_at),
-        needs_reauth=False,
-        last_error=None,
-        updated_at=stamp,
-    )
-    excluded = statement.excluded
-    statement = statement.on_conflict_do_update(
-        index_elements=[table.provider, table.account],
-        set_={
-            "access_token_enc": excluded.access_token_enc,
-            "refresh_token_enc": sa.func.coalesce(
-                excluded.refresh_token_enc, table.refresh_token_enc
-            ),
-            "token_type": excluded.token_type,
-            "scopes": excluded.scopes,
-            "expires_at": excluded.expires_at,
-            "needs_reauth": False,
-            "last_error": None,
-            "updated_at": stamp,
-        },
-    )
     async with database.session() as session, session.begin():
+        stamp = await now(session)
+        statement = insert(table).values(
+            provider=provider,
+            account=account,
+            access_token_enc=access_token_enc,
+            refresh_token_enc=refresh_token_enc,
+            token_type=token_type,
+            scopes=scopes,
+            expires_at=utc_or_none(expires_at),
+            needs_reauth=False,
+            last_error=None,
+            updated_at=stamp,
+        )
+        excluded = statement.excluded
+        statement = statement.on_conflict_do_update(
+            index_elements=[table.provider, table.account],
+            set_={
+                "access_token_enc": excluded.access_token_enc,
+                "refresh_token_enc": sa.func.coalesce(
+                    excluded.refresh_token_enc, table.refresh_token_enc
+                ),
+                "token_type": excluded.token_type,
+                "scopes": excluded.scopes,
+                "expires_at": excluded.expires_at,
+                "needs_reauth": False,
+                "last_error": None,
+                "updated_at": stamp,
+            },
+        )
         await session.execute(statement)
 
 
@@ -218,12 +221,12 @@ async def delete_token(provider: str, account: str) -> None:
 async def mark_needs_reauth(provider: str, account: str, error: str) -> None:
     """Flag the token of (provider, account) as dead, keeping the row and the error."""
     table = schema.OAuthToken
-    statement = (
-        sa.update(table)
-        .where(table.provider == provider, table.account == account)
-        .values(needs_reauth=True, last_error=error, updated_at=now())
-    )
     async with get_database().session() as session, session.begin():
+        statement = (
+            sa.update(table)
+            .where(table.provider == provider, table.account == account)
+            .values(needs_reauth=True, last_error=error, updated_at=await now(session))
+        )
         await session.execute(statement, execution_options={"synchronize_session": False})
 
 
@@ -251,11 +254,10 @@ async def list_connections() -> list[Connection]:
         ]
 
 
-async def _claim(statement: sa.Delete) -> sa.Row | None:
-    """Run a claiming ``DELETE … RETURNING`` in its own transaction."""
-    async with get_database().session() as session, session.begin():
-        result = await session.execute(statement, execution_options={"synchronize_session": False})
-        return result.first()
+async def _claim(session: AsyncSession, statement: sa.Delete) -> sa.Row | None:
+    """Run a claiming ``DELETE … RETURNING``: the row it deleted, if any."""
+    result = await session.execute(statement, execution_options={"synchronize_session": False})
+    return result.first()
 
 
 def _insert_for(dialect: str):

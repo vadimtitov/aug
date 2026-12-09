@@ -255,8 +255,9 @@ Rules:
   there (`tasks.py`, `oauth.py`, `threads.py`) of plain async functions, one short
   transaction each, that return frozen dataclasses, never ORM rows; callers import the
   module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
-  PostgreSQL and SQLite alike: "now" is computed in Python, datetimes go in and come
-  out as aware UTC.
+  PostgreSQL and SQLite alike: "now" is computed in Python with
+  `timestamps.now(session)` (it takes the session's connection first, so a wait for
+  the pool never makes it stale), datetimes go in and come out as aware UTC.
 - Every table in the database is AUG's except `FOREIGN_TABLES` in
   `aug/storage/database.py` (LangGraph's checkpoint tables, `alembic_version`), which
   Alembic never touches. Removing a table from `schema.py` generates its drop; a new

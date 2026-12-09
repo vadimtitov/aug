@@ -7,12 +7,14 @@ tests/test_storage_postgres.py), each in a fresh database at the newest migratio
 import asyncio
 import os
 import uuid
+from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from aug.storage import Database, StorageError, oauth, schema, tasks, threads
+from aug.storage import Database, StorageError, oauth, schema, tasks, threads, timestamps
 from aug.storage.tasks import ScheduledTask
 from tests.fixtures.storage import duplicate_name_error
 
@@ -316,6 +318,68 @@ async def test_expired_state_cannot_be_claimed(store: Database) -> None:
     assert await oauth.claim_state("st") is None
 
 
+# "Now" is read once the connection is held: a claim or a create queued behind a busy
+# pool sees the time it runs at, not the time it was called at.
+
+
+@pytest.mark.parametrize(
+    ("table", "create", "claim"),
+    [
+        (
+            schema.OAuthStartToken,
+            lambda: oauth.create_start_token("key", "spotify", "primary"),
+            lambda: oauth.claim_start_token("key"),
+        ),
+        (
+            schema.OAuthState,
+            lambda: oauth.create_state("key", "spotify", "primary", "v", "https://x/cb", None),
+            lambda: oauth.claim_state("key"),
+        ),
+    ],
+    ids=["start_token", "state"],
+)
+async def test_a_claim_that_waits_for_a_connection_past_expiry_gets_nothing(
+    one_connection: Database, clock: "_Clock", table, create, claim
+) -> None:
+    await create()
+
+    clock.advance(timedelta(minutes=9))  # claimable for one more minute
+    result = await _run_behind_a_held_connection(
+        one_connection, claim(), lambda: clock.advance(timedelta(minutes=2))
+    )
+
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("table", "create", "claim"),
+    [
+        (
+            schema.OAuthStartToken,
+            lambda: oauth.create_start_token("key", "spotify", "primary"),
+            lambda: oauth.claim_start_token("key"),
+        ),
+        (
+            schema.OAuthState,
+            lambda: oauth.create_state("key", "spotify", "primary", "v", "https://x/cb", None),
+            lambda: oauth.claim_state("key"),
+        ),
+    ],
+    ids=["start_token", "state"],
+)
+async def test_a_create_that_waits_for_a_connection_lives_ten_minutes_from_getting_it(
+    one_connection: Database, clock: "_Clock", table, create, claim
+) -> None:
+    called_at = clock.current
+    connected_at = called_at + timedelta(minutes=30)
+
+    await _run_behind_a_held_connection(one_connection, create(), lambda: clock.set(connected_at))
+
+    assert await _expires_at(one_connection, table, "key") >= connected_at + timedelta(minutes=10)
+    clock.advance(timedelta(minutes=9))
+    assert await claim() is not None
+
+
 @pytest.mark.postgres
 @pytest.mark.skipif(not _SERVER_URL, reason="TEST_POSTGRES_URL not set")
 @pytest.mark.parametrize("store", ["postgresql"], indirect=True)
@@ -546,3 +610,57 @@ async def _updated_at(store: Database, provider: str, account: str) -> datetime:
         )
     assert value is not None
     return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+class _Clock:
+    """Stands in for ``datetime`` inside aug.storage.timestamps: a time the test sets."""
+
+    def __init__(self, start: datetime) -> None:
+        self.current = start
+
+    def now(self, tz=None) -> datetime:
+        return self.current
+
+    def set(self, moment: datetime) -> None:
+        self.current = moment
+
+    def advance(self, by: timedelta) -> None:
+        self.current += by
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """aug.storage's "now", frozen until the test moves it."""
+    fake = _Clock(datetime.now(UTC).replace(microsecond=0))
+    monkeypatch.setattr(timestamps, "datetime", fake)
+    return fake
+
+
+@pytest.fixture
+async def one_connection(store: Database) -> AsyncIterator[Database]:
+    """``store`` behind a pool of a single connection, so holding it makes every
+    storage call wait — as a saturated production pool does."""
+    await store.engine.dispose()
+    store.engine = create_async_engine(
+        store.url,
+        connect_args=store._connect_args,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=None,
+    )
+    store._sessions = async_sessionmaker(store.engine, expire_on_commit=False)
+    return store
+
+
+async def _run_behind_a_held_connection(store: Database, call: Awaitable, meanwhile) -> object:
+    """Start ``call`` while the pool's only connection is borrowed, check it waits,
+    run ``meanwhile()``, then give the connection back and return ``call``'s result."""
+    held = await store.engine.connect()
+    try:
+        waiter = asyncio.ensure_future(call)
+        await asyncio.sleep(0.2)
+        assert not waiter.done(), "the call did not wait for the borrowed connection"
+        meanwhile()
+    finally:
+        await held.close()
+    return await asyncio.wait_for(waiter, timeout=5)

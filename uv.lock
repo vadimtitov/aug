@@ -371,7 +371,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "python-telegram-bot", extras = ["webhooks"], specifier = ">=21.0" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1" },
     { name = "tenacity", specifier = ">=8.0" },
     { name = "tld", specifier = ">=0.13" },
     { name = "trafilatura", specifier = ">=1.12" },

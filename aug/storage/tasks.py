@@ -156,13 +156,16 @@ async def mark_fired(task_id: str) -> bool:
 
     Returns ``True`` if the task was found and stamped, ``False`` if not found.
     """
-    statement = (
-        sa.update(schema.ScheduledTask)
-        .where(schema.ScheduledTask.id == _uuid(task_id))
-        .values(fired_at=now())
-        .returning(schema.ScheduledTask.id)
-    )
-    return await _changed_one(statement)
+    task_uuid = _uuid(task_id)
+    async with get_database().session() as session, session.begin():
+        statement = (
+            sa.update(schema.ScheduledTask)
+            .where(schema.ScheduledTask.id == task_uuid)
+            .values(fired_at=await now(session))
+            .returning(schema.ScheduledTask.id)
+        )
+        result = await session.execute(statement, execution_options={"synchronize_session": False})
+        return result.first() is not None
 
 
 async def delete(task_id: str) -> bool:

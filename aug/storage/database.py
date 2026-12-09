@@ -351,7 +351,8 @@ def _engine_url_and_connect_args(url: str) -> tuple[URL, dict[str, Any]]:
 def _driver_message(exc: DBAPIError) -> str:
     """The text the database driver gave ``exc`` (asyncpg's, sqlite3's), as AUG's
     tools reported it before SQLAlchemy: ``driver_exception`` unwraps the asyncpg
-    dialect's emulated DBAPI error to the asyncpg exception itself."""
+    dialect's emulated DBAPI error to the asyncpg exception itself. (It exists since
+    SQLAlchemy 2.1, hence the minimum in pyproject.toml.)"""
     try:
         return str(exc.driver_exception)
     except ValueError:  # an emulated error built without a driver exception
