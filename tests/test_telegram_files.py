@@ -61,11 +61,11 @@ def _media(data: bytes, **attrs) -> MagicMock:
 
 
 @pytest.fixture()
-def interface():
+def interface(db):
     tg = TelegramInterface()
     with (
         patch("aug.api.interfaces.telegram.interface.is_allowed", return_value=True),
-        patch.object(TelegramInterface, "get_agent_version", return_value="v"),
+        patch.object(TelegramInterface, "get_agent_version", new=AsyncMock(return_value="v")),
     ):
         yield tg
 

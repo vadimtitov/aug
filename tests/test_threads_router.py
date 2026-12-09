@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from aug.api.interfaces.rest import RestApiInterface
 from aug.api.interfaces.telegram import TelegramInterface
 from aug.app import create_app
-from aug.storage import threads
+from aug.core.registry import NEW_CONVERSATION_PROFILE
+from aug.storage import conversations
 
 _HEADERS = {"X-API-Key": "test-api-key"}
 
@@ -47,8 +49,9 @@ def test_create_get_delete(client: TestClient) -> None:
     assert body["created_at"] == body["updated_at"]
     assert datetime.fromisoformat(body["created_at"]).utcoffset() == timedelta(0)
     context_id = body["context_id"]
-    stored = client.portal.call(threads.get, context_id)  # type: ignore[union-attr]
-    assert stored is not None and stored.agent_version == "fake"
+    stored = client.portal.call(conversations.get, f"rest-{context_id}")  # type: ignore[union-attr]
+    assert stored is not None
+    assert (stored.interface, stored.agent_version) == ("rest_api", "fake")
 
     fetched = client.get(f"/threads/{context_id}", headers=_HEADERS)
 
@@ -64,6 +67,39 @@ def test_create_get_delete(client: TestClient) -> None:
 
     assert deleted.status_code == 204
     assert client.get(f"/threads/{context_id}", headers=_HEADERS).status_code == 404
+    assert client.portal.call(conversations.get, f"rest-{context_id}") is None  # type: ignore[union-attr]
+
+
+def test_chat_without_an_agent_runs_on_the_threads_agent(client: TestClient) -> None:
+    """The one visible change of the conversations table: the agent POST /threads
+    binds is what /chat/* uses when a request names none (it used to be write-only,
+    and chat fell back to NEW_CONVERSATION_PROFILE)."""
+    context_id = client.post("/threads", json={"agent": "fake"}, headers=_HEADERS).json()[
+        "context_id"
+    ]
+
+    with patch.object(
+        RestApiInterface, "invoke", new=AsyncMock(return_value=("hi back", []))
+    ) as invoke:
+        response = client.post(
+            "/chat/invoke", json={"context_id": context_id, "message": "hi"}, headers=_HEADERS
+        )
+
+    assert response.status_code == 200
+    assert response.json()["agent"] == "fake"
+    assert invoke.await_args.args[1] == "fake"
+    status = client.get(f"/chat/{context_id}/status", headers=_HEADERS)
+    assert status.json()["agent"] == "fake"
+
+
+def test_chat_on_a_thread_nobody_created_runs_on_the_default(client: TestClient) -> None:
+    with patch.object(RestApiInterface, "invoke", new=AsyncMock(return_value=("hi", []))):
+        response = client.post(
+            "/chat/invoke", json={"context_id": "never-created", "message": "hi"}, headers=_HEADERS
+        )
+
+    assert response.status_code == 200
+    assert response.json()["agent"] == NEW_CONVERSATION_PROFILE
 
 
 def test_unknown_agent_is_refused_and_nothing_is_stored(client: TestClient) -> None:

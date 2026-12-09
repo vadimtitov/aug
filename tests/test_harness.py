@@ -680,7 +680,7 @@ async def test_push_waits_for_the_interface_turn_holding_the_run_lock() -> None:
 
     iface = MagicMock()
     iface.resolve_context = AsyncMock(return_value="tg-1-0")
-    iface.get_agent_version = MagicMock(return_value="v")
+    iface.get_agent_version = AsyncMock(return_value="v")
     iface.conversation_id = MagicMock(return_value="tg-1")
     iface.send_proactive_stream = AsyncMock(side_effect=_drain)
     app = MagicMock()
@@ -708,6 +708,7 @@ async def test_push_turn_error_raises_so_fire_task_retries() -> None:
 
     iface = MagicMock()
     iface.resolve_context = AsyncMock(return_value="tg-1-0")
+    iface.get_agent_version = AsyncMock(return_value="v")
     iface.conversation_id = MagicMock(return_value="tg-1")
     iface.send_proactive_stream = AsyncMock(side_effect=_drain)
     app = MagicMock()
@@ -738,6 +739,7 @@ async def test_a_failed_push_sends_nothing_before_the_retry() -> None:
 
     iface = MagicMock()
     iface.resolve_context = AsyncMock(return_value="tg-1-0")
+    iface.get_agent_version = AsyncMock(return_value="v")
     iface.conversation_id = MagicMock(return_value="tg-1")
     iface.send_proactive_stream = send_at_end
     app = MagicMock()
@@ -766,6 +768,7 @@ async def test_a_push_that_hangs_is_stopped_and_not_retried() -> None:
     harness, _ = _harness(_call("stubborn", {"seconds": 5}), AIMessage(content="never"))
     iface = MagicMock()
     iface.resolve_context = AsyncMock(return_value="tg-1-0")
+    iface.get_agent_version = AsyncMock(return_value="v")
     iface.conversation_id = MagicMock(return_value="tg-1")
     iface.send_proactive_stream = AsyncMock(side_effect=_drain)
     iface.send_proactive = AsyncMock()

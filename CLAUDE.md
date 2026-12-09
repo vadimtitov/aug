@@ -52,7 +52,7 @@ aug/
 │   │   └── interfaces/         ← BaseInterface + Telegram + REST: receive, build a Message, render events
 │   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
 │   │   │                          migrations/ (Alembic, numbered 0001…), one module per data area
-│   │   │                          (tasks.py, oauth.py, threads.py) — see "Storage" below
+│   │   │                          (tasks.py, oauth.py, conversations.py) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
 │       ├── storage.py          ← File storage abstraction
@@ -252,7 +252,7 @@ Rules:
   relationships or lazy loading. Rows are modified only inside `aug/storage`.
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL and no database driver outside `aug/storage`. Each data area has a module
-  there (`tasks.py`, `oauth.py`, `threads.py`) of plain async functions, one short
+  there (`tasks.py`, `oauth.py`, `conversations.py`) of plain async functions, one short
   transaction each, that return frozen dataclasses, never ORM rows; callers import the
   module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
   PostgreSQL and SQLite alike: "now" is computed in Python with
@@ -277,26 +277,19 @@ User-facing settings live in `/app/data/settings.json` and are a Pydantic model 
 `aug/utils/state.py` / `data/state.json`.)
 
 ```python
-from aug.utils.file_settings import ConversationSettings, load_settings, save_settings
+from aug.utils.file_settings import load_settings, update_settings
 
-s = load_settings()
-agent = s.conversations.get(conversation_id, ConversationSettings()).agent
+model = load_settings().tools.browser.model
+async with update_settings() as s:
+    s.tools.bash.blacklist.append("rm -rf /")
 ```
 
 ### Per-conversation settings
 
-Anything a user picks *for the place they are talking in* goes under `conversations`,
-keyed by a conversation ID:
-
-```json
-{
-  "conversations": {
-    "tg-82810876":            { "agent": "v13_kimi" },
-    "tg--1003820312204-topic-7": { "agent": "v13_glm" },
-    "rest-my-thread":         { "agent": "v13_kimi" }
-  }
-}
-```
+Anything a user picks *for the place they are talking in* is a column of the
+`conversations` table (`aug/storage/conversations.py`), one row per conversation ID:
+today the agent version (`NULL`: no selection) and Telegram's /clear counter. It is not
+in `settings.json` (migration `0002` imported the old `conversations` block from there).
 
 Rules:
 - The conversation ID comes from `BaseInterface.conversation_id(context_id)` — every
@@ -307,9 +300,9 @@ Rules:
   survives.
 - Each Telegram forum topic is its own conversation — settings must never leak between
   topics in the same group.
-- Read/write agent selection through `BaseInterface.get_agent_version(context_id)` /
-  `set_agent_version(context_id, agent)` — never reach into `settings.conversations[...].agent`
-  directly, so the inheritance fallback below applies everywhere.
+- Read/write agent selection through `await BaseInterface.get_agent_version(context_id)` /
+  `await set_agent_version(context_id, agent)` — never call `conversations.get()` /
+  `set_agent()` for it directly, so the inheritance fallback below applies everywhere.
 - A conversation with no selection of its own inherits from
   `BaseInterface.parent_conversation_id()` (Telegram: a topic falls back to its group).
   A conversation with neither selection runs on `NEW_CONVERSATION_PROFILE`

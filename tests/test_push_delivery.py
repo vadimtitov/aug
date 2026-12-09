@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from aug.core.harness import TextDelta
+from aug.storage import conversations
 from tests.harness_fakes import ScriptedHarness
 
 # ---------------------------------------------------------------------------
@@ -113,8 +114,8 @@ def test_parse_invalid_thread_id_raises():
 
 
 @pytest.fixture()
-def tg_iface():
-    """Return a TelegramInterface with a mock checkpointer and mock bot."""
+def tg_iface(db):
+    """Return a TelegramInterface with a mock bot, over a database of its own."""
     from aug.api.interfaces.telegram.interface import TelegramInterface
 
     iface = TelegramInterface()
@@ -134,45 +135,32 @@ async def test_tg_resolve_thread_passthrough(tg_iface):
 @pytest.mark.asyncio
 async def test_tg_resolve_thread_default_with_explicit_chat_id(tg_iface):
     """'default' with an explicit chat_id resolves to the DM thread for that chat."""
-    with patch("aug.api.interfaces.telegram.utils.load_state") as mock_state:
-        mock_state.return_value.telegram.chats = {}
-        result = await tg_iface.resolve_context("default", chat_id=12345)
+    result = await tg_iface.resolve_context("default", chat_id=12345)
     assert result == "tg-12345-0"
 
 
 @pytest.mark.asyncio
 async def test_tg_resolve_thread_embedded_chat_id(tg_iface):
-    """'default:{chat_id}' resolves to the DM thread for that exact chat_id."""
-    with patch("aug.api.interfaces.telegram.utils.load_state") as mock_state:
-        mock_state.return_value.telegram.chats = {}
-        result = await tg_iface.resolve_context("default:77777")
-    assert result == "tg-77777-0"
+    """'default:{chat_id}' resolves to the current DM thread of that exact chat_id."""
+    assert await tg_iface.resolve_context("default:77777") == "tg-77777-0"
+    await conversations.bump_session("tg-77777", "telegram")
+    assert await tg_iface.resolve_context("default:77777") == "tg-77777-1"
 
 
 @pytest.mark.asyncio
 async def test_tg_resolve_thread_default_finds_chat_from_settings(tg_iface):
-    """'default' without chat_id falls back to the first positive chat_id from settings."""
-    from aug.utils.file_settings import AppSettings, ConversationSettings
-
-    settings = AppSettings(conversations={"tg-99999": ConversationSettings()})
-    with (
-        patch("aug.api.interfaces.telegram.interface.load_settings", return_value=settings),
-        patch("aug.api.interfaces.telegram.utils.load_state") as mock_state,
-    ):
-        mock_state.return_value.telegram.chats = {}
-        result = await tg_iface.resolve_context("default")
+    """'default' without chat_id falls back to the oldest known positive chat_id."""
+    await conversations.set_agent("tg-99999", "telegram", "v13_kimi")
+    result = await tg_iface.resolve_context("default")
     assert result == "tg-99999-0"
 
 
 @pytest.mark.asyncio
 async def test_tg_resolve_thread_default_no_chats_raises(tg_iface):
-    """'default' with no chats configured raises ValueError."""
-    from aug.utils.file_settings import AppSettings
-
-    settings = AppSettings(conversations={})
-    with patch("aug.api.interfaces.telegram.interface.load_settings", return_value=settings):
-        with pytest.raises(ValueError, match="No default"):
-            await tg_iface.resolve_context("default")
+    """'default' with no chats known raises ValueError."""
+    await conversations.create("rest-1", "rest_api", "v13_kimi")
+    with pytest.raises(ValueError, match="No default"):
+        await tg_iface.resolve_context("default")
 
 
 @pytest.mark.asyncio
@@ -181,9 +169,7 @@ async def test_tg_resolve_thread_new_creates_forum_topic(tg_iface):
     tg_iface._bot_app.bot.create_forum_topic = AsyncMock(
         return_value=MagicMock(message_thread_id=99)
     )
-    with patch("aug.api.interfaces.telegram.utils.load_state") as mock_state:
-        mock_state.return_value.telegram.chats = {}
-        result = await tg_iface.resolve_context("new", chat_id=12345, topic_name="My Topic")
+    result = await tg_iface.resolve_context("new", chat_id=12345, topic_name="My Topic")
 
     tg_iface._bot_app.bot.create_forum_topic.assert_called_once_with(chat_id=12345, name="My Topic")
     assert result == "tg-12345-topic-99"
@@ -269,18 +255,14 @@ async def test_fire_push_into_topic_inherits_group_version(tg_iface):
     user would never be told their scheduled task stopped running.
     """
     from aug.core.dispatch import fire_push
-    from aug.utils.file_settings import AppSettings, ConversationSettings
 
-    settings = AppSettings(conversations={"tg--100": ConversationSettings(agent="v13_kimi")})
+    await conversations.set_agent("tg--100", "telegram", "v13_kimi")
     tg_iface.send_proactive_stream = AsyncMock()
 
     app = MagicMock()
     app.state.interfaces = {"telegram": tg_iface}
 
-    with (
-        patch("aug.api.interfaces.base.load_settings", return_value=settings),
-        patch("aug.core.dispatch.get_harness", return_value=ScriptedHarness()) as mock_get_harness,
-    ):
+    with patch("aug.core.dispatch.get_harness", return_value=ScriptedHarness()) as mock_get_harness:
         await fire_push(
             app,
             interface="telegram",
@@ -295,26 +277,17 @@ async def test_fire_push_into_topic_inherits_group_version(tg_iface):
 
 @pytest.mark.asyncio
 async def test_tg_resolve_thread_default_skips_topic_and_rest_keys(tg_iface):
-    """The legacy fallback scans every conversation key, not just Telegram chat ones.
+    """The legacy fallback scans the Telegram conversations, oldest first.
 
-    A topic key or a REST key must be skipped, not parsed as a chat_id — int() on
+    A topic key or a group key must be skipped, not parsed as a DM — int() on
     "tg--100-topic-7" would raise and take down every context_id="default" task.
     """
-    from aug.utils.file_settings import AppSettings, ConversationSettings
-
-    settings = AppSettings(
-        conversations={
-            "tg--100-topic-7": ConversationSettings(),
-            "rest-some-thread": ConversationSettings(),
-            "tg-99999": ConversationSettings(),
-        }
-    )
-    with (
-        patch("aug.api.interfaces.telegram.interface.load_settings", return_value=settings),
-        patch("aug.api.interfaces.telegram.utils.load_state") as mock_state,
-    ):
-        mock_state.return_value.telegram.chats = {}
-        assert await tg_iface.resolve_context("default") == "tg-99999-0"
+    await conversations.set_agent("tg--100-topic-7", "telegram", "v13_kimi")
+    await conversations.set_agent("tg--100", "telegram", "v13_kimi")
+    await conversations.create("rest-1", "rest_api", "v13_kimi")
+    await conversations.bump_session("tg-99999", "telegram")
+    await conversations.set_agent("tg-999990", "telegram", "v13_kimi")  # a later DM
+    assert await tg_iface.resolve_context("default") == "tg-99999-1"
 
 
 def test_rest_conversation_id_is_namespaced(rest_iface):

@@ -5,14 +5,14 @@ All user-facing configuration lives here. Access via:
     from aug.utils.file_settings import load_settings, save_settings
 
     s = load_settings()
-    agent = s.conversations.get(conversation_id, ConversationSettings()).agent
+    model = s.tools.browser.model
 
-    s = load_settings()
-    s.conversations[conversation_id] = ConversationSettings(agent="v2")
-    save_settings(s)
+    async with update_settings() as s:
+        s.tools.bash.blacklist.append("rm -rf /")
 
-Conversation IDs are interface-scoped and stable across context resets — see
-``BaseInterface.conversation_id``.
+Unknown keys are ignored on load and dropped on the next save (``extra="ignore"``):
+the agent selection per conversation, once ``conversations`` here, now lives in the
+database (``aug/storage/conversations.py``).
 """
 
 from __future__ import annotations
@@ -36,14 +36,6 @@ _MCP_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 # env/header values are always hushed references, never plaintext — see
 # McpServerConfig's docstring.
 _HUSHED_REF_RE = re.compile(r"^hushed:[A-Za-z_][A-Za-z0-9_]*$")
-
-
-class ConversationSettings(BaseModel):
-    """Per-conversation settings, keyed by ``BaseInterface.conversation_id``."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    agent: str = "default"
 
 
 class SshTarget(BaseModel):
@@ -176,7 +168,6 @@ class AppSettings(BaseModel):
     # this is also set here.
     model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
-    conversations: dict[str, ConversationSettings] = {}
     tools: ToolSettings = ToolSettings()
     reflexes: ReflexSettings = ReflexSettings()
     mcp_servers: list[McpServerConfig] = []
@@ -196,7 +187,7 @@ def load_settings() -> AppSettings:
     raw = read_data_file(_SETTINGS_FILE)
     if not raw:
         return AppSettings()
-    return AppSettings.model_validate(_migrate(json.loads(raw)))
+    return AppSettings.model_validate(json.loads(raw))
 
 
 def save_settings(settings: AppSettings) -> None:
@@ -224,31 +215,3 @@ async def update_settings() -> AsyncIterator[AppSettings]:
         settings = load_settings()
         yield settings
         save_settings(settings)
-
-
-def _migrate(data: dict) -> dict:
-    """Carry the legacy per-chat agent setting into ``conversations``.
-
-    Agent versions used to live under ``telegram.chats.<chat_id>.agent``, which
-    made every forum topic in a group share one version.  They now live under
-    ``conversations.<conversation_id>``, where a Telegram DM maps to
-    ``tg-<chat_id>``.  Existing entries are moved on first load; the legacy key
-    is dropped on the next save.  Safe to delete once no deployment holds it.
-
-    Hand-edited settings files reach this on every inbound message, so malformed shapes
-    are passed through to Pydantic for a field-level error rather than raising here.
-    """
-    if not isinstance(data, dict):
-        return data
-    telegram = data.get("telegram")
-    chats = telegram.get("chats") if isinstance(telegram, dict) else None
-    if not isinstance(chats, dict) or not chats:
-        return data
-    conversations = data.setdefault("conversations", {})
-    if not isinstance(conversations, dict):
-        return data
-    for chat_id, chat in chats.items():
-        agent = chat.get("agent") if isinstance(chat, dict) else None
-        if agent:
-            conversations.setdefault(f"tg-{chat_id}", {"agent": agent})
-    return data

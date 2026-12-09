@@ -7,13 +7,13 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 ## The module
 
 - `aug/storage/schema.py` — every AUG table, declared once as a SQLAlchemy ORM class
-  (`Thread`, `ScheduledTask`, …) on `Base`, whose one `MetaData` is the schema. A class
+  (`Conversation`, `ScheduledTask`, …) on `Base`, whose one `MetaData` is the schema. A class
   is both the table and its typed row. Constraint and index names follow PostgreSQL's
   defaults.
 - `aug/storage/database.py` — `Database`: the async engine, wait-for-ready, `migrate()`,
   `connect()` / `begin()` (migrations), `session()` (ORM), `ping()` (`/health`). One
   per process (`open_database()` in the lifespan, `get_database()` elsewhere).
-- One module per data area — `tasks.py`, `oauth.py`, `threads.py` — of plain async
+- One module per data area — `tasks.py`, `oauth.py`, `conversations.py` — of plain async
   functions, each its own short transaction (never held across network I/O), that
   return frozen dataclasses rather than ORM rows. There is no SQL anywhere else.
   An operation that must change several tables atomically is one storage function
@@ -29,7 +29,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 - Types are portable; PostgreSQL gets JSONB and the server defaults only it evaluates
   (`postgres_only`). AUG runs on PostgreSQL; the schema and the data
   modules also run on SQLite (the tests use it): uuids and "now" are computed in
-  Python, and every datetime is bound as UTC and returned timezone-aware (SQLite
+  Python, upserts are spelled per dialect (`dialects.insert_for`), and every datetime is bound as UTC and returned timezone-aware (SQLite
   stores it naive). "Now" comes only from `timestamps.now(session)`, which takes the
   session's connection first: a call may wait for a pooled connection without limit,
   and a time read before that wait would let an expired claim through.
@@ -44,7 +44,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 
 | Table | Holds | Today |
 |---|---|---|
-| `conversations` | one row per conversation: agent version, interface, current session (Telegram's /clear counter), timestamps | `settings.json` → `conversations`, REST `threads`, `state.json` → `telegram.chats` |
+| `conversations` | one row per conversation: agent version, interface, current session (Telegram's /clear counter), timestamps | done (A2); was `settings.json` → `conversations`, REST `threads`, `state.json` → `telegram.chats` |
 | `events` | AUG's append-only record of every turn, per conversation | `data/transcripts/<conversation>.jsonl` |
 | `locations` | latest shared location per conversation and user, live-until, location-run throttle | `state.json` → live locations |
 | `service_state` | small keyed runtime state written by the app (job timestamps, MCP operations and install plans, login records) | `state.json` → everything else |
@@ -63,12 +63,40 @@ into `conversations`). LangGraph's checkpoint tables stay LangGraph's.
 2. **A5** (done) — the raw-asyncpg queries (scheduled tasks, reminders, OAuth, REST threads)
    move behind `aug/storage`; the asyncpg pool in `aug/utils/db.py` goes away. From
    here on there is no SQL outside `aug/storage`.
-3. **A2** — `conversations`: agent selection from `settings.json`, REST `threads`,
-   Telegram's session counter from `state.json`.
+3. **A2** (done) — `conversations`: agent selection from `settings.json`, REST `threads`,
+   Telegram's session counter from `state.json`. See "Conversations" below.
 4. **A3** — `events`, replacing the transcript files.
 5. **A4** — `locations` and `service_state`; `state.json` is deleted.
 
 Each step that moves data ships its import as a data migration in the same PR.
+
+## Conversations
+
+`conversations` (`aug/storage/conversations.py`) has one row per conversation id —
+`BaseInterface.conversation_id`: `tg-<chat>`, `tg-<chat>-topic-<n>`, `rest-<thread>`:
+
+| Column | |
+|---|---|
+| `conversation_id` | primary key |
+| `interface` | `telegram`, `rest_api` (`unknown` for an imported id of neither prefix) |
+| `agent_version` | the selected version; `NULL` = no selection (falls back to the parent conversation, then `NEW_CONVERSATION_PROFILE`) |
+| `session` | Telegram's /clear counter, the last part of a chat's context id; 0 until the first /clear |
+| `created_at`, `updated_at` | |
+
+A row is created by its first write — an agent selected (`set_agent`, an upsert), a
+/clear (`bump_session`: one atomic upsert, so concurrent bumps each count), a REST
+thread created (`create`) — and reads treat a missing row as "no selection, session 0".
+A REST thread is just its conversation: `POST /threads` creates `rest-<uuid>` bound to
+an agent, which `/chat/*` then runs on when a request names none; `DELETE` removes the
+row. `migrate_conversations()` moves rows on deleted versions in one transaction
+(`reassign_agents`). The legacy `"default"` push target picks the oldest Telegram DM
+(`list_ids`: by `created_at`, then id).
+
+Migration `0002` created it and imported, without overwriting within the import:
+the `threads` rows (timestamps kept), then `settings.json` `conversations.*.agent`
+(not `"default"`) and the legacy `telegram.chats.*.agent`, then `state.json`
+`telegram.chats.*.session`; then it dropped `threads`. It only reads the files: their
+stale keys go at the next save (both models ignore unknown keys).
 
 ## Migration policy
 

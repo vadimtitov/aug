@@ -51,7 +51,7 @@ from aug.core.tools.subagent import make_run_subagent_tool
 from aug.core.tools.tasks import create_task, delete_task, list_tasks, update_task
 from aug.core.tools.web_fetch import web_fetch
 from aug.dev.scripted import SCRIPTED_TOOLS, build_scripted_agent
-from aug.utils.file_settings import load_settings, save_settings
+from aug.storage import conversations
 
 logger = logging.getLogger(__name__)
 
@@ -207,24 +207,23 @@ def configure_mcp_tools(tools: list[BaseTool]) -> None:
         _REGISTRY.pop("scripted", None)
 
 
-def migrate_conversations() -> list[str]:
+async def migrate_conversations() -> list[str]:
     """Move every conversation set to an agent version that no longer exists onto a
     current profile (glm versions to v13_glm, the rest to v13_kimi).  Returns the moved
-    conversation ids.  Called once at startup, before any message is taken."""
-    settings = load_settings()
-    moved = []
-    for conversation_id, conversation in settings.conversations.items():
-        if conversation.agent in _REGISTRY or conversation.agent == "default":
-            continue
-        target = _GLM_PROFILE if "glm" in conversation.agent else DEFAULT_PROFILE
+    conversation ids, oldest conversation first.  Called once at startup, before any
+    message is taken."""
+
+    def target(agent: str) -> str | None:
+        if agent in _REGISTRY:
+            return None
+        return _GLM_PROFILE if "glm" in agent else DEFAULT_PROFILE
+
+    moved = await conversations.reassign_agents(target)
+    for move in moved:
         logger.info(
-            "agent version %s is gone: %s moves to %s", conversation.agent, conversation_id, target
+            "agent version %s is gone: %s moves to %s", move.old, move.conversation_id, move.new
         )
-        conversation.agent = target
-        moved.append(conversation_id)
-    if moved:
-        save_settings(settings)
-    return moved
+    return [move.conversation_id for move in moved]
 
 
 # A profile: a LangGraph agent, a Claude Code profile or a Codex profile.

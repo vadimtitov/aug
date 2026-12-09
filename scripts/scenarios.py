@@ -54,7 +54,8 @@ _SENT_FILE = {
 FIXTURES = "/app/data/fixtures"
 # The same data dir as seen from here (the compose file mounts it into the container).
 HOST_DATA = Path(".scenarios/data")
-# Chats seeded on agent versions that no longer exist; startup moves them (S0).
+# Chats seeded (in settings.json, which the first boot imports into the database) on
+# agent versions that no longer exist; startup moves them (S0).
 _LEGACY_CHAT = "rest-legacy"
 _LEGACY_GLM_CHAT = "rest-legacy-glm"
 
@@ -269,9 +270,10 @@ async def s12_dream(d: "Driver") -> None:
 
 
 async def s0_boot(d: "Driver") -> None:
-    conversations = json.loads((HOST_DATA / "settings.json").read_text())["conversations"]
+    # Seeded in settings.json, imported into the database at boot, then moved off the
+    # deleted versions; both are REST chats, so their threads show where they are now.
     for chat in (_LEGACY_CHAT, _LEGACY_GLM_CHAT):
-        d.note(f"chat left on a deleted version now on: {conversations[chat]['agent']}")
+        d.note(f"chat left on a deleted version now on: {await d.rest_thread_agent(chat)}")
 
 
 SCENARIOS: dict[str, Callable[["Driver"], Awaitable[None]]] = {
@@ -457,6 +459,14 @@ class Driver:
         for url in urls if download else []:
             await self._rest_download(url)
         await self._llm_lines()
+
+    async def rest_thread_agent(self, conversation_id: str) -> str:
+        """The agent version the REST chat *conversation_id* (``rest-<thread>``) is on."""
+        thread = conversation_id.removeprefix("rest-")
+        response = await self._client.get(f"{AUG}/threads/{thread}", headers={"X-API-Key": API_KEY})
+        if response.status_code != 200:
+            return f"(GET /threads/{thread}: {response.status_code})"
+        return response.json()["agent_version"]
 
     async def _rest_download(self, url: str) -> None:
         anonymous = await self._client.get(f"{AUG}{url}")

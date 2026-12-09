@@ -2,6 +2,7 @@
 
 import ast
 import inspect
+import logging
 import re
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ from aug.core.registry import (
     list_agents,
     migrate_conversations,
 )
-from aug.utils.file_settings import AppSettings, ConversationSettings
+from aug.storage import conversations
 
 PROFILES = ["v13_kimi", "v13_glm"]
 
@@ -222,42 +223,36 @@ def test_no_versioned_model_id_in_the_agent_cli_profiles():
 # ---------------------------------------------------------------------------
 
 
-def test_chats_on_deleted_versions_move_to_a_current_profile():
-    settings = AppSettings(
-        conversations={
-            "tg-1": ConversationSettings(agent="v11_kimi"),
-            "tg-2": ConversationSettings(agent="v12_glm5_fast"),
-            "tg-3": ConversationSettings(agent="v9_claude"),
-            "tg-4": ConversationSettings(agent="v13_glm"),
-            "tg-5": ConversationSettings(agent="default"),
-        }
-    )
-    saved: list[AppSettings] = []
-    with (
-        patch("aug.core.registry.load_settings", return_value=settings),
-        patch("aug.core.registry.save_settings", side_effect=saved.append),
-    ):
-        moved = migrate_conversations()
+async def test_chats_on_deleted_versions_move_to_a_current_profile(
+    db, caplog: pytest.LogCaptureFixture
+) -> None:
+    await conversations.set_agent("tg-1", "telegram", "v11_kimi")
+    await conversations.set_agent("tg-2", "telegram", "v12_glm5_fast")
+    await conversations.create("rest-3", "rest_api", "v9_claude")  # a REST thread too
+    await conversations.set_agent("tg-4", "telegram", "v13_glm")
+    await conversations.bump_session("tg-5", "telegram")  # no selection
 
-    assert moved == ["tg-1", "tg-2", "tg-3"]
-    agents = {k: v.agent for k, v in saved[0].conversations.items()}
-    assert agents == {
+    with caplog.at_level(logging.INFO, logger="aug.core.registry"):
+        moved = await migrate_conversations()
+
+    assert sorted(moved) == ["rest-3", "tg-1", "tg-2"]
+    rows = await conversations.get_many(["tg-1", "tg-2", "rest-3", "tg-4", "tg-5"])
+    assert {k: r.agent_version for k, r in rows.items()} == {
         "tg-1": "v13_kimi",
         "tg-2": "v13_glm",
-        "tg-3": "v13_kimi",
+        "rest-3": "v13_kimi",
         "tg-4": "v13_glm",
-        "tg-5": "default",
+        "tg-5": None,
     }
+    assert "agent version v11_kimi is gone: tg-1 moves to v13_kimi" in caplog.text
 
 
-def test_nothing_is_saved_when_no_chat_is_on_a_deleted_version():
-    settings = AppSettings(conversations={"tg-1": ConversationSettings(agent="v13_kimi")})
-    with (
-        patch("aug.core.registry.load_settings", return_value=settings),
-        patch("aug.core.registry.save_settings") as save,
-    ):
-        assert migrate_conversations() == []
-    save.assert_not_called()
+async def test_nothing_moves_when_no_chat_is_on_a_deleted_version(db) -> None:
+    await conversations.set_agent("tg-1", "telegram", "v13_kimi")
+    before = await conversations.get("tg-1")
+
+    assert await migrate_conversations() == []
+    assert await conversations.get("tg-1") == before
 
 
 def _tool_names(name: str) -> set[str]:

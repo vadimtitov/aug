@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from aug import __version__
 from aug.core.dispatch import broadcast
+from aug.storage import conversations
 
 
 def _iface(threads: list[str]) -> MagicMock:
@@ -88,66 +89,47 @@ async def test_rest_has_no_announcement_threads():
 
 
 @pytest.mark.asyncio
-async def test_telegram_announces_to_allowed_users_dms():
+async def test_telegram_announces_to_allowed_users_dms(db):
     from aug.api.interfaces.telegram.interface import TelegramInterface
 
     iface = TelegramInterface()
     settings = MagicMock(allowed_chat_ids={222, 111, -1003820312204})
 
-    with (
-        patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings),
-        patch(
-            "aug.api.interfaces.telegram.utils.load_state",
-            return_value=MagicMock(telegram=MagicMock(chats={})),
-        ),
-    ):
+    await conversations.bump_session("tg-222", "telegram")  # 222 ran /clear once
+
+    with patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings):
         threads = await iface.announcement_threads()
 
     # Groups (negative IDs) are excluded — announcements go to people, not rooms.
-    assert threads == ["tg-111-0", "tg-222-0"]
+    assert threads == ["tg-111-0", "tg-222-1"]
 
 
 @pytest.mark.asyncio
-async def test_telegram_announces_to_nobody_without_an_allow_list():
+async def test_telegram_announces_to_nobody_without_an_allow_list(db):
     from aug.api.interfaces.telegram.interface import TelegramInterface
-    from aug.utils.file_settings import AppSettings, ConversationSettings
 
     iface = TelegramInterface()
     settings = MagicMock(allowed_chat_ids=set())
-    file_settings = AppSettings(
-        conversations={
-            "tg-555": ConversationSettings(),
-            "tg--100123": ConversationSettings(),  # group — excluded
-            "tg--100123-topic-7": ConversationSettings(),  # forum topic — excluded
-            "rest-my-thread": ConversationSettings(),  # other interface — excluded
-        }
-    )
+    # Conversations the bot knows of are no announcement targets by themselves.
+    await conversations.set_agent("tg-555", "telegram", "v13_kimi")
+    await conversations.set_agent("tg--100123", "telegram", "v13_kimi")  # group
+    await conversations.set_agent("tg--100123-topic-7", "telegram", "v13_kimi")  # forum topic
+    await conversations.create("rest-my-thread", "rest_api", "v13_kimi")  # other interface
 
-    with (
-        patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings),
-        patch("aug.api.interfaces.telegram.interface.load_settings", return_value=file_settings),
-        patch(
-            "aug.api.interfaces.telegram.utils.load_state",
-            return_value=MagicMock(telegram=MagicMock(chats={})),
-        ),
-    ):
+    with patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings):
         threads = await iface.announcement_threads()
 
     assert threads == []
 
 
 @pytest.mark.asyncio
-async def test_telegram_has_no_targets_when_nobody_is_known():
+async def test_telegram_has_no_targets_when_nobody_is_known(db):
     from aug.api.interfaces.telegram.interface import TelegramInterface
-    from aug.utils.file_settings import AppSettings
 
     iface = TelegramInterface()
     settings = MagicMock(allowed_chat_ids=set())
 
-    with (
-        patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings),
-        patch("aug.api.interfaces.telegram.interface.load_settings", return_value=AppSettings()),
-    ):
+    with patch("aug.api.interfaces.telegram.interface.get_settings", return_value=settings):
         assert await iface.announcement_threads() == []
 
 
@@ -193,6 +175,7 @@ def _boot(announce: bool) -> MagicMock:
         patch("aug.app.stop_scheduler", new=AsyncMock()),
         patch("aug.app.set_app"),
         patch("aug.app.set_database"),
+        patch("aug.app.migrate_conversations", new=AsyncMock(return_value=[])),
         patch("aug.app.serve_gateway", new=AsyncMock()),
         patch.object(TelegramInterface, "start_polling", new=_register),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),

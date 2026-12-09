@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aug.storage import schema
 from aug.storage.database import get_database
+from aug.storage.dialects import insert_for
 from aug.storage.timestamps import now, utc_or_none
 
 # How long a start link, or an authorization in flight, stays claimable.
@@ -175,7 +175,7 @@ async def save_token(
     """
     table = schema.OAuthToken
     database = get_database()
-    insert = _insert_for(database.engine.dialect.name)
+    insert = insert_for(database.engine.dialect.name)
     async with database.session() as session, session.begin():
         stamp = await now(session)
         statement = insert(table).values(
@@ -258,12 +258,3 @@ async def _claim(session: AsyncSession, statement: sa.Delete) -> sa.Row | None:
     """Run a claiming ``DELETE … RETURNING``: the row it deleted, if any."""
     result = await session.execute(statement, execution_options={"synchronize_session": False})
     return result.first()
-
-
-def _insert_for(dialect: str):
-    """The dialect's INSERT, which has ``on_conflict_do_update``."""
-    if dialect == "postgresql":
-        return postgresql.insert
-    if dialect == "sqlite":
-        return sqlite.insert
-    raise RuntimeError(f"No upsert for database dialect {dialect!r}")

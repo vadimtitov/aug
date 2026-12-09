@@ -3,27 +3,13 @@
 import json
 from unittest.mock import patch
 
-from aug.utils.state import AppState, McpOperation, TelegramChatState, load_state, save_state
+from aug.utils.state import AppState, McpOperation, load_state, save_state
 
 
 def test_load_returns_defaults_when_file_empty():
     with patch("aug.utils.state.read_data_file", return_value=""):
         s = load_state()
-    assert s.telegram.chats == {}
     assert s.jobs == {}
-
-
-def test_load_session_counter():
-    raw = json.dumps({"telegram": {"chats": {"123": {"session": 42}}}})
-    with patch("aug.utils.state.read_data_file", return_value=raw):
-        s = load_state()
-    assert s.telegram.chats["123"].session == 42
-
-
-def test_load_missing_chat_returns_default_session():
-    with patch("aug.utils.state.read_data_file", return_value=""):
-        s = load_state()
-    assert s.telegram.chats.get("999", TelegramChatState()).session == 0
 
 
 def test_load_job_timestamps():
@@ -40,16 +26,19 @@ def test_load_ignores_unknown_keys():
     assert isinstance(s, AppState)
 
 
-def test_save_round_trips_session():
-    written: list[str] = []
-    s = AppState()
-    s.telegram.chats["99"] = TelegramChatState(session=7)
+def test_next_save_drops_the_telegram_session_counters(tmp_path, monkeypatch):
+    """Migration 0002 imports ``telegram.chats.*.session`` without writing the file;
+    the next save leaves the block out (``extra="ignore"``)."""
+    monkeypatch.setattr("aug.utils.data.DATA_DIR", tmp_path)
+    (tmp_path / "state.json").write_text(
+        json.dumps({"telegram": {"chats": {"123": {"session": 4}}}, "jobs": {"dream_light": "L"}})
+    )
 
-    with patch("aug.utils.state.write_data_file", side_effect=lambda _f, d: written.append(d)):
-        save_state(s)
+    save_state(load_state())
 
-    loaded = AppState.model_validate_json(written[0])
-    assert loaded.telegram.chats["99"].session == 7
+    saved = json.loads((tmp_path / "state.json").read_text())
+    assert "telegram" not in saved
+    assert saved["jobs"] == {"dream_light": "L"}
 
 
 def test_load_returns_no_mcp_operations_by_default():
