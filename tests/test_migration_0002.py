@@ -5,19 +5,23 @@ Each test starts from a database at 0001 (``threads`` still there) and a data di
 its own, then migrates to the newest revision as AUG's boot does.
 """
 
+import importlib.util
 import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import asyncpg
 import pytest
 import sqlalchemy as sa
-from alembic import command
+from alembic import command, op
+from alembic.runtime.migration import HeadMaintainer
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import make_url
 
 from aug.api.interfaces.rest import RestApiInterface
@@ -26,7 +30,7 @@ from aug.api.interfaces.telegram.utils import get_context_id
 from aug.core.registry import NEW_CONVERSATION_PROFILE
 from aug.storage import Database, MigrationError
 from aug.storage import database as database_module
-from aug.storage.database import alembic_config
+from aug.storage.database import MIGRATIONS_DIR, alembic_config
 from aug.storage.schema import metadata
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
@@ -54,6 +58,7 @@ _SETTINGS = {
         "tg--100-topic-8": {},
         "rest-legacy": {"agent": "v11_kimi"},
         "rest-abc": {"agent": "v13_glm"},  # the threads row wins
+        "rest-none": {},
         "odd-key": {"agent": "v13_kimi"},
         "tg-bad": "v13_kimi",
         "tg-badagent": {"agent": 5},
@@ -76,8 +81,16 @@ _STATE = {
             "111": {"session": 3},
             "555": {"session": 2},
             "666": {"session": "x"},
-            "888": {"session": -1},
+            "888": {"session": 3.5},
             "333": {},
+            # What the old model's lax int made of these, they keep.
+            "901": {"session": "3"},
+            "902": {"session": 3.0},
+            "903": {"session": True},
+            "904": {"session": " +4.00 "},
+            "905": {"session": -1},
+            "906": {"session": 2**31},  # fits no integer column
+            "907": "x",
         }
     },
     "jobs": {"dream_light": "2999-01-01T00:00:00+00:00"},
@@ -147,23 +160,64 @@ async def test_imports_threads_settings_and_sessions(
         # threads: interface rest_api, timestamps kept, ahead of settings.json
         "rest-abc": ("rest_api", "v13_kimi", 0),
         "rest-legacy": ("rest_api", "v13_kimi", 0),
-        # settings.json conversations ("default", {} and the malformed ones skipped)
+        # settings.json conversations ("default" and {} as no selection; the
+        # malformed ones skipped)
         "tg-111": ("telegram", "v13_kimi", 3),
+        "tg-222": ("telegram", None, 0),
         "tg--100": ("telegram", "v13_glm", 0),
         "tg--100-topic-7": ("telegram", "v15_claude_code", 0),
+        "tg--100-topic-8": ("telegram", None, 0),
+        "rest-none": ("rest_api", None, 0),
         "odd-key": ("unknown", "v13_kimi", 0),
-        # legacy telegram.chats agent, where conversations had no entry
+        # legacy telegram.chats: an agent where conversations had no entry, then the
+        # other entries, all as conversations of their own
         "tg-333": ("telegram", "v9_claude", 0),
-        # state.json: a chat with only a session
+        "tg-444": ("telegram", None, 0),
+        "tg-777": ("telegram", None, 0),
+        # state.json: chats with only a session
         "tg-555": ("telegram", None, 2),
+        "tg-901": ("telegram", None, 3),
+        "tg-902": ("telegram", None, 3),
+        "tg-903": ("telegram", None, 1),
+        "tg-904": ("telegram", None, 4),
+        "tg-905": ("telegram", None, -1),
     }
     assert (rows["rest-abc"]["created_at"], rows["rest-abc"]["updated_at"]) == (_T1, _T2)
     assert all(rows["tg-555"][key] >= before for key in ("created_at", "updated_at"))
 
     warned = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
-    for key in ("conversations.tg-bad ", "conversations.tg-badagent.", "chats.666.", "chats.888."):
+    for key in (
+        "conversations.tg-bad ",
+        "conversations.tg-badagent.",
+        "chats.666.",
+        "chats.888.",
+        "chats.906.",
+        "chats.907 ",
+    ):
         assert key in warned
     assert "odd-key" in warned
+    assert "default" not in {row["agent_version"] for row in rows.values()}
+
+    # Stamped in the order the old "default" fallback scanned the files.
+    database_order = sorted(
+        (key for key in rows if key.startswith("tg-")), key=lambda k: rows[k]["created_at"]
+    )
+    assert database_order == [
+        "tg-111",
+        "tg-222",
+        "tg--100",
+        "tg--100-topic-7",
+        "tg--100-topic-8",
+        "tg-333",
+        "tg-444",
+        "tg-777",
+        "tg-555",
+        "tg-901",
+        "tg-902",
+        "tg-903",
+        "tg-904",
+        "tg-905",
+    ]
 
     # The files were only read, and threads is gone.
     assert _read(data_dir) == files
@@ -191,13 +245,21 @@ async def test_files_without_the_keys_import_nothing(at_0001: Database, data_dir
     assert _read(data_dir) == files
 
 
-async def test_blank_files_import_nothing(at_0001: Database, data_dir: Path) -> None:
+async def test_blank_files_import_nothing_with_a_warning(
+    at_0001: Database, data_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AUG's loaders read a blank file as empty; the import does too (a legitimately
+    empty file must not stop the boot), but says so."""
     (data_dir / "settings.json").write_text("\n")
     (data_dir / "state.json").write_text("")
 
-    await at_0001.migrate()
+    with caplog.at_level(logging.WARNING):
+        await at_0001.migrate()
 
     assert await _conversations(at_0001) == {}
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert f"{data_dir / 'settings.json'} is blank — nothing imported from it" in warned
+    assert f"{data_dir / 'state.json'} is blank — nothing imported from it" in warned
 
 
 @pytest.mark.parametrize("name", ["settings.json", "state.json"])
@@ -265,10 +327,12 @@ async def test_rows_already_in_conversations_are_kept(at_0001: Database, data_di
 async def test_downgrade_restores_threads_and_upgrade_imports_again(
     at_0001: Database, data_dir: Path
 ) -> None:
-    await _add_threads(at_0001, ("abc", "v13_kimi", _T1, _T2))
+    await _add_threads(at_0001, ("abc", "v13_kimi", _T1, _T2), ("dflt", "default", _T1, _T2))
     files = _write(data_dir, settings=_SETTINGS, state=_STATE)
     await at_0001.migrate()
     imported = await _conversations(at_0001)
+    # A thread's "default" is no selection, stored as NULL.
+    assert _shape(imported["rest-dflt"]) == ("rest_api", None, 0)
 
     async with at_0001.connect() as conn:
         await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0001"))
@@ -276,18 +340,25 @@ async def test_downgrade_restores_threads_and_upgrade_imports_again(
 
     assert await _revision(at_0001) == "0001"
     assert "conversations" not in await _tables(at_0001)
-    # The REST rows with an agent version, under their thread ids.
+    # Every REST row, under its thread id; "default" where it had no selection.
     async with at_0001.connect() as conn:
         threads = (await conn.execute(sa.select(_threads).order_by("thread_id"))).all()
     assert [
         (t.thread_id, t.agent_version, _utc(t.created_at), _utc(t.updated_at)) for t in threads
     ] == [
         ("abc", "v13_kimi", _T1, _T2),
+        ("dflt", "default", _T1, _T2),
         (
             "legacy",
             "v11_kimi",
             imported["rest-legacy"]["created_at"],
             imported["rest-legacy"]["updated_at"],
+        ),
+        (
+            "none",
+            "default",
+            imported["rest-none"]["created_at"],
+            imported["rest-none"]["updated_at"],
         ),
     ]
     assert _read(data_dir) == files
@@ -321,7 +392,169 @@ async def test_imported_files_resolve_as_the_files_did(
     assert await telegram.get_agent_version(await get_context_id(111, None)) == "v13_kimi"
     assert await get_context_id(555, None) == "tg-555-2"
     assert await get_context_id(666, None) == "tg-666-0"  # its malformed counter was skipped
+    # Counters the old model read leniently: "3", 3.0, true, " +4.00 ".
+    assert await get_context_id(901, None) == "tg-901-3"
+    assert await get_context_id(902, None) == "tg-902-3"
+    assert await get_context_id(903, None) == "tg-903-1"
+    assert await get_context_id(904, None) == "tg-904-4"
+    # Every DM the files knew, "default" or not, is still the legacy push target's pick.
+    assert await telegram.resolve_context("default") == "tg-111-3"
     assert await rest.get_agent_version("abc") == "v13_kimi"
+
+
+# JSON values for a state.json session counter, each with what the old model made of
+# it. The parity test below checks the import against pydantic itself.
+_SESSION_VALUES = [
+    "3",
+    "-1",
+    "0",
+    "true",
+    "false",
+    "3.0",
+    "-0.0",
+    "1e3",
+    "1E2",
+    "3.5",
+    "1.0000000001",
+    "1e400",
+    "null",
+    "[]",
+    "{}",
+    "99999999999999999999",
+    *(
+        json.dumps(text)
+        for text in [
+            "3",
+            " 3 ",
+            "\t3\n",
+            chr(0xA0) + "3" + chr(0x2003),
+            chr(0x3000) + "3",
+            "\x1c3",
+            chr(0x200B) + "3",
+            "+3",
+            "-3",
+            "-0",
+            "03",
+            "00000000000000000000003",
+            "3.0",
+            "3.00",
+            "+3.0",
+            "-3.00",
+            "0003.000",
+            "1_000",
+            "1_0_0",
+            "0_1",
+            "1_000.0",
+            "3.",
+            ".0",
+            "3.5",
+            "3.10",
+            "3.0.0",
+            "1e3",
+            "0x10",
+            "0b1",
+            "true",
+            "",
+            " ",
+            "+",
+            "-",
+            "+-3",
+            "--3",
+            "_1",
+            "1_",
+            "1__0",
+            "+_1",
+            "1_.0",
+            "1._0",
+            "1.0_0",
+            "1 0",
+            "1,0",
+            chr(0xFF13),
+            chr(0x663),
+            "3\x00",
+            "99999999999999999999",
+            "+99999999999999999999",
+            "99999999999999999999.00",
+            "1" * 4300,
+            "1" * 4301,
+        ]
+    ),
+]
+
+
+def test_session_count_reads_what_the_old_model_read() -> None:
+    """``_session_count`` gives exactly what ``TelegramChatState.session: int`` (lax,
+    from JSON, as ``load_state`` validated it) gave — or ``None`` where it failed."""
+
+    class OldChatState(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+
+        session: int = 0
+
+    session_count = _migration_module()._session_count
+    for literal in _SESSION_VALUES:
+        try:
+            expected: int | None = OldChatState.model_validate_json(
+                f'{{"session": {literal}}}'
+            ).session
+        except ValidationError:
+            expected = None
+        assert session_count(json.loads(literal)) == expected, literal
+
+
+@pytest.mark.parametrize("contents", ["empty", "rows"])
+@pytest.mark.parametrize("failure", ["after_create", "after_import", "after_drop", "before_stamp"])
+async def test_a_failed_upgrade_leaves_the_database_as_it_was(
+    at_0001: Database,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    contents: str,
+) -> None:
+    """One transaction from the first statement, on SQLite too: a failure at any point
+    leaves 0001, threads with its rows, and no conversations."""
+    threads = [("abc", "v13_kimi", _T1, _T2), ("dflt", "default", _T1, _T1)]
+    if contents == "rows":
+        await _add_threads(at_0001, *threads)
+        _write(data_dir, settings=_SETTINGS, state=_STATE)
+    _inject(monkeypatch, failure)
+
+    with pytest.raises(MigrationError, match="injected"):
+        await at_0001.migrate()
+
+    assert await _revision(at_0001) == "0001"
+    tables = await _tables(at_0001)
+    assert "threads" in tables
+    assert "conversations" not in tables
+    async with at_0001.connect() as conn:
+        rows = (await conn.execute(sa.select(_threads).order_by("thread_id"))).all()
+    assert [
+        (t.thread_id, t.agent_version, _utc(t.created_at), _utc(t.updated_at)) for t in rows
+    ] == (threads if contents == "rows" else [])
+
+    # And the next boot migrates as if nothing had happened.
+    monkeypatch.undo()
+    monkeypatch.setattr("aug.utils.data.DATA_DIR", data_dir)
+    await at_0001.migrate()
+    assert await _revision(at_0001) == "0002"
+
+
+async def test_a_failed_downgrade_leaves_the_database_as_it_was(
+    at_0001: Database, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _add_threads(at_0001, ("abc", "v13_kimi", _T1, _T2))
+    await at_0001.migrate()
+    before = await _conversations(at_0001)
+    _inject(monkeypatch, "before_stamp")
+
+    with pytest.raises(RuntimeError, match="injected"):
+        async with at_0001.connect() as conn:
+            await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0001"))
+            await conn.commit()
+
+    assert await _revision(at_0001) == "0002"
+    assert "threads" not in await _tables(at_0001)
+    assert await _conversations(at_0001) == before
 
 
 async def _upgrade(database: Database, revision: str) -> None:
@@ -385,3 +618,35 @@ def _utc(value: datetime) -> datetime:
 
 def _dsn(url: str) -> str:
     return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+def _inject(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Make the next migration run fail at ``failure``."""
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError(f"injected failure {failure}")
+
+    def then_fail(original: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            original(*args, **kwargs)
+            boom()
+
+        return wrapper
+
+    if failure == "after_create":
+        monkeypatch.setattr(op, "create_table", then_fail(op.create_table))
+    elif failure == "after_import":  # the import's last step logs its count
+        monkeypatch.setattr(logging.getLogger("aug.storage.migrations.0002"), "info", boom)
+    elif failure == "after_drop":
+        monkeypatch.setattr(op, "drop_table", then_fail(op.drop_table))
+    else:
+        monkeypatch.setattr(HeadMaintainer, "update_to_step", boom)
+
+
+def _migration_module() -> ModuleType:
+    path = MIGRATIONS_DIR / "versions" / "0002_conversations.py"
+    spec = importlib.util.spec_from_file_location("migration_0002", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

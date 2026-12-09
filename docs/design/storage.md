@@ -88,23 +88,32 @@ A row is created by its first write — an agent selected (`set_agent`, an upser
 thread created (`create`) — and reads treat a missing row as "no selection, session 0".
 A REST thread is just its conversation: `POST /threads` creates `rest-<uuid>` bound to
 an agent, which `/chat/*` then runs on when a request names none; `DELETE` removes the
-row. `migrate_conversations()` moves rows on deleted versions in one transaction
-(`reassign_agents`). The legacy `"default"` push target picks the oldest Telegram DM
-(`list_ids`: by `created_at`, then id).
+row. `"default"`, the old "no selection" value, is never stored: every write turns it
+into `NULL`. `migrate_conversations()` moves rows on deleted versions in one transaction
+(`reassign_agents`), each only if it still has the version it was read with, so a
+selection made meanwhile by another process stands. The legacy `"default"` push target
+picks the oldest Telegram DM (`list_ids`: by `created_at`, then id).
 
 Migration `0002` created it and imported, without overwriting within the import:
-the `threads` rows (timestamps kept), then `settings.json` `conversations.*.agent`
-(not `"default"`) and the legacy `telegram.chats.*.agent`, then `state.json`
-`telegram.chats.*.session`; then it dropped `threads`. It only reads the files: their
-stale keys go at the next save (both models ignore unknown keys).
+the `threads` rows (timestamps kept), then every `settings.json`
+`conversations.<id>` and legacy `telegram.chats.<chat_id>` entry (`"default"` or no
+agent → `NULL`: every conversation the files knew keeps its row), then `state.json`
+`telegram.chats.*.session`, read as the old state model's lax integer did (`"3"`,
+`3.0`, `true` …); then it dropped `threads`. Imported rows are stamped a microsecond
+apart in the files' order, so the legacy `"default"` target finds the DM it found
+before. It only reads the files (a blank one imports nothing, with a warning): their
+stale keys go at the next save (both models ignore unknown keys). Like every
+migration it is one transaction, on SQLite too (`migrations/env.py` opens it with
+`BEGIN`, since Python's sqlite3 would run DDL outside any transaction).
 
 ## Migration policy
 
 - Every schema change is a migration; `schema.py` and the newest migration always agree
   (a test compares them on SQLite and PostgreSQL).
 - AUG migrates at boot, before anything uses the database. A failed migration stops the
-  boot; on PostgreSQL all pending migrations run in one transaction, so a failure leaves
-  the database as it was. That transaction holds an advisory lock (processes booting
+  boot; all pending migrations run in one transaction (on SQLite too: `env.py` begins
+  it explicitly), so a failure leaves the database as it was. On PostgreSQL that
+  transaction holds an advisory lock (processes booting
   at once migrate one after the other) and gives up when a lock wait passes 10 s or a
   statement 5 min, rather than hang the boot behind a long-running transaction.
 - Migrations are idempotent on existing installs: they inspect before they create, so

@@ -335,9 +335,10 @@ Once a value is configurable, this decides where it goes:
   Test: the same user moving AUG to another host would change it.
 - **`settings.json`** (`aug/utils/file_settings.py`) describes *behaviour*: choices the
   user, or the agent on their behalf, makes about how AUG works. It lives in the data
-  volume and is editable at runtime. Examples: the agent per conversation, LLM model
-  choice, MCP servers, SSH targets, tool options. Secrets never go in it as plaintext:
-  use `hushed:` references.
+  volume and is editable at runtime. Examples: LLM model choice, MCP servers, SSH
+  targets, tool options. Secrets never go in it as plaintext: use `hushed:` references.
+  A choice made per conversation (its agent version) is a column of the
+  `conversations` table instead (see "Per-conversation settings" above).
   Test: two users on identical hosts might want it different.
 
 LLM model selection is behaviour: when a model becomes configurable, it goes in

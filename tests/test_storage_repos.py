@@ -9,10 +9,11 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from aug.storage import Database, StorageError, conversations, oauth, schema, tasks, timestamps
 from aug.storage.tasks import ScheduledTask
@@ -645,6 +646,54 @@ async def test_reassign_agents_moves_only_what_target_maps(store: Database) -> N
     assert sorted(seen) == ["v11_kimi", "v13_kimi"]
     assert (await conversations.get("tg-1")).agent_version == "v13_kimi"  # type: ignore[union-attr]
     assert (await conversations.get("tg-3")).agent_version is None  # type: ignore[union-attr]
+
+
+async def test_reassign_agents_never_overwrites_a_selection_made_meanwhile(
+    store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process selects a version between reassign_agents' read and its update:
+    the selection stands, and is not reported as a move."""
+    await conversations.set_agent("tg-1", "telegram", "v11_kimi")
+    await conversations.set_agent("tg-2", "telegram", "v11_kimi")
+    execute = AsyncSession.execute
+    interleaved = False
+
+    async def execute_then_select(self: AsyncSession, statement: Any, *args: Any, **kw: Any):
+        nonlocal interleaved
+        result = await execute(self, statement, *args, **kw)
+        if not interleaved and "agent_version IS NOT NULL" in str(statement):
+            interleaved = True  # reassign_agents has read; a /version lands now
+            await conversations.set_agent("tg-1", "telegram", "v13_glm")
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", execute_then_select)
+
+    moves = await conversations.reassign_agents(
+        lambda agent: "v13_kimi" if agent == "v11_kimi" else None
+    )
+
+    assert interleaved
+    assert moves == [conversations.Reassignment("tg-2", old="v11_kimi", new="v13_kimi")]
+    assert (await conversations.get("tg-1")).agent_version == "v13_glm"  # type: ignore[union-attr]
+    assert (await conversations.get("tg-2")).agent_version == "v13_kimi"  # type: ignore[union-attr]
+
+
+async def test_default_is_never_stored(store: Database) -> None:
+    """``"default"`` (the old "no selection") is written as None by every writer."""
+    await conversations.set_agent("tg-1", "telegram", "default")
+    assert (await conversations.get("tg-1")).agent_version is None  # type: ignore[union-attr]
+
+    await conversations.set_agent("tg-1", "telegram", "v13_kimi")
+    await conversations.set_agent("tg-1", "telegram", "default")
+    assert (await conversations.get("tg-1")).agent_version is None  # type: ignore[union-attr]
+
+    created = await conversations.create("rest-a", "rest_api", "default")
+    assert created.agent_version is None
+    assert (await conversations.get("rest-a")).agent_version is None  # type: ignore[union-attr]
+
+    await conversations.set_agent("tg-2", "telegram", "v11_kimi")
+    await conversations.reassign_agents(lambda agent: "default")
+    assert (await conversations.get("tg-2")).agent_version is None  # type: ignore[union-attr]
 
 
 async def _create_task(

@@ -148,11 +148,22 @@ async def test_tg_resolve_thread_embedded_chat_id(tg_iface):
 
 
 @pytest.mark.asyncio
-async def test_tg_resolve_thread_default_finds_chat_from_settings(tg_iface):
-    """'default' without chat_id falls back to the oldest known positive chat_id."""
-    await conversations.set_agent("tg-99999", "telegram", "v13_kimi")
+async def test_tg_resolve_thread_default_finds_chat_from_settings(tg_iface, legacy_import):
+    """'default' without chat_id falls back to the first positive chat_id from settings —
+    also one with no selection of its own ("default"), which the import keeps."""
+    await legacy_import(settings={"conversations": {"tg-99999": {"agent": "default"}}})
     result = await tg_iface.resolve_context("default")
     assert result == "tg-99999-0"
+
+
+@pytest.mark.asyncio
+async def test_tg_resolve_thread_default_follows_the_settings_order(tg_iface, legacy_import):
+    """The first DM in settings.json's order, as before the import — not the lowest id."""
+    await legacy_import(
+        settings={"conversations": {"tg-500": {}, "tg-20": {"agent": "v13_kimi"}}},
+        state={"telegram": {"chats": {"500": {"session": "2"}}}},
+    )
+    assert await tg_iface.resolve_context("default") == "tg-500-2"
 
 
 @pytest.mark.asyncio
@@ -276,12 +287,27 @@ async def test_fire_push_into_topic_inherits_group_version(tg_iface):
 
 
 @pytest.mark.asyncio
-async def test_tg_resolve_thread_default_skips_topic_and_rest_keys(tg_iface):
-    """The legacy fallback scans the Telegram conversations, oldest first.
+async def test_tg_resolve_thread_default_skips_topic_and_rest_keys(tg_iface, legacy_import):
+    """The legacy fallback scans every conversation key, not just Telegram chat ones.
 
-    A topic key or a group key must be skipped, not parsed as a DM — int() on
+    A topic key or a REST key must be skipped, not parsed as a chat_id — int() on
     "tg--100-topic-7" would raise and take down every context_id="default" task.
     """
+    await legacy_import(
+        settings={
+            "conversations": {
+                "tg--100-topic-7": {},
+                "rest-some-thread": {},
+                "tg-99999": {},
+            }
+        }
+    )
+    assert await tg_iface.resolve_context("default") == "tg-99999-0"
+
+
+@pytest.mark.asyncio
+async def test_tg_resolve_thread_default_skips_groups_and_picks_the_oldest_dm(tg_iface):
+    """Rows written after the import: the oldest DM, its current session."""
     await conversations.set_agent("tg--100-topic-7", "telegram", "v13_kimi")
     await conversations.set_agent("tg--100", "telegram", "v13_kimi")
     await conversations.create("rest-1", "rest_api", "v13_kimi")

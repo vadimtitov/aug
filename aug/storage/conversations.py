@@ -8,6 +8,10 @@ and its ``session``: Telegram's /clear counter, which a chat's context id ends i
 Rows are created on their first write (an agent selected, a /clear, a REST thread
 created); a conversation without one reads as ``None`` from ``get`` and is absent from
 ``get_many``, which callers treat exactly as "nothing selected, session 0".
+
+``"default"``, which meant "no selection" where selections lived before (settings.json,
+REST threads), is never stored: every function that writes an agent version stores
+``None`` for it.
 """
 
 from collections.abc import Callable, Iterable
@@ -20,6 +24,9 @@ from aug.storage import schema
 from aug.storage.database import get_database
 from aug.storage.dialects import insert_for
 from aug.storage.timestamps import now, utc
+
+# The old "no selection" value; written as None.
+_NO_SELECTION = "default"
 
 
 @dataclass(frozen=True)
@@ -63,7 +70,8 @@ async def get_many(conversation_ids: Iterable[str]) -> dict[str, Conversation]:
 
 async def list_ids(interface: str) -> list[str]:
     """Every conversation id of ``interface``, oldest first (by ``created_at``, then by
-    id, so conversations created at the same instant — an import — keep one order)."""
+    id for any created at the same instant). Migration 0002 stamped the rows it imported
+    one microsecond apart, in the order the old files listed them."""
     table = schema.Conversation
     statement = (
         sa.select(table.conversation_id)
@@ -74,8 +82,9 @@ async def list_ids(interface: str) -> list[str]:
         return list(await session.scalars(statement))
 
 
-async def create(conversation_id: str, interface: str, agent_version: str) -> Conversation:
-    """Record a new conversation bound to ``agent_version``, created now.
+async def create(conversation_id: str, interface: str, agent_version: str | None) -> Conversation:
+    """Record a new conversation bound to ``agent_version`` (``None`` or ``"default"``:
+    no selection), created now.
 
     Raises StorageError if ``conversation_id`` already has a row.
     """
@@ -84,7 +93,7 @@ async def create(conversation_id: str, interface: str, agent_version: str) -> Co
         row = schema.Conversation(
             conversation_id=conversation_id,
             interface=interface,
-            agent_version=agent_version,
+            agent_version=_selection(agent_version),
             session=0,
             created_at=stamp,
             updated_at=stamp,
@@ -94,8 +103,9 @@ async def create(conversation_id: str, interface: str, agent_version: str) -> Co
 
 
 async def set_agent(conversation_id: str, interface: str, agent_version: str | None) -> None:
-    """Select ``agent_version`` for the conversation (``None``: clear its selection),
-    creating its row if it has none. Its session counter is left as it is."""
+    """Select ``agent_version`` for the conversation (``None`` or ``"default"``: clear
+    its selection), creating its row if it has none. Its session counter is left as it
+    is."""
     table = schema.Conversation
     database = get_database()
     async with database.session() as session, session.begin():
@@ -103,7 +113,7 @@ async def set_agent(conversation_id: str, interface: str, agent_version: str | N
         statement = insert_for(database.engine.dialect.name)(table).values(
             conversation_id=conversation_id,
             interface=interface,
-            agent_version=agent_version,
+            agent_version=_selection(agent_version),
             session=0,
             created_at=stamp,
             updated_at=stamp,
@@ -153,7 +163,12 @@ async def delete(conversation_id: str) -> bool:
 async def reassign_agents(target: Callable[[str], str | None]) -> list[Reassignment]:
     """Move every conversation whose agent version ``target`` maps to another one
     (``target(version)`` → the new version, or ``None`` to keep it), in one
-    transaction. Returns the moves, oldest conversation first."""
+    transaction. Returns the moves made, oldest conversation first.
+
+    Each move happens only if the conversation still has the version it was read with:
+    a selection another process makes in between is never overwritten, and is not
+    reported as a move.
+    """
     table = schema.Conversation
     async with get_database().session() as session, session.begin():
         stamp = await now(session)
@@ -162,18 +177,25 @@ async def reassign_agents(target: Callable[[str], str | None]) -> list[Reassignm
             .where(table.agent_version.is_not(None))
             .order_by(table.created_at, table.conversation_id)
         )
-        moves = [
+        planned = [
             Reassignment(conversation_id=row.conversation_id, old=row.agent_version, new=new)
             for row in rows
             if (new := target(row.agent_version)) is not None and new != row.agent_version
         ]
-        for move in moves:
-            await session.execute(
+        moves = []
+        for move in planned:
+            result = await session.execute(
                 sa.update(table)
-                .where(table.conversation_id == move.conversation_id)
-                .values(agent_version=move.new, updated_at=stamp),
+                .where(
+                    table.conversation_id == move.conversation_id,
+                    table.agent_version == move.old,
+                )
+                .values(agent_version=_selection(move.new), updated_at=stamp)
+                .returning(table.conversation_id),
                 execution_options={"synchronize_session": False},
             )
+            if result.first() is not None:
+                moves.append(move)
     return moves
 
 
@@ -186,3 +208,8 @@ def _record(row: schema.Conversation) -> Conversation:
         created_at=utc(row.created_at),
         updated_at=utc(row.updated_at),
     )
+
+
+def _selection(agent_version: str | None) -> str | None:
+    """The stored form of a selection: ``None`` for ``"default"``."""
+    return None if agent_version == _NO_SELECTION else agent_version

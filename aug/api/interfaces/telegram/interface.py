@@ -670,7 +670,7 @@ class TelegramInterface(
         """Resolve a logical thread ID to a concrete Telegram thread ID.
 
         ``"default"`` resolves to the current DM session for *chat_id* (if
-        provided) or for the first known positive chat_id in settings.
+        provided) or for the oldest known Telegram DM.
         ``"new"`` creates a Telegram forum topic in *chat_id* and returns its
         thread ID.  Any other value is returned unchanged.
         """
@@ -681,8 +681,9 @@ class TelegramInterface(
             if chat_id is not None:
                 return await get_context_id(chat_id, None)
             # Legacy fallback: tasks stored before the "default:{chat_id}" encoding. The
-            # oldest Telegram DM wins (created_at, then id: rows imported from
-            # settings.json share one created_at, so among those the lowest id).
+            # oldest Telegram DM wins (created_at, then id). Migration 0002 stamped the
+            # rows it imported in settings.json's order, so this picks the DM the old
+            # scan of settings.json picked.
             for conversation in await conversations.list_ids(self.name):
                 cid = parse_chat_conversation(conversation)
                 if cid is not None and cid > 0:

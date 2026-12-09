@@ -150,9 +150,10 @@ class Database:
     async def migrate(self) -> None:
         """Upgrade the schema to the newest migration.
 
-        On PostgreSQL all pending migrations run in one transaction: a failure rolls
-        every one of them back and raises MigrationError. That transaction first takes
-        an advisory lock, so AUG processes booting at once migrate one after the other,
+        All pending migrations run in one transaction (on SQLite too: the Alembic env
+        begins it before the first statement): a failure rolls every one of them back
+        and raises MigrationError. On PostgreSQL that transaction first takes an
+        advisory lock, so AUG processes booting at once migrate one after the other,
         and it gives up (rolls back, MigrationError) when a lock wait or a statement
         runs past its timeout, or the whole migration past its deadline. A deadline that
         runs out while awaiting COMMIT cannot promise a rollback: the MigrationError
