@@ -22,6 +22,7 @@ import asyncpg
 import pytest
 from alembic import command
 from sqlalchemy import inspect, make_url, text, true
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from aug.storage import Database, MigrationError, open_database
 from aug.storage import database as database_module
@@ -313,7 +314,7 @@ async def test_migration_past_its_deadline_is_rolled_back(
     monkeypatch.setattr(database_module, "_MIGRATION_DEADLINE_SECONDS", 1.0)
 
     started = time.monotonic()
-    with pytest.raises(MigrationError, match="did not finish within 1s"):
+    with pytest.raises(MigrationError, match="did not finish within 1s and was rolled back"):
         await open_database(database_url)
     assert time.monotonic() - started < 10
 
@@ -335,6 +336,37 @@ async def test_migration_past_its_deadline_is_rolled_back(
             )
             == 0
         )
+    finally:
+        await conn.close()
+
+
+async def test_deadline_during_commit_does_not_claim_a_rollback(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = use_temp_migrations(tmp_path, monkeypatch)
+    db = await open_database(database_url)
+    await db.dispose()
+    (versions / "0002_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
+    monkeypatch.setattr(database_module, "_MIGRATION_DEADLINE_SECONDS", 1.0)
+
+    # The server commits, but its acknowledgement arrives after the deadline.
+    commit = AsyncConnection.commit
+
+    async def commit_then_stall(self: AsyncConnection) -> None:
+        await commit(self)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(AsyncConnection, "commit", commit_then_stall)
+
+    with pytest.raises(MigrationError, match="outcome is unknown") as raised:
+        await open_database(database_url)
+    assert "alembic_version" in str(raised.value)
+    assert "rolled back" not in str(raised.value)
+
+    # Indeed it was not rolled back.
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
     finally:
         await conn.close()
 

@@ -67,8 +67,10 @@ _MIGRATION_STATEMENT_TIMEOUT_MS = 300_000
 # so the server's error (and its rollback) arrives first.
 _MIGRATION_COMMAND_TIMEOUT_SECONDS = _MIGRATION_STATEMENT_TIMEOUT_MS / 1000 + 30
 # The whole PostgreSQL migration, however many statements it runs: past this it is
-# cancelled and rolled back. Closing its connection afterwards (the rollback, which
-# also frees the advisory lock) gets its own short limit, then the connection is dropped.
+# cancelled and rolled back (unless it ran out during COMMIT, when the server may
+# already have committed and the outcome is unknown). Closing its connection
+# afterwards (the rollback, which also frees the advisory lock) gets its own short
+# limit, then the connection is dropped.
 _MIGRATION_DEADLINE_SECONDS = 600.0
 _MIGRATION_CLEANUP_SECONDS = 10.0
 
@@ -126,7 +128,9 @@ class Database:
         every one of them back and raises MigrationError. That transaction first takes
         an advisory lock, so AUG processes booting at once migrate one after the other,
         and it gives up (rolls back, MigrationError) when a lock wait or a statement
-        runs past its timeout, or the whole migration past its deadline.
+        runs past its timeout, or the whole migration past its deadline. A deadline that
+        runs out while awaiting COMMIT cannot promise a rollback: the MigrationError
+        then says the outcome is unknown (check ``alembic_version`` before retrying).
         """
         try:
             if self.engine.dialect.name == "postgresql":
@@ -181,6 +185,7 @@ class Database:
             },
         )
         conn: AsyncConnection | None = None
+        committing = False
         try:
             async with asyncio.timeout(_MIGRATION_DEADLINE_SECONDS) as deadline:
                 conn = await engine.connect()
@@ -190,14 +195,18 @@ class Database:
                 )
                 await conn.exec_driver_sql(f"SELECT pg_advisory_xact_lock({_MIGRATION_LOCK_KEY})")
                 await conn.run_sync(_upgrade_to_head)
+                committing = True
                 await conn.commit()
         except TimeoutError as exc:
             if not deadline.expired():
                 raise
-            raise MigrationError(
-                f"Database migration did not finish within {_MIGRATION_DEADLINE_SECONDS:.0f}s"
-                " and was rolled back"
-            ) from exc
+            limit = f"Database migration did not finish within {_MIGRATION_DEADLINE_SECONDS:.0f}s"
+            if committing:
+                raise MigrationError(
+                    f"{limit}: it timed out during COMMIT and its outcome is unknown. Check"
+                    " alembic_version (and the schema) before retrying or restoring a backup"
+                ) from exc
+            raise MigrationError(f"{limit} and was rolled back") from exc
         finally:
             if conn is not None:
                 await _close_within(conn, _MIGRATION_CLEANUP_SECONDS)
