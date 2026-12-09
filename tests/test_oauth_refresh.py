@@ -1,6 +1,7 @@
 """Tests for aug/core/oauth/refresh.py — on-demand token refresh.
 
-This is the part of the design that forced tokens into Postgres rather than
+Runs on a real (SQLite) database. This is the part of the design that forced
+tokens into the database rather than
 hushed: rotating providers invalidate the old refresh token, so a lost update or
 a double refresh disconnects the account permanently.
 
@@ -14,7 +15,6 @@ Behaviors under test:
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -22,6 +22,7 @@ import pytest
 from aug.core.oauth.providers import ProviderConfig
 from aug.core.oauth.refresh import TokenRefresher
 from aug.core.oauth.store import decrypt, encrypt
+from aug.storage import Database, oauth
 
 _SPOTIFY = ProviderConfig(
     authorize_url="https://accounts.spotify.com/authorize",
@@ -31,57 +32,27 @@ _SPOTIFY = ProviderConfig(
 )
 
 
-class FakeConn:
-    """A stand-in for the single oauth_tokens row, so refreshes actually take effect.
-
-    A plain AsyncMock cannot express this: every read would return the stale row and
-    a second refresh would look correct when it is exactly the bug under test.
-    """
-
-    def __init__(self, expires_in_seconds: int = 5):
-        self.row = {
-            "provider": "spotify",
-            "account": "primary",
-            "access_token_enc": encrypt("at-old", "spotify", "primary"),
-            "refresh_token_enc": encrypt("rt-old", "spotify", "primary"),
-            "token_type": "Bearer",
-            "scopes": "",
-            "expires_at": datetime.now(UTC) + timedelta(seconds=expires_in_seconds),
-            "needs_reauth": False,
-            "last_error": None,
-        }
-
-    async def fetchrow(self, sql, *args):
-        return self.row
-
-    async def execute(self, sql, *args):
-        if "needs_reauth = TRUE" in sql:
-            self.row |= {"needs_reauth": True, "last_error": args[2]}
-            return
-        _provider, _account, access_enc, refresh_enc, token_type, scopes, expires_at = args
-        self.row |= {
-            "access_token_enc": access_enc,
-            "refresh_token_enc": refresh_enc or self.row["refresh_token_enc"],
-            "token_type": token_type,
-            "scopes": scopes,
-            "expires_at": expires_at,
-        }
+async def _stored_token(expires_in_seconds: int = 5) -> None:
+    """The spotify/primary row, close enough to expiry to need a refresh."""
+    await oauth.save_token(
+        "spotify",
+        "primary",
+        access_token_enc=encrypt("at-old", "spotify", "primary"),
+        refresh_token_enc=encrypt("rt-old", "spotify", "primary"),
+        token_type="Bearer",
+        scopes="",
+        expires_at=datetime.now(UTC) + timedelta(seconds=expires_in_seconds),
+    )
 
 
-def _make_state(conn, handler):
-    pool = MagicMock()
-    cm = MagicMock()
+async def _row() -> oauth.EncryptedToken:
+    row = await oauth.load_token("spotify", "primary")
+    assert row is not None
+    return row
 
-    async def aenter(*_):
-        return conn
 
-    async def aexit(*_):
-        return None
-
-    cm.__aenter__, cm.__aexit__ = aenter, aexit
-    pool.acquire.return_value = cm
+def _make_state(handler):
     return SimpleNamespace(
-        db_pool=pool,
         oauth_providers={"spotify": _SPOTIFY},
         oauth_transport=httpx.MockTransport(handler),
     )
@@ -93,7 +64,7 @@ def _client_credentials(monkeypatch):
     monkeypatch.setenv("SPOTIFY_CLIENT_SECRET", "csecret")
 
 
-async def test_concurrent_callers_refresh_exactly_once():
+async def test_concurrent_callers_refresh_exactly_once(db: Database):
     """Five callers, one exchange. Two would invalidate each other on a rotating provider."""
     calls: list[httpx.Request] = []
 
@@ -103,17 +74,20 @@ async def test_concurrent_callers_refresh_exactly_once():
             200, json={"access_token": "at-new", "refresh_token": "rt-new", "expires_in": 3600}
         )
 
-    conn = FakeConn()
-    refresher = TokenRefresher(_make_state(conn, handler))
+    await _stored_token()
+    refresher = TokenRefresher(_make_state(handler))
 
     results = await asyncio.gather(*(refresher.valid_token("spotify", "primary") for _ in range(5)))
 
     assert len(calls) == 1
     assert {token.access_token for token in results} == {"at-new"}
-    assert decrypt(conn.row["refresh_token_enc"], "spotify", "primary") == "rt-new"
+    row = await _row()
+    assert decrypt(row.refresh_token_enc, "spotify", "primary") == "rt-new"  # type: ignore[arg-type]
+    assert decrypt(row.access_token_enc, "spotify", "primary") == "at-new"
+    assert row.expires_at is not None and row.expires_at > datetime.now(UTC) + timedelta(minutes=59)
 
 
-async def test_rotated_refresh_token_is_used_by_the_next_refresh():
+async def test_rotated_refresh_token_is_used_by_the_next_refresh(db: Database):
     """The rotated token must be persisted, or the account dies at the next renewal."""
     sent: list[str] = []
 
@@ -125,8 +99,8 @@ async def test_rotated_refresh_token_is_used_by_the_next_refresh():
             json={"access_token": "at", "refresh_token": f"rt-{len(sent)}", "expires_in": 0},
         )
 
-    conn = FakeConn()
-    refresher = TokenRefresher(_make_state(conn, handler))
+    await _stored_token()
+    refresher = TokenRefresher(_make_state(handler))
 
     await refresher.valid_token("spotify", "primary")
     await refresher.valid_token("spotify", "primary")
@@ -134,23 +108,26 @@ async def test_rotated_refresh_token_is_used_by_the_next_refresh():
     assert sent == ["rt-old", "rt-1"]
 
 
-async def test_invalid_grant_flags_the_account_and_keeps_the_row():
+async def test_invalid_grant_flags_the_account_and_keeps_the_row(db: Database):
     """A revoked grant is terminal: flag it, keep the row so the failure is explainable."""
 
     def handler(request):
         return httpx.Response(400, json={"error": "invalid_grant"})
 
-    conn = FakeConn()
-    refresher = TokenRefresher(_make_state(conn, handler))
+    await _stored_token()
+    refresher = TokenRefresher(_make_state(handler))
 
     token = await refresher.valid_token("spotify", "primary")
 
     assert token.needs_reauth is True
     assert "invalid_grant" in token.last_error
-    assert conn.row["needs_reauth"] is True  # row retained, not deleted
+    row = await _row()  # row retained, not deleted
+    assert row.needs_reauth is True
+    assert row.last_error == "invalid_grant"
+    assert decrypt(row.refresh_token_enc, "spotify", "primary") == "rt-old"  # type: ignore[arg-type]
 
 
-async def test_refresh_token_reuse_is_retried_once():
+async def test_refresh_token_reuse_is_retried_once(db: Database):
     """A reuse race is transient — retry rather than declaring the account dead."""
     attempts: list[httpx.Request] = []
 
@@ -160,11 +137,33 @@ async def test_refresh_token_reuse_is_retried_once():
             return httpx.Response(400, json={"error": "refresh_token_reused"})
         return httpx.Response(200, json={"access_token": "at-new", "expires_in": 3600})
 
-    conn = FakeConn()
-    refresher = TokenRefresher(_make_state(conn, handler))
+    await _stored_token()
+    refresher = TokenRefresher(_make_state(handler))
 
     token = await refresher.valid_token("spotify", "primary")
 
     assert len(attempts) == 2
     assert token.access_token == "at-new"
     assert token.needs_reauth is False
+    row = await _row()
+    assert decrypt(row.access_token_enc, "spotify", "primary") == "at-new"
+    # No rotation in the response: the stored refresh token is kept.
+    assert decrypt(row.refresh_token_enc, "spotify", "primary") == "rt-old"  # type: ignore[arg-type]
+    assert row.needs_reauth is False
+
+
+async def test_a_token_far_from_expiry_is_returned_without_a_refresh(db: Database):
+    calls: list[httpx.Request] = []
+    await _stored_token(expires_in_seconds=3600)
+    refresher = TokenRefresher(_make_state(lambda request: calls.append(request)))
+
+    token = await refresher.valid_token("spotify", "primary")
+
+    assert token is not None and token.access_token == "at-old"
+    assert calls == []
+
+
+async def test_an_account_never_connected_is_none(db: Database):
+    refresher = TokenRefresher(_make_state(lambda request: None))
+
+    assert await refresher.valid_token("spotify", "primary") is None

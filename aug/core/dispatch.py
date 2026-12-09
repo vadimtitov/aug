@@ -46,9 +46,9 @@ from aug.core.harness.langgraph.harness import LangGraphHarness
 from aug.core.prompts import UNATTENDED_TIMED_OUT_MESSAGE
 from aug.core.registry import get_harness
 from aug.core.run import ISOLATED_CONTEXT_PREFIX, run_registry
+from aug.storage import tasks
+from aug.storage.tasks import ScheduledTask
 from aug.utils.app_ref import get_app
-from aug.utils.db import get_pool
-from aug.utils.tasks import ScheduledTask, get_task, mark_fired
 
 InterfaceName = Literal["telegram", "rest_api"]
 
@@ -86,8 +86,7 @@ async def fire_task(task_id: str, retry_count: int = 0) -> None:
         logger.error("fire_task: app not registered (task_id=%s)", task_id)
         return
 
-    async with get_pool().acquire() as conn:
-        task = await get_task(conn, task_id)
+    task = await tasks.get(task_id)
 
     if task is None:
         logger.warning("fire_task: task not found task_id=%s", task_id)
@@ -312,8 +311,7 @@ async def _record_one_shot_fired(task: ScheduledTask) -> None:
     if task.schedule_type != "date":
         return
     try:
-        async with get_pool().acquire() as conn:
-            await mark_fired(conn, task.id)
+        await tasks.mark_fired(task.id)
         logger.info("fire_task: one-shot complete task_id=%s name=%s", task.id, task.name)
     except Exception:
         logger.exception("fire_task: could not stamp one-shot task_id=%s", task.id)

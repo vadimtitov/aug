@@ -51,10 +51,10 @@ aug/
 │   │   ├── routers/            ← FastAPI routers (chat, threads, files, hooks)
 │   │   └── interfaces/         ← BaseInterface + Telegram + REST: receive, build a Message, render events
 │   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
-│   │   │                          migrations/ (Alembic, numbered 0001…) — see "Storage" below
+│   │   │                          migrations/ (Alembic, numbered 0001…), one module per data area
+│   │   │                          (tasks.py, oauth.py, threads.py) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
-│       ├── db.py               ← asyncpg pool for the queries not yet behind aug/storage (goes in A5)
 │       ├── storage.py          ← File storage abstraction
 │       ├── logging.py          ← JSON (prod) / human-readable (dev) structured logging
 │       ├── data.py             ← DATA_DIR, WORKSPACE_DIR and the paths inside it, read_data_file() / write_data_file()
@@ -251,8 +251,13 @@ Rules:
   one short-lived session per operation, never shared between concurrent tasks. No
   relationships or lazy loading. Rows are modified only inside `aug/storage`.
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
-- No SQL outside `aug/storage`. True once A5 lands; until then only the existing
-  asyncpg queries (`aug/utils/db.py`'s pool) remain outside, and nothing new joins them.
+- No SQL and no database driver outside `aug/storage`. Each data area has a module
+  there (`tasks.py`, `oauth.py`, `threads.py`) of plain async functions, one short
+  transaction each, that return frozen dataclasses, never ORM rows; callers import the
+  module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
+  PostgreSQL and SQLite alike: "now" is computed in Python with
+  `timestamps.now(session)` (it takes the session's connection first, so a wait for
+  the pool never makes it stale), datetimes go in and come out as aware UTC.
 - Every table in the database is AUG's except `FOREIGN_TABLES` in
   `aug/storage/database.py` (LangGraph's checkpoint tables, `alembic_version`), which
   Alembic never touches. Removing a table from `schema.py` generates its drop; a new

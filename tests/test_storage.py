@@ -1,5 +1,6 @@
 """aug.storage on SQLite: migrations build schema.metadata exactly, and only it."""
 
+import asyncio
 import ssl as ssl_module
 from collections.abc import AsyncIterator
 from contextlib import ExitStack
@@ -279,9 +280,9 @@ async def test_lifespan_disposes_database_when_later_startup_fails() -> None:
 
     with (
         _lifespan_patches(open_database=AsyncMock(return_value=database)),
-        patch("aug.app.create_pool", new=AsyncMock(side_effect=OSError("pool down"))),
+        patch("aug.app._checkpointer_context", side_effect=OSError("checkpointer down")),
     ):
-        with pytest.raises(OSError, match="pool down"):
+        with pytest.raises(OSError, match="checkpointer down"):
             async with lifespan(FastAPI()):
                 pass
 
@@ -289,17 +290,17 @@ async def test_lifespan_disposes_database_when_later_startup_fails() -> None:
 
 
 async def test_lifespan_stops_before_anything_else_when_migration_fails() -> None:
-    create_pool = AsyncMock()
+    checkpointer = MagicMock()
 
     with (
         _lifespan_patches(open_database=AsyncMock(side_effect=MigrationError("boom"))),
-        patch("aug.app.create_pool", new=create_pool),
+        patch("aug.app._checkpointer_context", new=checkpointer),
     ):
         with pytest.raises(MigrationError):
             async with lifespan(FastAPI()):
                 pass
 
-    create_pool.assert_not_awaited()
+    checkpointer.assert_not_called()
 
 
 async def test_generated_migration_applies_on_sqlite(
@@ -368,8 +369,77 @@ async def test_url_without_sslmode_connects_as_asyncpg_would() -> None:
         "password": "p",
         "database": "aug",
         "command_timeout": 30.0,
+        "server_settings": {"application_name": "aug"},
     }
     assert _ssl_as_asyncpg_sees_it(kwargs) == _ssl_as_asyncpg_sees_it({"dsn": url})
+
+
+async def test_postgres_engine_keeps_the_old_pools_capacity() -> None:
+    """At most 15 connections, as the asyncpg pool it replaced (max_size=15)."""
+    db = Database("postgresql://u:p@db.example:5432/aug")
+    try:
+        assert db.engine.pool.size() == 15  # type: ignore[attr-defined]
+        assert db.engine.pool._max_overflow == 0  # type: ignore[attr-defined]
+    finally:
+        await db.dispose()
+
+
+async def test_postgres_engine_waits_for_a_free_connection_without_a_time_limit() -> None:
+    """As asyncpg's pool.acquire() did: no checkout timeout (SQLAlchemy's default is 30 s)."""
+    db = Database("postgresql://u:p@db.example:5432/aug")
+    try:
+        assert db.engine.pool.timeout() is None  # type: ignore[attr-defined]
+    finally:
+        await db.dispose()
+
+
+async def test_dispose_waits_for_a_borrowed_connection_to_come_back(
+    database: Database,
+) -> None:
+    holding = asyncio.Event()
+    returned = asyncio.Event()
+
+    async def hold() -> None:
+        async with database.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            holding.set()
+            await asyncio.sleep(0.3)
+        returned.set()
+
+    holder = asyncio.create_task(hold())
+    await holding.wait()
+
+    await database.dispose(drain_seconds=5)
+
+    assert returned.is_set()
+    assert holder.done()
+
+
+async def test_dispose_gives_up_on_a_stuck_connection_after_its_bound(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with database.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            holding.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    await holding.wait()
+    try:
+        started = asyncio.get_running_loop().time()
+        await database.dispose(drain_seconds=0.2)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        assert 0.2 <= elapsed < 2
+        assert not holder.done()
+        assert "1 database connection(s) still in use" in caplog.text
+    finally:
+        release.set()
+        await holder
 
 
 async def test_sslmode_require_reaches_asyncpg_as_a_dsn_option() -> None:

@@ -23,14 +23,8 @@ from pydantic import ValidationError
 from aug.config import get_settings
 from aug.core.oauth.providers import ProviderConfig
 from aug.core.oauth.refresh import TokenRefresher
-from aug.core.oauth.store import (
-    TokenUnreadable,
-    count_connections,
-    create_start_token,
-    delete_token,
-    list_connections,
-    load_token,
-)
+from aug.core.oauth.store import TokenUnreadable, load_token
+from aug.storage import oauth
 from aug.utils.oauth import OAuthClient
 
 logger = logging.getLogger(__name__)
@@ -82,7 +76,7 @@ async def serve_gateway(state) -> None:
 def create_gateway_app(state) -> FastAPI:
     """Build the gateway app.
 
-    ``state`` is the main application's ``app.state`` — the gateway shares its pool,
+    ``state`` is the main application's ``app.state`` — the gateway shares its
     provider registry and HTTP transport rather than keeping copies that could drift.
     """
     app = FastAPI(title="AUG OAuth gateway", docs_url=None, redoc_url=None)
@@ -96,16 +90,15 @@ def create_gateway_app(state) -> FastAPI:
         The gateway listens unconditionally so this always answers: a refused
         connection means the gateway is down, never "nothing is connected".
         """
-        async with state.db_pool.acquire() as conn:
-            rows = await list_connections(conn)
+        connections = await oauth.list_connections()
         return {
             "connected": [
                 {
-                    "provider": row["provider"],
-                    "account": row["account"],
-                    "healthy": not row["needs_reauth"],
+                    "provider": connection.provider,
+                    "account": connection.account,
+                    "healthy": not connection.needs_reauth,
                 }
-                for row in rows
+                for connection in connections
             ],
             "configured": sorted(state.oauth_providers),
         }
@@ -118,7 +111,7 @@ def create_gateway_app(state) -> FastAPI:
         disk, so a malformed entry cannot be discovered later as a baffling
         "unknown provider", and the file stays parseable for every other provider.
         """
-        if await _connection_count(state, provider):
+        if await oauth.count_connections(provider):
             return Response(
                 f"{provider} is connected. Reconfiguring a live provider could redirect "
                 f"its refresh token — disconnect it first "
@@ -138,7 +131,7 @@ def create_gateway_app(state) -> FastAPI:
     @router.delete("/_provider/{provider}")
     async def remove_provider(provider: str) -> Response:
         """Forget a provider's configuration.  Must be disconnected first."""
-        if await _connection_count(state, provider):
+        if await oauth.count_connections(provider):
             return Response(
                 f"{provider} is connected. Disconnect it first (DELETE /{provider}).\n",
                 status_code=409,
@@ -160,8 +153,7 @@ def create_gateway_app(state) -> FastAPI:
 
         account = request.headers.get("X-Aug-Account", "primary")
         token = secrets.token_urlsafe(32)
-        async with state.db_pool.acquire() as conn:
-            await create_start_token(conn, token, provider, account)
+        await oauth.create_start_token(token, provider, account)
 
         base = get_settings().base_url
         logger.info("oauth start link minted provider=%s account=%s", provider, account)
@@ -181,15 +173,14 @@ def create_gateway_app(state) -> FastAPI:
             return _unknown_provider(provider, state.oauth_providers)
 
         account = request.headers.get("X-Aug-Account", "primary")
-        async with state.db_pool.acquire() as conn:
-            token = await load_token(conn, provider, account)
-            if token is None:
-                return Response(f"{provider}/{account} is not connected.\n", status_code=404)
+        token = await load_token(provider, account)
+        if token is None:
+            return Response(f"{provider}/{account} is not connected.\n", status_code=404)
 
-            revoked = await _revoke(state, config, provider, token.access_token)
-            # Delete even when revocation failed, or a provider outage would leave a
-            # row nothing can remove.
-            await delete_token(conn, provider, account)
+        revoked = await _revoke(state, config, provider, token.access_token)
+        # Delete even when revocation failed, or a provider outage would leave a
+        # row nothing can remove.
+        await oauth.delete_token(provider, account)
 
         if revoked:
             return Response(f"Disconnected {provider}/{account} and revoked access.\n")
@@ -261,12 +252,6 @@ def create_gateway_app(state) -> FastAPI:
 
     app.include_router(router)
     return app
-
-
-async def _connection_count(state, provider: str) -> int:
-    """How many accounts are live for a provider — the guard on config changes."""
-    async with state.db_pool.acquire() as conn:
-        return await count_connections(conn, provider)
 
 
 def _validation_errors(exc: ValidationError) -> str:

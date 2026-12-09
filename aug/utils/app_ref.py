@@ -1,6 +1,6 @@
 """FastAPI app singleton, for modules that need app.state without importing
 aug.core.dispatch and risking an import cycle (dispatch -> registry -> a tool
-module -> dispatch). Same pattern as get_pool()/set_pool() in aug/utils/db.py.
+module -> dispatch). Same pattern as get_database()/set_database() in aug/storage/database.py.
 """
 
 from fastapi import FastAPI

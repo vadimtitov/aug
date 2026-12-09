@@ -176,8 +176,6 @@ def _boot(announce: bool) -> MagicMock:
     async def _register(self, app) -> None:
         app.state.interfaces["fake"] = iface
 
-    mock_pool = MagicMock()
-    mock_pool.close = AsyncMock()
     settings = MagicMock(
         STARTUP_ANNOUNCEMENT=announce,
         DEBUG=True,
@@ -187,7 +185,6 @@ def _boot(announce: bool) -> MagicMock:
 
     with (
         patch("aug.app.get_settings", return_value=settings),
-        patch("aug.app.create_pool", new=AsyncMock(return_value=mock_pool)),
         patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(MagicMock())),
         patch("aug.app.init_workspace"),
@@ -195,7 +192,7 @@ def _boot(announce: bool) -> MagicMock:
         patch("aug.app.start_scheduler", new=AsyncMock(return_value=MagicMock())),
         patch("aug.app.stop_scheduler", new=AsyncMock()),
         patch("aug.app.set_app"),
-        patch("aug.app.set_pool"),
+        patch("aug.app.set_database"),
         patch("aug.app.serve_gateway", new=AsyncMock()),
         patch.object(TelegramInterface, "start_polling", new=_register),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),

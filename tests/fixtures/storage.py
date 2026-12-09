@@ -21,6 +21,7 @@ from sqlalchemy import (
     inspect,
 )
 
+from aug.storage import Database
 from aug.storage import database as database_module
 from aug.storage.database import MIGRATIONS_DIR, migration_options
 from aug.storage.dialects import postgres_only
@@ -159,3 +160,33 @@ def _wrapped_in_parentheses(text: str) -> bool:
         if depth == 0:
             return position == len(text) - 1
     return False
+
+
+def duplicate_name_error(database: Database, name: str) -> str:
+    """The driver's text for a second task called ``name``: asyncpg's as AUG's tools
+    reported it before SQLAlchemy, or sqlite3's."""
+    if database.engine.dialect.name == "postgresql":
+        return (
+            'duplicate key value violates unique constraint "scheduled_tasks_name_key"\n'
+            f"DETAIL:  Key (name)=({name}) already exists."
+        )
+    return "UNIQUE constraint failed: scheduled_tasks.name"
+
+
+def missing_tasks_table_error(database: Database) -> str:
+    """The driver's text for a query on ``scheduled_tasks`` once the table is gone."""
+    if database.engine.dialect.name == "postgresql":
+        return 'relation "scheduled_tasks" does not exist'
+    return "no such table: scheduled_tasks"
+
+
+def assert_no_sql_leak(text: str) -> None:
+    """``text`` carries none of SQLAlchemy's error dump: statement, parameters, link."""
+    for marker in ("[SQL:", "[parameters:", "sqlalche.me", "INSERT INTO", "SELECT "):
+        assert marker not in text, f"{marker!r} leaked into {text!r}"
+
+
+async def drop_tasks_table(database: Database) -> None:
+    """Make every task query fail in the database itself (not in AUG)."""
+    async with database.begin() as conn:
+        await conn.exec_driver_sql("DROP TABLE scheduled_tasks")

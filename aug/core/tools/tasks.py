@@ -24,26 +24,10 @@ import re
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from aug.utils.db import get_pool
+from aug.storage import tasks
+from aug.storage.tasks import PushType, ScheduleType
 from aug.utils.job_control import add_task_job, cancel_job
-from aug.utils.tasks import (
-    PushType,
-    ScheduleType,
-    get_task_by_name,
-    make_trigger,
-)
-from aug.utils.tasks import (
-    create_task as _create_task,
-)
-from aug.utils.tasks import (
-    delete_task as _delete_task,
-)
-from aug.utils.tasks import (
-    list_tasks as _list_tasks,
-)
-from aug.utils.tasks import (
-    update_task as _update_task,
-)
+from aug.utils.tasks import make_trigger
 
 logger = logging.getLogger(__name__)
 
@@ -97,17 +81,15 @@ async def create_task(
         thread_id = "default"
 
     try:
-        async with get_pool().acquire() as conn:
-            task_id = await _create_task(
-                conn,
-                name=name,
-                interface=interface,
-                thread_id=thread_id,
-                message=message,
-                schedule_type=schedule_type,
-                schedule_params=schedule_params,
-                push_type=push_type,
-            )
+        task_id = await tasks.create(
+            name=name,
+            interface=interface,
+            thread_id=thread_id,
+            message=message,
+            schedule_type=schedule_type,
+            schedule_params=schedule_params,
+            push_type=push_type,
+        )
     except Exception as exc:
         logger.error("create_task DB error: %s", exc)
         return f"Failed to create task: {exc}"
@@ -132,17 +114,16 @@ async def create_task(
 async def list_tasks(config: RunnableConfig) -> str:
     """List all scheduled tasks with their name, schedule, and delivery thread."""
     try:
-        async with get_pool().acquire() as conn:
-            tasks = await _list_tasks(conn)
+        all_tasks = await tasks.list_all()
     except Exception as exc:
         logger.error("list_tasks DB error: %s", exc)
         return f"Failed to list tasks: {exc}"
 
-    if not tasks:
+    if not all_tasks:
         return "No scheduled tasks."
 
     lines = ["Scheduled tasks:\n"]
-    for t in tasks:
+    for t in all_tasks:
         if not t.enabled:
             status = "disabled"
         elif t.fired_at:
@@ -201,11 +182,10 @@ async def update_task(
         )
 
     try:
-        async with get_pool().acquire() as conn:
-            task = await get_task_by_name(conn, name)
-            if task is None:
-                return f"Task '{name}' not found."
-            updated = await _update_task(conn, task.id, **fields)
+        task = await tasks.get_by_name(name)
+        if task is None:
+            return f"Task '{name}' not found."
+        updated = await tasks.update(task.id, **fields)
     except Exception as exc:
         logger.error("update_task DB error: %s", exc)
         return f"Failed to update task '{name}': {exc}"
@@ -224,11 +204,10 @@ async def delete_task(name: str, config: RunnableConfig) -> str:
         name: The task name to delete.
     """
     try:
-        async with get_pool().acquire() as conn:
-            task = await get_task_by_name(conn, name)
-            if task is None:
-                return f"Task '{name}' not found."
-            await _delete_task(conn, task.id)
+        task = await tasks.get_by_name(name)
+        if task is None:
+            return f"Task '{name}' not found."
+        await tasks.delete(task.id)
     except Exception as exc:
         logger.error("delete_task DB error: %s", exc)
         return f"Failed to delete task '{name}': {exc}"

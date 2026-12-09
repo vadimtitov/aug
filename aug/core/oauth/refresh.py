@@ -14,7 +14,8 @@ from datetime import UTC, datetime, timedelta
 import httpx
 
 from aug.core.oauth.providers import ProviderConfig
-from aug.core.oauth.store import StoredToken, load_token, mark_needs_reauth, save_token
+from aug.core.oauth.store import StoredToken, load_token, save_token
+from aug.storage import oauth
 from aug.utils.oauth import OAuthClient
 
 logger = logging.getLogger(__name__)
@@ -39,25 +40,23 @@ class TokenRefresher:
 
     async def valid_token(self, provider: str, account: str) -> StoredToken | None:
         """Return a usable token, refreshing first if it is close to expiry."""
-        async with self._state.db_pool.acquire() as conn:
-            token = await load_token(conn, provider, account)
+        token = await load_token(provider, account)
 
         if token is None or token.needs_reauth or not _expiring(token):
             return token
 
         async with self._lock_for(provider, account):
-            async with self._state.db_pool.acquire() as conn:
-                # Re-read inside the lock: a waiter that arrives after someone else
-                # refreshed simply gets the fresh token instead of rotating again.
-                token = await load_token(conn, provider, account)
-                if token is None or not _expiring(token) or token.needs_reauth:
-                    return token
-                return await self._refresh(conn, token)
+            # Re-read inside the lock: a waiter that arrives after someone else
+            # refreshed simply gets the fresh token instead of rotating again.
+            token = await load_token(provider, account)
+            if token is None or not _expiring(token) or token.needs_reauth:
+                return token
+            return await self._refresh(token)
 
     def _lock_for(self, provider: str, account: str) -> asyncio.Lock:
         return self._locks.setdefault((provider, account), asyncio.Lock())
 
-    async def _mark_dead(self, conn, token: StoredToken, error: str) -> StoredToken:
+    async def _mark_dead(self, token: StoredToken, error: str) -> StoredToken:
         """Record a dead grant. The row stays so the gateway can explain the failure."""
         logger.error(
             "oauth refresh failed provider=%s account=%s error=%s",
@@ -65,11 +64,15 @@ class TokenRefresher:
             token.account,
             error,
         )
-        await mark_needs_reauth(conn, token.provider, token.account, error)
+        await oauth.mark_needs_reauth(token.provider, token.account, error)
         return replace(token, needs_reauth=True, last_error=error)
 
-    async def _refresh(self, conn, token: StoredToken) -> StoredToken | None:
-        """Perform the refresh and persist the result, including a rotated token."""
+    async def _refresh(self, token: StoredToken) -> StoredToken | None:
+        """Perform the refresh and persist the result, including a rotated token.
+
+        No database connection is held during the HTTP refresh: the token was read in
+        a transaction of its own, and the result is saved in another.
+        """
         config: ProviderConfig = self._state.oauth_providers.get(token.provider)
         client_id = os.environ.get(
             config.client_id_env or f"{token.provider.upper()}_CLIENT_ID", ""
@@ -94,9 +97,9 @@ class TokenRefresher:
                     )
                     new = await client.refresh(token.refresh_token)
                 else:
-                    return await self._mark_dead(conn, token, error)
+                    return await self._mark_dead(token, error)
 
-        await save_token(conn, token.provider, token.account, new)
+        await save_token(token.provider, token.account, new)
         logger.info("oauth refreshed provider=%s account=%s", token.provider, token.account)
         return StoredToken(
             provider=token.provider,

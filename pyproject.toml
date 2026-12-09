@@ -42,7 +42,7 @@ dependencies = [
     "curl-cffi>=0.17.0",
     "tld>=0.13",
     "markdownify>=1.2",
-    "sqlalchemy[asyncio]>=2.0",
+    "sqlalchemy[asyncio]>=2.1",
     "alembic>=1.13",
 ]
 

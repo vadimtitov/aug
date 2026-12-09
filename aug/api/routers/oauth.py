@@ -14,7 +14,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from aug.config import get_settings
 from aug.core.oauth.providers import ProviderConfig
-from aug.core.oauth.store import claim_start_token, claim_state, create_state, save_token
+from aug.core.oauth.store import save_token
+from aug.storage import oauth
 from aug.utils.oauth import OAuthClient, Pkce, authorize_url
 
 logger = logging.getLogger(__name__)
@@ -48,37 +49,35 @@ async def oauth_start(provider: str, t: str, request: Request) -> Response:
     if not request.app.state.oauth_start_limiter.allow(_client_ip(request)):
         return _page("Too many attempts. Try again later.", 429)
 
-    async with request.app.state.db_pool.acquire() as conn:
-        start = await claim_start_token(conn, t)
-        if start is None:
-            logger.warning("oauth start rejected — unknown or expired start token")
-            return _page("Link expired. Ask AUG for a new one.", 400)
+    start = await oauth.claim_start_token(t)
+    if start is None:
+        logger.warning("oauth start rejected — unknown or expired start token")
+        return _page("Link expired. Ask AUG for a new one.", 400)
 
-        # The token is authoritative; the path segment only has to agree with it, so
-        # that the link the user reads cannot name a different provider than it connects.
-        if start["provider"] != provider:
-            logger.warning("oauth start rejected — path=%s token=%s", provider, start["provider"])
-            return _page("Link is not valid for this provider.", 400)
+    # The token is authoritative; the path segment only has to agree with it, so
+    # that the link the user reads cannot name a different provider than it connects.
+    if start.provider != provider:
+        logger.warning("oauth start rejected — path=%s token=%s", provider, start.provider)
+        return _page("Link is not valid for this provider.", 400)
 
-        config: ProviderConfig | None = request.app.state.oauth_providers.get(start["provider"])
-        if config is None:
-            logger.error("oauth start for unconfigured provider=%s", start["provider"])
-            return _page(f"Provider {start['provider']!r} is not configured.", 400)
+    config: ProviderConfig | None = request.app.state.oauth_providers.get(start.provider)
+    if config is None:
+        logger.error("oauth start for unconfigured provider=%s", start.provider)
+        return _page(f"Provider {start.provider!r} is not configured.", 400)
 
-        state = secrets.token_urlsafe(32)
-        pkce = Pkce.generate()
-        redirect_uri = _redirect_uri(start["provider"])
-        await create_state(
-            conn,
-            state,
-            start["provider"],
-            start["account"],
-            pkce.verifier,
-            redirect_uri,
-            config.issuer,
-        )
+    state = secrets.token_urlsafe(32)
+    pkce = Pkce.generate()
+    redirect_uri = _redirect_uri(start.provider)
+    await oauth.create_state(
+        state,
+        start.provider,
+        start.account,
+        pkce.verifier,
+        redirect_uri,
+        config.issuer,
+    )
 
-    client_id, _ = _credentials(start["provider"], config)
+    client_id, _ = _credentials(start.provider, config)
     url = authorize_url(config, client_id, redirect_uri, state, pkce.challenge)
     return RedirectResponse(url, 302)
 
@@ -103,54 +102,53 @@ async def oauth_callback(
     if not request.app.state.oauth_callback_limiter.allow(_client_ip(request)):
         return _page("Too many attempts. Try again later.", 429)
 
-    async with request.app.state.db_pool.acquire() as conn:
-        row = await claim_state(conn, state)
-        if row is None:
-            logger.warning("oauth callback rejected — unknown or expired state")
-            return _page("Link expired. Start again.", 400)
+    row = await oauth.claim_state(state)
+    if row is None:
+        logger.warning("oauth callback rejected — unknown or expired state")
+        return _page("Link expired. Start again.", 400)
 
-        if error is not None:
-            logger.info("oauth declined provider=%s error=%s", provider, error)
-            return _page(f"Not connected ({error}). You can close this tab.")
+    if error is not None:
+        logger.info("oauth declined provider=%s error=%s", provider, error)
+        return _page(f"Not connected ({error}). You can close this tab.")
 
-        if code is None:
-            logger.warning("oauth callback without code or error provider=%s", provider)
-            return _page("Invalid callback: no authorization code.", 400)
+    if code is None:
+        logger.warning("oauth callback without code or error provider=%s", provider)
+        return _page("Invalid callback: no authorization code.", 400)
 
-        # Mix-up defence (RFC 9700): the state was minted for one provider and is
-        # only redeemable at that provider's callback.
-        if row["provider"] != provider:
-            logger.warning(
-                "oauth callback rejected — provider mismatch: path=%s state=%s",
-                provider,
-                row["provider"],
-            )
-            return _page("Link is not valid for this provider.", 400)
+    # Mix-up defence (RFC 9700): the state was minted for one provider and is
+    # only redeemable at that provider's callback.
+    if row.provider != provider:
+        logger.warning(
+            "oauth callback rejected — provider mismatch: path=%s state=%s",
+            provider,
+            row.provider,
+        )
+        return _page("Link is not valid for this provider.", 400)
 
-        # RFC 9207: when the provider echoes the issuer, it must be the one we
-        # sent the user to.  Absence is not fatal — most consumer providers omit it.
-        if iss is not None and iss != row["issuer"]:
-            logger.warning("oauth callback rejected — iss mismatch for provider=%s", provider)
-            return _page("Link is not valid for this provider.", 400)
+    # RFC 9207: when the provider echoes the issuer, it must be the one we
+    # sent the user to.  Absence is not fatal — most consumer providers omit it.
+    if iss is not None and iss != row.issuer:
+        logger.warning("oauth callback rejected — iss mismatch for provider=%s", provider)
+        return _page("Link is not valid for this provider.", 400)
 
-        config: ProviderConfig | None = request.app.state.oauth_providers.get(provider)
-        if config is None:
-            logger.error("oauth callback for unconfigured provider=%s", provider)
-            return _page(f"Provider {provider!r} is not configured.", 400)
+    config: ProviderConfig | None = request.app.state.oauth_providers.get(provider)
+    if config is None:
+        logger.error("oauth callback for unconfigured provider=%s", provider)
+        return _page(f"Provider {provider!r} is not configured.", 400)
 
-        client_id, client_secret = _credentials(provider, config)
+    client_id, client_secret = _credentials(provider, config)
 
-        async with httpx.AsyncClient(
-            transport=request.app.state.oauth_transport,
-            timeout=_TIMEOUT,
-            follow_redirects=False,
-        ) as http:
-            client = OAuthClient(config, client_id, client_secret, http)
-            token = await client.exchange_code(code, row["redirect_uri"], row["code_verifier"])
+    async with httpx.AsyncClient(
+        transport=request.app.state.oauth_transport,
+        timeout=_TIMEOUT,
+        follow_redirects=False,
+    ) as http:
+        client = OAuthClient(config, client_id, client_secret, http)
+        token = await client.exchange_code(code, row.redirect_uri, row.code_verifier)
 
-        await save_token(conn, row["provider"], row["account"], token)
+    await save_token(row.provider, row.account, token)
 
-    logger.info("oauth connected provider=%s account=%s", row["provider"], row["account"])
+    logger.info("oauth connected provider=%s account=%s", row.provider, row.account)
     return _page(_SUCCESS_PAGE)
 
 

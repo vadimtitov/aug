@@ -9,7 +9,8 @@ import asyncio
 import inspect
 import logging
 import re
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -21,6 +22,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import URL, Column, Connection, make_url, text
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -28,7 +30,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -57,6 +59,13 @@ _MAX_RETRY_DELAY_SECONDS = 10.0
 
 # How long a query may run before asyncpg gives up on it (the old asyncpg pool's value).
 _COMMAND_TIMEOUT_SECONDS = 30.0
+# PostgreSQL connections the engine keeps open at most (the old asyncpg pool's max_size).
+_POOL_SIZE = 15
+# At shutdown, how long dispose() waits for borrowed connections to come back before
+# closing the pool anyway (the old asyncpg pool.close() waited for them), and how often
+# it looks.
+_DRAIN_TIMEOUT_SECONDS = 10.0
+_DRAIN_POLL_SECONDS = 0.05
 
 # PostgreSQL: how long the migration transaction waits for a lock (the boot lock below,
 # or a table another connection holds), and how long any one of its statements may run.
@@ -90,13 +99,25 @@ class MigrationError(RuntimeError):
     """The database could not be brought to the schema this code expects."""
 
 
+class StorageError(Exception):
+    """A database operation failed. Its text is the database driver's own message
+    (e.g. ``duplicate key value violates unique constraint "scheduled_tasks_name_key"``),
+    without SQLAlchemy's statement, parameters and documentation link; the
+    SQLAlchemy error is its ``__cause__``."""
+
+
 class Database:
     """The engine behind AUG's tables, and the migrations that shape them."""
 
     def __init__(self, url: str) -> None:
         self.url, self._connect_args = _engine_url_and_connect_args(url)
+        pool: dict[str, Any] = {}
+        if self.url.drivername == "postgresql+asyncpg":
+            # pool_timeout=None: a checkout waits for a free connection however long
+            # it takes, as asyncpg's pool.acquire() did, instead of failing after 30 s.
+            pool = {"pool_size": _POOL_SIZE, "max_overflow": 0, "pool_timeout": None}
         self.engine: AsyncEngine = create_async_engine(
-            self.url, pool_pre_ping=True, connect_args=self._connect_args
+            self.url, pool_pre_ping=True, connect_args=self._connect_args, **pool
         )
         # Committed rows stay readable: nothing is reloaded lazily after a commit.
         self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -120,6 +141,11 @@ class Database:
                         delay = min(delay * 2, _MAX_RETRY_DELAY_SECONDS)
         except TimeoutError:
             raise RuntimeError(f"Database did not become ready within {max_wait:.0f}s") from None
+
+    async def ping(self) -> None:
+        """Run ``SELECT 1``; raises if the database does not answer."""
+        async with self.engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
 
     async def migrate(self) -> None:
         """Upgrade the schema to the newest migration.
@@ -161,15 +187,51 @@ class Database:
         """A connection in a transaction that commits on success, rolls back on error."""
         return self.engine.begin()
 
-    def session(self) -> AsyncSession:
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
         """A new ORM session for one operation; commit explicitly, never share it
         between concurrent tasks. ``async with db.session() as session: ...``
 
-        Rows stay readable after commit (``expire_on_commit=False``).
+        Rows stay readable after commit (``expire_on_commit=False``). A database error
+        inside the block (or in closing the session) leaves it as StorageError. A
+        statement that fails before it reaches the database (a value its column cannot
+        take, e.g. a ``datetime`` in a JSON column) raises the original error itself
+        (``TypeError: Object of type datetime is not JSON serializable``), as the
+        code before SQLAlchemy did — never SQLAlchemy's wrapper, whose text carries
+        the statement and its parameters.
         """
-        return self._sessions()
+        try:
+            async with self._sessions() as session:
+                yield session
+        except DBAPIError as exc:
+            raise StorageError(_driver_message(exc)) from exc
+        except StatementError as exc:
+            # Not StorageError: nothing failed in the database, and callers (and the
+            # agent) saw this exception's own type and text before SQLAlchemy. Raised
+            # from None so a logged traceback does not chain the wrapper (SQL and
+            # parameters) back in.
+            if isinstance(exc.orig, Exception):
+                raise exc.orig from None
+            raise StorageError(str(exc.args[0]) if exc.args else type(exc).__name__) from None
 
-    async def dispose(self) -> None:
+    async def dispose(self, drain_seconds: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+        """Close every connection. Borrowed connections are waited for first, up to
+        ``drain_seconds``; past that a warning is logged and the pool closed anyway."""
+        pool = self.engine.pool
+        if isinstance(pool, QueuePool) and pool.checkedout():
+            try:
+                async with asyncio.timeout(drain_seconds):
+                    # SQLAlchemy's pool offers nothing to await until every borrowed
+                    # connection is back, so poll its count.
+                    while pool.checkedout():  # noqa: ASYNC110
+                        await asyncio.sleep(_DRAIN_POLL_SECONDS)
+            except TimeoutError:
+                logger.warning(
+                    "%d database connection(s) still in use after %.0fs — closing the pool"
+                    " without them",
+                    pool.checkedout(),
+                    drain_seconds,
+                )
         await self.engine.dispose()
 
     async def _migrate_postgres(self) -> None:
@@ -290,10 +352,24 @@ def _engine_url_and_connect_args(url: str) -> tuple[URL, dict[str, Any]]:
         for key, value in parsed.query.items()
         if key not in _ASYNCPG_KEYWORDS and key not in _SQLALCHEMY_ASYNCPG_OPTIONS
     }
-    connect_args: dict[str, Any] = {"command_timeout": _COMMAND_TIMEOUT_SECONDS}
+    connect_args: dict[str, Any] = {
+        "command_timeout": _COMMAND_TIMEOUT_SECONDS,
+        "server_settings": {"application_name": "aug"},
+    }
     if libpq:
         connect_args["dsn"] = f"postgresql://?{urlencode(libpq, doseq=True)}"
     return parsed.difference_update_query(libpq), connect_args
+
+
+def _driver_message(exc: DBAPIError) -> str:
+    """The text the database driver gave ``exc`` (asyncpg's, sqlite3's), as AUG's
+    tools reported it before SQLAlchemy: ``driver_exception`` unwraps the asyncpg
+    dialect's emulated DBAPI error to the asyncpg exception itself. (It exists since
+    SQLAlchemy 2.1, hence the minimum in pyproject.toml.)"""
+    try:
+        return str(exc.driver_exception)
+    except ValueError:  # an emulated error built without a driver exception
+        return str(exc.orig)
 
 
 async def _close_within(conn: AsyncConnection, seconds: float) -> None:

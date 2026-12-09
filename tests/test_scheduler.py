@@ -14,8 +14,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from aug.core.dispatch import fire_task
+from aug.storage import Database, tasks
+from aug.storage.tasks import ScheduledTask
 from aug.utils.scheduler import _is_missed_one_shot, _reconcile
-from aug.utils.tasks import ScheduledTask
 
 
 def make_task(
@@ -86,113 +88,115 @@ def test_unparseable_run_date_is_left_to_make_trigger():
 
 
 # ---------------------------------------------------------------------------
-# _reconcile
+# _reconcile — against tasks stored in a real (SQLite) database
 # ---------------------------------------------------------------------------
 
 
-def _app(tasks: list[ScheduledTask], jobs: list[str] | None = None) -> MagicMock:
-    """Build an app whose DB returns *tasks* and whose scheduler holds *jobs*."""
-    conn = MagicMock()
-    pool = MagicMock()
-    pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
-    pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+async def store_task(
+    schedule_type: str, schedule_params: dict, *, name: str = "test-task", fired: bool = False
+) -> str:
+    task_id = await tasks.create(
+        name=name,
+        interface="telegram",
+        thread_id="default",
+        message="hello",
+        schedule_type=schedule_type,  # type: ignore[arg-type]
+        schedule_params=schedule_params,
+    )
+    if fired:
+        await tasks.mark_fired(task_id)
+    return task_id
 
+
+def _app(jobs: list[str] | None = None) -> MagicMock:
+    """Build an app whose scheduler holds *jobs*."""
     scheduler = MagicMock()
     scheduler.get_jobs.return_value = [SimpleNamespace(id=j) for j in (jobs or [])]
 
     app = MagicMock()
-    app.state.db_pool = pool
     app.state.scheduler = scheduler
     app.state._scheduler_cache = {}
     return app
 
 
-@pytest.mark.asyncio
-async def test_reconcile_ignores_a_task_that_already_fired():
+async def _fired_at(task_id: str) -> datetime | None:
+    task = await tasks.get(task_id)
+    assert task is not None
+    return task.fired_at
+
+
+async def test_reconcile_ignores_a_task_that_already_fired(db: Database):
     """The stamp alone keeps it out — no date arithmetic involved."""
-    task = make_task("date", {"run_date": "2099-01-01T00:00:00+00:00"}, fired_at=datetime.now(UTC))
-    app = _app([task])
+    task_id = await store_task("date", {"run_date": "2099-01-01T00:00:00+00:00"}, fired=True)
+    stamped = await _fired_at(task_id)
+    app = _app()
 
-    with (
-        patch("aug.utils.scheduler.list_tasks", new=AsyncMock(return_value=[task])),
-        patch("aug.utils.scheduler.mark_fired", new=AsyncMock()) as mark,
-    ):
-        await _reconcile(app)
+    await _reconcile(app)
 
     app.state.scheduler.add_job.assert_not_called()
-    mark.assert_not_awaited()  # already terminal — nothing to write
+    assert await _fired_at(task_id) == stamped  # already terminal — nothing written
 
 
-@pytest.mark.asyncio
-async def test_reconcile_writes_off_a_one_shot_whose_moment_passed_unfired():
+async def test_reconcile_writes_off_a_one_shot_whose_moment_passed_unfired(db: Database):
     past = (datetime.now(UTC) - timedelta(days=90)).isoformat()
-    task = make_task("date", {"run_date": past})
-    app = _app([task])
+    task_id = await store_task("date", {"run_date": past})
+    app = _app()
 
-    with (
-        patch("aug.utils.scheduler.list_tasks", new=AsyncMock(return_value=[task])),
-        patch("aug.utils.scheduler.mark_fired", new=AsyncMock()) as mark,
-    ):
-        await _reconcile(app)
+    await _reconcile(app)
 
     app.state.scheduler.add_job.assert_not_called()
-    assert mark.await_args.args[1] == task.id
+    assert await _fired_at(task_id) is not None
 
 
-@pytest.mark.asyncio
-async def test_reconcile_removes_a_lingering_past_one_shot_job():
+async def test_reconcile_removes_a_lingering_past_one_shot_job(db: Database):
     """A job left over from before the write-off is cleaned up in the same pass."""
     past = (datetime.now(UTC) - timedelta(days=90)).isoformat()
-    task = make_task("date", {"run_date": past})
-    app = _app([task], jobs=[task.id])
+    task_id = await store_task("date", {"run_date": past})
+    app = _app(jobs=[task_id])
 
-    with (
-        patch("aug.utils.scheduler.list_tasks", new=AsyncMock(return_value=[task])),
-        patch("aug.utils.scheduler.mark_fired", new=AsyncMock()),
-    ):
-        await _reconcile(app)
+    await _reconcile(app)
 
-    app.state.scheduler.remove_job.assert_called_once_with(task.id)
+    app.state.scheduler.remove_job.assert_called_once_with(task_id)
 
 
-@pytest.mark.asyncio
-async def test_reconcile_survives_a_failed_write_off():
+async def test_reconcile_survives_a_failed_write_off(db: Database):
     """A DB failure must not take down the reconcile pass for every other task."""
     past = (datetime.now(UTC) - timedelta(days=90)).isoformat()
-    tasks = [
-        make_task("date", {"run_date": past}, task_id="missed"),
-        make_task("cron", {"hour": 9}, task_id="daily"),
-    ]
-    app = _app(tasks)
+    missed = await store_task("date", {"run_date": past}, name="missed")
+    daily = await store_task("cron", {"hour": 9}, name="daily")
+    app = _app()
 
-    with (
-        patch("aug.utils.scheduler.list_tasks", new=AsyncMock(return_value=tasks)),
-        patch("aug.utils.scheduler.mark_fired", new=AsyncMock(side_effect=OSError("db gone"))),
-    ):
+    with patch("aug.storage.tasks.mark_fired", new=AsyncMock(side_effect=OSError("db gone"))):
         await _reconcile(app)
 
     scheduled = {call.kwargs["id"] for call in app.state.scheduler.add_job.call_args_list}
-    assert scheduled == {"daily"}
+    assert scheduled == {daily}
+    assert await _fired_at(missed) is None
 
 
-@pytest.mark.asyncio
-async def test_reconcile_still_schedules_future_and_recurring_tasks():
+async def test_reconcile_still_schedules_future_and_recurring_tasks(db: Database):
     future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    tasks = [
-        make_task("date", {"run_date": future}, task_id="one-shot"),
-        make_task("cron", {"hour": 9}, task_id="daily"),
-    ]
-    app = _app(tasks)
+    one_shot = await store_task("date", {"run_date": future}, name="one-shot")
+    daily = await store_task("cron", {"hour": 9}, name="daily")
+    app = _app()
 
-    with (
-        patch("aug.utils.scheduler.list_tasks", new=AsyncMock(return_value=tasks)),
-        patch("aug.utils.scheduler.mark_fired", new=AsyncMock()) as mark,
-    ):
-        await _reconcile(app)
+    await _reconcile(app)
 
     scheduled = {call.kwargs["id"] for call in app.state.scheduler.add_job.call_args_list}
-    assert scheduled == {"one-shot", "daily"}
-    mark.assert_not_awaited()
+    assert scheduled == {one_shot, daily}
+    assert await _fired_at(one_shot) is None
+    assert await _fired_at(daily) is None
+
+
+async def test_reconcile_skips_disabled_tasks(db: Database):
+    task_id = await store_task("cron", {"hour": 9})
+    await tasks.update(task_id, enabled=False)
+    app = _app(jobs=[task_id])
+
+    await _reconcile(app)
+
+    app.state.scheduler.add_job.assert_not_called()
+    app.state.scheduler.remove_job.assert_called_once_with(task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -201,95 +205,91 @@ async def test_reconcile_still_schedules_future_and_recurring_tasks():
 
 
 @pytest.fixture()
-def fired():
-    """Patch fire_task's collaborators; yield (mark_fired mock, fire_push mock)."""
-    conn = MagicMock()
-    pool = MagicMock()
-    pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
-    pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
-
+def fire_push(db: Database):
+    """fire_task with a registered app and a mocked delivery; yields the fire_push mock."""
     with (
         patch("aug.core.dispatch.get_app", return_value=MagicMock()),
-        patch("aug.core.dispatch.get_pool", return_value=pool),
         patch("aug.core.dispatch.fire_push", new=AsyncMock()) as fire_push,
-        patch("aug.core.dispatch.mark_fired", new=AsyncMock()) as mark_fired,
     ):
-        yield mark_fired, fire_push
+        yield fire_push
 
 
-@pytest.mark.asyncio
-async def test_delivered_one_shot_is_stamped(fired):
-    from aug.core.dispatch import fire_task
+async def test_delivered_one_shot_is_stamped(fire_push):
+    task_id = await store_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
 
-    mark_fired, _ = fired
-    task = make_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
+    await fire_task(task_id)
 
-    with patch("aug.core.dispatch.get_task", new=AsyncMock(return_value=task)):
-        await fire_task(task.id)
-
-    assert mark_fired.await_args.args[1] == task.id
+    fire_push.assert_awaited_once()
+    assert fire_push.await_args.kwargs["message"] == "hello"
+    assert await _fired_at(task_id) is not None
 
 
-@pytest.mark.asyncio
-async def test_delivered_recurring_task_is_not_stamped(fired):
+async def test_delivered_recurring_task_is_not_stamped(fire_push):
     """cron and interval tasks never end, so they must never carry a fired_at."""
-    from aug.core.dispatch import fire_task
+    task_id = await store_task("cron", {"hour": 9})
 
-    mark_fired, _ = fired
-    task = make_task("cron", {"hour": 9})
+    await fire_task(task_id)
 
-    with patch("aug.core.dispatch.get_task", new=AsyncMock(return_value=task)):
-        await fire_task(task.id)
-
-    mark_fired.assert_not_awaited()
+    fire_push.assert_awaited_once()
+    assert await _fired_at(task_id) is None
 
 
-@pytest.mark.asyncio
-async def test_failed_one_shot_is_not_stamped(fired):
+async def test_failed_one_shot_is_not_stamped(fire_push):
     """A failed delivery stays pending so its retry still has something to run."""
-    from aug.core.dispatch import fire_task
-
-    mark_fired, fire_push = fired
     fire_push.side_effect = RuntimeError("Telegram down")
-    task = make_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
+    task_id = await store_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
 
-    with (
-        patch("aug.core.dispatch.get_task", new=AsyncMock(return_value=task)),
-        patch("aug.core.dispatch._schedule_task_retry") as retry,
-    ):
-        await fire_task(task.id)
+    with patch("aug.core.dispatch._schedule_task_retry") as retry:
+        await fire_task(task_id)
 
-    mark_fired.assert_not_awaited()
+    assert await _fired_at(task_id) is None
     retry.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_fire_task_runs_a_stamped_task_so_retries_still_work(fired):
+async def test_fire_task_runs_a_stamped_task_so_retries_still_work(fire_push):
     """fire_task reads enabled, never fired_at — a retry after a write-off must deliver."""
-    from aug.core.dispatch import fire_task
+    task_id = await store_task("date", {"run_date": "2026-08-24T09:00:00+00:00"}, fired=True)
 
-    _, fire_push = fired
-    task = make_task("date", {"run_date": "2026-08-24T09:00:00+00:00"}, fired_at=datetime.now(UTC))
-
-    with patch("aug.core.dispatch.get_task", new=AsyncMock(return_value=task)):
-        await fire_task(task.id, retry_count=1)
+    await fire_task(task_id, retry_count=1)
 
     fire_push.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_stamp_failure_does_not_raise(fired):
-    """The message is already delivered; a failed bookkeeping write must not escape."""
-    from aug.core.dispatch import fire_task
+async def test_fire_task_skips_a_disabled_task(fire_push):
+    task_id = await store_task("cron", {"hour": 9})
+    await tasks.update(task_id, enabled=False)
 
-    mark_fired, _ = fired
-    mark_fired.side_effect = OSError("db gone")
-    task = make_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
+    await fire_task(task_id)
+
+    fire_push.assert_not_awaited()
+
+
+async def test_fire_task_of_a_deleted_task_does_nothing(fire_push):
+    task_id = await store_task("cron", {"hour": 9})
+    await tasks.delete(task_id)
+
+    await fire_task(task_id)
+
+    fire_push.assert_not_awaited()
+
+
+async def test_fire_task_with_an_id_that_is_not_a_uuid_raises(fire_push):
+    """As with asyncpg (DataError): the error reaches APScheduler, which logs it."""
+    with pytest.raises(ValueError, match="not a UUID"):
+        await fire_task("not-a-uuid")
+
+    fire_push.assert_not_awaited()
+
+
+async def test_stamp_failure_does_not_raise(fire_push):
+    """The message is already delivered; a failed bookkeeping write must not escape."""
+    task_id = await store_task("date", {"run_date": "2026-08-24T09:00:00+00:00"})
 
     with (
-        patch("aug.core.dispatch.get_task", new=AsyncMock(return_value=task)),
+        patch("aug.storage.tasks.mark_fired", new=AsyncMock(side_effect=OSError("db gone"))),
         patch("aug.core.dispatch._schedule_task_retry") as retry,
     ):
-        await fire_task(task.id)
+        await fire_task(task_id)
 
     retry.assert_not_called()  # delivery succeeded — this is not a retryable failure
+    assert await _fired_at(task_id) is None

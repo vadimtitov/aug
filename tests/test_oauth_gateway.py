@@ -20,7 +20,6 @@ Behaviors under test:
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -28,7 +27,8 @@ from fastapi.testclient import TestClient
 
 from aug.api.internal.gateway import create_gateway_app
 from aug.core.oauth.providers import ProviderConfig, ProviderRegistry
-from aug.core.oauth.store import encrypt
+from aug.core.oauth.store import decrypt, encrypt
+from aug.storage import Database, oauth
 
 _STRAVA = ProviderConfig(
     authorize_url="https://www.strava.com/oauth/authorize",
@@ -46,37 +46,26 @@ _SPOTIFY = ProviderConfig(
 )
 
 
-def _token_row(provider="spotify", account="primary", **overrides):
-    row = {
-        "provider": provider,
-        "account": account,
+def _store_token(client: TestClient, provider="spotify", account="primary", **overrides) -> None:
+    """Store a live token for (provider, account) — on the app's event loop, where its
+    database pool lives."""
+    fields = {
         "access_token_enc": encrypt("at-live", provider, account),
         "refresh_token_enc": encrypt("rt-live", provider, account),
         "token_type": "Bearer",
         "scopes": "user-read-private",
         "expires_at": datetime.now(UTC) + timedelta(hours=1),
-        "needs_reauth": False,
-        "last_error": None,
     }
-    row.update(overrides)
-    return row
+    fields.update(overrides)
+    _run(client, lambda: oauth.save_token(provider, account, **fields))
 
 
-def _make_pool(conn):
-    pool = MagicMock()
-    cm = AsyncMock()
-    cm.__aenter__ = AsyncMock(return_value=conn)
-    cm.__aexit__ = AsyncMock(return_value=None)
-    pool.acquire.return_value = cm
-    return pool
+def _run(client: TestClient, fn, *args):
+    return client.portal.call(fn, *args)  # type: ignore[union-attr]
 
 
-@pytest.fixture()
-def conn():
-    conn = AsyncMock()
-    conn.fetchrow = AsyncMock(return_value=_token_row())
-    conn.fetchval = AsyncMock(return_value=0)  # no live connections unless a test says so
-    return conn
+def _connections(client: TestClient) -> list[oauth.Connection]:
+    return _run(client, oauth.list_connections)
 
 
 @pytest.fixture()
@@ -103,13 +92,11 @@ def providers(tmp_path):
 
 
 @pytest.fixture()
-def client(conn, upstream, providers):
-    state = SimpleNamespace(
-        db_pool=_make_pool(conn),
-        oauth_providers=providers,
-        oauth_transport=upstream,
-    )
+def client(db: Database, upstream, providers):
+    """The gateway, with spotify/primary connected unless a test says otherwise."""
+    state = SimpleNamespace(oauth_providers=providers, oauth_transport=upstream)
     with TestClient(create_gateway_app(state), raise_server_exceptions=True) as c:
+        _store_token(c)
         yield c
 
 
@@ -126,13 +113,13 @@ def test_proxied_call_reaches_pinned_host_with_token_attached(client, upstream):
     assert forwarded.headers["authorization"] == "Bearer at-live"
 
 
-def test_provider_not_connected_says_so_and_does_not_call_upstream(client, conn, upstream):
+def test_provider_not_connected_says_so_and_does_not_call_upstream(client, upstream):
     """A configured-but-unconnected provider must not read as a provider outage.
 
     Per the tool standard, the string the agent reads has to name the fix — an
     ambiguous failure here gets reported to the user as "Spotify is down".
     """
-    conn.fetchrow = AsyncMock(return_value=None)
+    _run(client, oauth.delete_token, "spotify", "primary")
 
     response = client.get("/spotify/v1/me")
 
@@ -142,11 +129,9 @@ def test_provider_not_connected_says_so_and_does_not_call_upstream(client, conn,
     assert upstream.requests == []
 
 
-def test_dead_grant_returns_an_actionable_error(client, conn, upstream):
+def test_dead_grant_returns_an_actionable_error(client, upstream):
     """A revoked grant must fail loudly, with the reconnect instruction attached."""
-    conn.fetchrow = AsyncMock(
-        return_value=_token_row(needs_reauth=True, last_error="invalid_grant")
-    )
+    _run(client, oauth.mark_needs_reauth, "spotify", "primary", "invalid_grant")
 
     response = client.get("/spotify/v1/me")
 
@@ -178,7 +163,7 @@ def test_host_is_pinned_regardless_of_path(client, upstream, path):
     assert response.status_code < 500
 
 
-def test_upstream_redirect_is_returned_not_followed(client, conn, upstream):
+def test_upstream_redirect_is_returned_not_followed(client, upstream):
     """Following a 3xx would carry the Authorization header off the pinned host."""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -207,26 +192,28 @@ def test_client_supplied_authorization_is_stripped(client, upstream):
     assert "cookie" not in forwarded.headers
 
 
-def test_status_lists_connected_and_unconnected_providers(client, conn):
+def test_status_lists_connected_and_unconnected_providers(client):
     """The gateway always listens, so this is the one place status is answered.
 
     It must distinguish "nothing connected" from "gateway is down" — the agent
     cannot tell those apart from a refused connection.
     """
-    conn.fetch = AsyncMock(
-        return_value=[{"provider": "spotify", "account": "primary", "needs_reauth": False}]
-    )
+    _store_token(client, "spotify", "work")
+    _run(client, oauth.mark_needs_reauth, "spotify", "work", "invalid_grant")
 
     response = client.get("/")
 
     assert response.status_code == 200
     body = response.json()
-    assert body["connected"] == [{"provider": "spotify", "account": "primary", "healthy": True}]
+    assert body["connected"] == [
+        {"provider": "spotify", "account": "primary", "healthy": True},
+        {"provider": "spotify", "account": "work", "healthy": False},
+    ]
     assert body["configured"] == ["spotify", "strava"]
 
 
-def test_status_with_nothing_connected(client, conn):
-    conn.fetch = AsyncMock(return_value=[])
+def test_status_with_nothing_connected(client):
+    _run(client, oauth.delete_token, "spotify", "primary")
 
     response = client.get("/")
 
@@ -237,15 +224,13 @@ def test_status_with_nothing_connected(client, conn):
 # ── refresh ───────────────────────────────────────────────────────────────────
 
 
-def test_expiring_token_is_refreshed_before_the_call(client, conn, upstream):
+def test_expiring_token_is_refreshed_before_the_call(client, upstream):
     """A token about to expire is renewed in-line, so the agent never sees a 401.
 
     The rotated refresh token must also be persisted: providers like Strava
     invalidate the old one, so failing to store it disconnects the account for good.
     """
-    conn.fetchrow = AsyncMock(
-        return_value=_token_row(expires_at=datetime.now(UTC) + timedelta(seconds=5))
-    )
+    _store_token(client, expires_at=datetime.now(UTC) + timedelta(seconds=5))
 
     def handler(request: httpx.Request) -> httpx.Response:
         upstream.requests.append(request)
@@ -272,15 +257,17 @@ def test_expiring_token_is_refreshed_before_the_call(client, conn, upstream):
     assert api_call.headers["authorization"] == "Bearer at-fresh"
 
     # The rotated refresh token was written back, encrypted.
-    assert conn.execute.await_count == 1
-    stored = conn.execute.await_args.args
-    assert not any("rt-rotated" in str(arg) for arg in stored)
+    stored = _run(client, oauth.load_token, "spotify", "primary")
+    assert stored.refresh_token_enc is not None
+    assert b"rt-rotated" not in stored.refresh_token_enc
+    assert decrypt(stored.refresh_token_enc, "spotify", "primary") == "rt-rotated"
+    assert decrypt(stored.access_token_enc, "spotify", "primary") == "at-fresh"
 
 
 # ── minting start links ───────────────────────────────────────────────────────
 
 
-def test_link_mints_a_single_use_start_url(client, conn):
+def test_link_mints_a_single_use_start_url(client):
     """The agent mints the link it sends the user; the token is stored server-side.
 
     Reserved ``/_link/`` prefix rather than ``/{provider}/link`` so a provider whose
@@ -294,70 +281,72 @@ def test_link_mints_a_single_use_start_url(client, conn):
     token = dict(url.params)["t"]
     assert len(token) >= 32
 
-    assert conn.execute.await_count == 1
-    stored = conn.execute.await_args.args
-    assert token in stored
-    assert "spotify" in stored
+    claimed = _run(client, oauth.claim_start_token, token)
+    assert claimed == oauth.ClaimedStartToken(provider="spotify", account="primary")
+    assert _run(client, oauth.claim_start_token, token) is None  # single-use
 
 
-def test_link_for_unknown_provider_is_refused(client, conn):
+def test_link_carries_the_requested_account(client):
+    response = client.post("/_link/spotify", headers={"X-Aug-Account": "work"})
+
+    token = dict(httpx.URL(response.json()["url"]).params)["t"]
+    claimed = _run(client, oauth.claim_start_token, token)
+    assert claimed == oauth.ClaimedStartToken(provider="spotify", account="work")
+
+
+def test_link_for_unknown_provider_is_refused(client):
     response = client.post("/_link/nope")
 
     assert response.status_code == 404
     assert "spotify" in response.text  # names what does exist
-    assert conn.execute.await_count == 0
 
 
 # ── disconnect ────────────────────────────────────────────────────────────────
 
 
-def test_disconnect_revokes_then_deletes(client, conn, upstream):
+def test_disconnect_revokes_then_deletes(client, upstream):
     """A provider with a revoke endpoint gets a real disconnect, not just a local delete."""
-    conn.fetchrow = AsyncMock(return_value=_token_row(provider="strava"))
+    _store_token(client, "strava")
 
     response = client.delete("/strava")
 
     assert response.status_code == 200
     assert str(upstream.requests[0].url) == "https://www.strava.com/oauth/deauthorize"
-    assert conn.execute.await_count == 1
-    assert "DELETE FROM oauth_tokens" in conn.execute.await_args.args[0]
+    assert _connections(client) == [oauth.Connection("spotify", "primary", needs_reauth=False)]
 
 
-def test_disconnect_without_revoke_support_says_access_was_not_revoked(client, conn, upstream):
+def test_disconnect_without_revoke_support_says_access_was_not_revoked(client, upstream):
     """Deleting the local row is not revocation. Saying otherwise would be a lie.
 
     Spotify has no revoke endpoint at all — the grant stays live until the user
     removes it themselves, and the agent must tell them that.
     """
-    conn.fetchrow = AsyncMock(return_value=_token_row())
-
     response = client.delete("/spotify")
 
     assert response.status_code == 200
     assert "NOT revoked" in response.text
     assert upstream.requests == []
-    assert conn.execute.await_count == 1
+    assert _connections(client) == []
 
 
-def test_disconnect_deletes_locally_even_when_revocation_fails(client, conn, upstream):
+def test_disconnect_deletes_locally_even_when_revocation_fails(client, upstream):
     """Otherwise a provider outage leaves a dead row that can never be removed."""
-    conn.fetchrow = AsyncMock(return_value=_token_row(provider="strava"))
+    _store_token(client, "strava")
     upstream.handler = lambda request: httpx.Response(500)
 
     response = client.delete("/strava")
 
     assert response.status_code == 200
     assert "NOT revoked" in response.text
-    assert conn.execute.await_count == 1
+    assert _connections(client) == [oauth.Connection("spotify", "primary", needs_reauth=False)]
 
 
-def test_disconnect_when_nothing_is_connected(client, conn, upstream):
-    conn.fetchrow = AsyncMock(return_value=None)
-
-    response = client.delete("/spotify")
+def test_disconnect_when_nothing_is_connected(client, upstream):
+    response = client.delete("/strava")
 
     assert response.status_code == 404
-    assert conn.execute.await_count == 0
+    assert upstream.requests == []
+    assert _connections(client) == [oauth.Connection("spotify", "primary", needs_reauth=False)]
 
 
 # ── provider configuration ────────────────────────────────────────────────────
@@ -402,19 +391,26 @@ def test_missing_required_field_is_refused(client, providers):
     assert providers.get("broken") is None
 
 
-def test_a_connected_provider_cannot_be_reconfigured(client, conn, providers):
+def test_a_connected_provider_cannot_be_reconfigured(client, providers):
     """Rewriting token_url on a live provider would hand the refresh token away.
 
     The stored refresh token is the one credential that is not already reachable
     from run_bash, so this path is worth closing. Disconnect first.
     """
-    conn.fetchval = AsyncMock(return_value=1)
-
     response = client.post("/_provider/spotify", json={**_TODOIST, "scopes": ["evil"]})
 
     assert response.status_code == 409
     assert "disconnect" in response.text.lower()
     assert providers.get("spotify").scopes == ["user-read-private"]
+
+
+def test_reconfiguring_a_disconnected_provider_is_allowed(client, providers):
+    _run(client, oauth.delete_token, "spotify", "primary")
+
+    response = client.post("/_provider/spotify", json={**_TODOIST, "scopes": ["new"]})
+
+    assert response.status_code == 200
+    assert providers.get("spotify").scopes == ["new"]
 
 
 def test_removing_a_provider(client, providers):
@@ -425,9 +421,7 @@ def test_removing_a_provider(client, providers):
     assert providers.get("spotify") is not None
 
 
-def test_a_connected_provider_cannot_be_removed(client, conn, providers):
-    conn.fetchval = AsyncMock(return_value=1)
-
+def test_a_connected_provider_cannot_be_removed(client, providers):
     response = client.delete("/_provider/spotify")
 
     assert response.status_code == 409
@@ -438,7 +432,7 @@ def test_removing_an_unknown_provider(client):
     assert client.delete("/_provider/nope").status_code == 404
 
 
-def test_undecryptable_token_reports_the_cause(client, conn, upstream, monkeypatch):
+def test_undecryptable_token_reports_the_cause(client, upstream, monkeypatch):
     """A changed OAUTH_ENCRYPTION_KEY must not surface as an opaque 500.
 
     Every stored token becomes unreadable at once, and a stack trace would be read
