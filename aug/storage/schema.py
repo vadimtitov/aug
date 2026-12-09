@@ -1,28 +1,32 @@
 """Every table AUG owns, in one place.
 
 This file is the schema: each table, column, type, default, key and index AUG keeps in
-its database is declared here, on the one ``metadata``. A change here needs a migration
-(``make migration m="..."``, see CLAUDE.md → Storage). Every other table in the
-database is AUG's too, except the foreign ones named in ``database.FOREIGN_TABLES``
-(LangGraph's checkpoint tables), which migrations never touch: removing a table from
-this file makes the next migration drop it.
+its database is declared here, as one ORM class per table on ``Base`` (whose
+``metadata`` Alembic compares against). A class is both the table and the type of its
+rows: ``Mapped[X]`` is a NOT NULL column, ``Mapped[X | None]`` a nullable one. A
+change here needs a migration (``make migration m="..."``, see CLAUDE.md → Storage).
+Every other table in the database is AUG's too, except the foreign ones named in
+``database.FOREIGN_TABLES`` (LangGraph's checkpoint tables), which migrations never
+touch: removing a table from this file makes the next migration drop it.
 
 Types are portable (the schema builds on SQLite too); PostgreSQL gets JSONB for JSON
 and server defaults only it can evaluate (``postgres_only``). The raw-SQL inserts that
 predate this module rely on the server defaults, so they stay.
+
+No relationships, no ORM events, no Python-side defaults: a row is its columns.
 """
+
+import uuid
+from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
-    Boolean,
-    Column,
     DateTime,
     Index,
-    Integer,
     LargeBinary,
     MetaData,
     PrimaryKeyConstraint,
-    Table,
     Text,
     Uuid,
     false,
@@ -31,124 +35,146 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from aug.storage.dialects import postgres_only
 
-# Constraint and index names follow PostgreSQL's own defaults, so the tables created
-# before migrations existed (by plain CREATE TABLE) already carry these names.
-metadata = MetaData(
-    naming_convention={
-        "ix": "%(table_name)s_%(column_0_N_name)s_idx",
-        "uq": "%(table_name)s_%(column_0_N_name)s_key",
-        "ck": "%(table_name)s_%(constraint_name)s_check",
-        "fk": "%(table_name)s_%(column_0_N_name)s_fkey",
-        "pk": "%(table_name)s_pkey",
+
+class Base(DeclarativeBase):
+    """The base of every AUG table class; ``Base.metadata`` is the whole schema."""
+
+    # Constraint and index names follow PostgreSQL's own defaults, so the tables created
+    # before migrations existed (by plain CREATE TABLE) already carry these names.
+    metadata = MetaData(
+        naming_convention={
+            "ix": "%(table_name)s_%(column_0_N_name)s_idx",
+            "uq": "%(table_name)s_%(column_0_N_name)s_key",
+            "ck": "%(table_name)s_%(constraint_name)s_check",
+            "fk": "%(table_name)s_%(column_0_N_name)s_fkey",
+            "pk": "%(table_name)s_pkey",
+        }
+    )
+    type_annotation_map = {
+        str: Text(),
+        datetime: DateTime(timezone=True),
+        dict[str, Any]: JSON().with_variant(JSONB(), "postgresql"),
+        uuid.UUID: Uuid(),
+        bytes: LargeBinary(),
     }
-)
-
-_JSON = JSON().with_variant(JSONB(), "postgresql")
-_TIMESTAMP = DateTime(timezone=True)
 
 
-# REST chat threads: which agent version each REST thread runs on.
-threads = Table(
-    "threads",
-    metadata,
-    Column("thread_id", Text, primary_key=True),
-    Column("agent_version", Text, nullable=False),
-    Column("created_at", _TIMESTAMP, nullable=False),
-    Column("updated_at", _TIMESTAMP, nullable=False),
-)
+metadata = Base.metadata
 
 
-# Legacy one-shot reminders. Nothing writes here any more (scheduled_tasks replaced
-# them); kept so existing databases keep their rows.
-reminders = Table(
-    "reminders",
-    metadata,
-    Column("id", Uuid, primary_key=True, server_default=postgres_only("gen_random_uuid()")),
-    Column("message", Text, nullable=False),
-    Column("trigger_at", _TIMESTAMP, nullable=False),
-    Column("fired", Boolean, nullable=False, server_default=false()),
-    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-    Column("notification_interface", Text, nullable=False, server_default=""),
-    Column("notification_target", Text, nullable=False, server_default=""),
-    Column("retry_count", Integer, nullable=False, server_default=text("0")),
-    Column("next_retry_at", _TIMESTAMP),
-    Column("last_error", Text),
-    Column("dead_lettered_at", _TIMESTAMP),
-)
-Index(
-    "reminders_pending_idx",
-    reminders.c.trigger_at,
-    postgresql_where=reminders.c.fired == false(),
-    sqlite_where=reminders.c.fired == false(),
-)
+class Thread(Base):
+    """REST chat threads: which agent version each REST thread runs on."""
+
+    __tablename__ = "threads"
+
+    thread_id: Mapped[str] = mapped_column(primary_key=True)
+    agent_version: Mapped[str]
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
 
 
-# Scheduled pushes (APScheduler): a message sent to a thread on a cron, interval or
-# date schedule, by the agent ("agent") or verbatim ("forward").
-scheduled_tasks = Table(
-    "scheduled_tasks",
-    metadata,
-    Column("id", Uuid, primary_key=True, server_default=postgres_only("gen_random_uuid()")),
-    Column("name", Text, nullable=False, unique=True),
-    Column("interface", Text, nullable=False),
-    Column("thread_id", Text, nullable=False),
-    Column("message", Text, nullable=False),
-    Column("schedule_type", Text, nullable=False),
-    Column("schedule_params", _JSON, nullable=False, server_default="{}"),
-    Column("enabled", Boolean, nullable=False, server_default=true()),
-    Column("push_type", Text, nullable=False, server_default="agent"),
-    Column("fired_at", _TIMESTAMP),
-    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-)
+class Reminder(Base):
+    """Legacy one-shot reminders. Nothing writes here any more (scheduled_tasks
+    replaced them); kept so existing databases keep their rows."""
+
+    __tablename__ = "reminders"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=postgres_only("gen_random_uuid()")
+    )
+    message: Mapped[str]
+    trigger_at: Mapped[datetime]
+    fired: Mapped[bool] = mapped_column(server_default=false())
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    notification_interface: Mapped[str] = mapped_column(server_default="")
+    notification_target: Mapped[str] = mapped_column(server_default="")
+    retry_count: Mapped[int] = mapped_column(server_default=text("0"))
+    next_retry_at: Mapped[datetime | None]
+    last_error: Mapped[str | None]
+    dead_lettered_at: Mapped[datetime | None]
+
+    __table_args__ = (
+        Index(
+            "reminders_pending_idx",
+            "trigger_at",
+            postgresql_where=fired == false(),
+            sqlite_where=fired == false(),
+        ),
+    )
 
 
-# OAuth: one-time tokens behind the links that start an authorization.
-oauth_start_tokens = Table(
-    "oauth_start_tokens",
-    metadata,
-    Column("token", Text, primary_key=True),
-    Column("provider", Text, nullable=False),
-    Column("account", Text, nullable=False, server_default="primary"),
-    Column("expires_at", _TIMESTAMP, nullable=False),
-    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-)
-Index("oauth_start_tokens_expiry_idx", oauth_start_tokens.c.expires_at)
+class ScheduledTask(Base):
+    """Scheduled pushes (APScheduler): a message sent to a thread on a cron, interval
+    or date schedule, by the agent ("agent") or verbatim ("forward")."""
+
+    __tablename__ = "scheduled_tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=postgres_only("gen_random_uuid()")
+    )
+    name: Mapped[str] = mapped_column(unique=True)
+    interface: Mapped[str]
+    thread_id: Mapped[str]
+    message: Mapped[str]
+    schedule_type: Mapped[str]
+    schedule_params: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
+    enabled: Mapped[bool] = mapped_column(server_default=true())
+    push_type: Mapped[str] = mapped_column(server_default="agent")
+    fired_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
-# OAuth: authorizations in flight — the state parameter and its PKCE verifier.
-oauth_states = Table(
-    "oauth_states",
-    metadata,
-    Column("state", Text, primary_key=True),
-    Column("provider", Text, nullable=False),
-    Column("account", Text, nullable=False, server_default="primary"),
-    Column("code_verifier", Text, nullable=False),
-    Column("redirect_uri", Text, nullable=False),
-    Column("issuer", Text),
-    Column("expires_at", _TIMESTAMP, nullable=False),
-    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-)
-Index("oauth_states_expiry_idx", oauth_states.c.expires_at)
+class OAuthStartToken(Base):
+    """OAuth: one-time tokens behind the links that start an authorization."""
+
+    __tablename__ = "oauth_start_tokens"
+
+    token: Mapped[str] = mapped_column(primary_key=True)
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    expires_at: Mapped[datetime]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (Index("oauth_start_tokens_expiry_idx", "expires_at"),)
 
 
-# OAuth: granted tokens per provider and account, encrypted (OAUTH_ENCRYPTION_KEY).
-oauth_tokens = Table(
-    "oauth_tokens",
-    metadata,
-    Column("provider", Text, nullable=False),
-    Column("account", Text, nullable=False, server_default="primary"),
-    Column("access_token_enc", LargeBinary, nullable=False),
-    Column("refresh_token_enc", LargeBinary),
-    Column("token_type", Text, nullable=False, server_default="Bearer"),
-    Column("scopes", Text, nullable=False, server_default=""),
-    Column("issuer", Text),
-    Column("expires_at", _TIMESTAMP),
-    Column("needs_reauth", Boolean, nullable=False, server_default=false()),
-    Column("last_error", Text),
-    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-    Column("updated_at", _TIMESTAMP, nullable=False, server_default=func.now()),
-    PrimaryKeyConstraint("provider", "account"),
-)
+class OAuthState(Base):
+    """OAuth: authorizations in flight — the state parameter and its PKCE verifier."""
+
+    __tablename__ = "oauth_states"
+
+    state: Mapped[str] = mapped_column(primary_key=True)
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    code_verifier: Mapped[str]
+    redirect_uri: Mapped[str]
+    issuer: Mapped[str | None]
+    expires_at: Mapped[datetime]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (Index("oauth_states_expiry_idx", "expires_at"),)
+
+
+class OAuthToken(Base):
+    """OAuth: granted tokens per provider and account, encrypted (OAUTH_ENCRYPTION_KEY)."""
+
+    __tablename__ = "oauth_tokens"
+
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    access_token_enc: Mapped[bytes]
+    refresh_token_enc: Mapped[bytes | None]
+    token_type: Mapped[str] = mapped_column(server_default="Bearer")
+    scopes: Mapped[str] = mapped_column(server_default="")
+    issuer: Mapped[str | None]
+    expires_at: Mapped[datetime | None]
+    needs_reauth: Mapped[bool] = mapped_column(server_default=false())
+    last_error: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (PrimaryKeyConstraint("provider", "account"),)

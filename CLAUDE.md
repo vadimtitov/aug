@@ -229,7 +229,10 @@ anything uses it; a failed migration stops the boot.
 
 **Adding or changing a table:**
 
-1. Declare it in `aug/storage/schema.py` (short comment saying what it holds).
+1. Declare it in `aug/storage/schema.py` as an ORM class on `Base` (singular name,
+   docstring saying what it holds): `Mapped[X]` is NOT NULL, `Mapped[X | None]`
+   nullable, `mapped_column(...)` only for keys, `unique` and server defaults; indexes
+   and composite keys in `__table_args__`.
 2. `make migration m="add conversations"` — autogenerates the next numbered file in
    `aug/storage/migrations/versions/` against `DATABASE_URL` (the dev compose exposes
    postgres on localhost:5432), after bringing that database to the newest migration.
@@ -241,6 +244,9 @@ anything uses it; a failed migration stops the boot.
 
 Rules:
 - Every AUG table is declared in `schema.py`, nowhere else.
+- Rows are read and written through `Database.session()` (`expire_on_commit=False`):
+  one short-lived session per operation, never shared between concurrent tasks. No
+  relationships or lazy loading. Rows are modified only inside `aug/storage`.
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL outside `aug/storage`. True once A5 lands; until then only the existing
   asyncpg queries (`aug/utils/db.py`'s pool) remain outside, and nothing new joins them.

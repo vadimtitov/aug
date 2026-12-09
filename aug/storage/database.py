@@ -18,7 +18,13 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Connection, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -56,6 +62,8 @@ class Database:
     def __init__(self, url: str) -> None:
         self.url = _async_url(url)
         self.engine: AsyncEngine = create_async_engine(self.url, pool_pre_ping=True)
+        # Committed rows stay readable: nothing is reloaded lazily after a commit.
+        self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def wait_until_ready(self, max_wait: float = _READY_TIMEOUT_SECONDS) -> None:
         """Probe the database with exponential back-off until it accepts connections.
@@ -106,6 +114,14 @@ class Database:
     def begin(self) -> AbstractAsyncContextManager[AsyncConnection]:
         """A connection in a transaction that commits on success, rolls back on error."""
         return self.engine.begin()
+
+    def session(self) -> AsyncSession:
+        """A new ORM session for one operation; commit explicitly, never share it
+        between concurrent tasks. ``async with db.session() as session: ...``
+
+        Rows stay readable after commit (``expire_on_commit=False``).
+        """
+        return self._sessions()
 
     async def dispose(self) -> None:
         await self.engine.dispose()

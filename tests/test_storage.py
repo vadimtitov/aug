@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,7 +18,7 @@ from aug.app import lifespan
 from aug.storage import Database, MigrationError, get_database, open_database
 from aug.storage import database as database_module
 from aug.storage.database import FOREIGN_TABLES, alembic_config, migration_options
-from aug.storage.schema import metadata, reminders, scheduled_tasks
+from aug.storage.schema import Thread, metadata
 from tests.fixtures.storage import (
     PENDING_IDX_PREDICATE,
     index_predicates,
@@ -35,6 +36,9 @@ _AUG_TABLES = {
     "oauth_states",
     "oauth_tokens",
 }
+
+reminders = metadata.tables["reminders"]
+scheduled_tasks = metadata.tables["scheduled_tasks"]
 
 
 @pytest.fixture
@@ -72,6 +76,24 @@ async def test_upgrade_on_empty_database_matches_metadata(database: Database) ->
         assert (await conn.execute(text("SELECT version_num FROM alembic_version"))).all() == [
             ("0001",)
         ]
+
+
+async def test_session_writes_and_reads_rows_through_table_classes(database: Database) -> None:
+    await database.migrate()
+    at = datetime(2026, 12, 9, 2, 0, tzinfo=UTC)
+    thread = Thread(thread_id="rest-1", agent_version="v13_kimi", created_at=at, updated_at=at)
+
+    async with database.session() as session:
+        session.add(thread)
+        await session.commit()
+    # Still readable after commit and close: expire_on_commit=False.
+    assert (thread.thread_id, thread.agent_version) == ("rest-1", "v13_kimi")
+
+    async with database.session() as session:
+        row = await session.get(Thread, "rest-1")
+    assert row is not None
+    # SQLite keeps no time zone; the stored instant is the one written.
+    assert (row.agent_version, row.created_at.replace(tzinfo=UTC)) == ("v13_kimi", at)
 
 
 async def test_migrate_twice_is_a_no_op(database: Database) -> None:

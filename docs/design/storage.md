@@ -6,11 +6,16 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 
 ## The module
 
-- `aug/storage/schema.py` — every AUG table, declared once (SQLAlchemy Core, one
-  `MetaData`). Constraint and index names follow PostgreSQL's defaults.
+- `aug/storage/schema.py` — every AUG table, declared once as a SQLAlchemy ORM class
+  (`Thread`, `ScheduledTask`, …) on `Base`, whose one `MetaData` is the schema. A class
+  is both the table and its typed row. Constraint and index names follow PostgreSQL's
+  defaults.
 - `aug/storage/database.py` — `Database`: the async engine, wait-for-ready, `migrate()`,
-  `connect()` / `begin()`. One per process (`open_database()` in the lifespan,
-  `get_database()` elsewhere).
+  `connect()` / `begin()` (migrations), `session()` (ORM). One per process
+  (`open_database()` in the lifespan, `get_database()` elsewhere).
+- ORM rules: no relationships, no lazy loading; sessions use `expire_on_commit=False`,
+  one short-lived session per operation, never shared across concurrent tasks; rows
+  are modified only inside `aug/storage`.
 - `aug/storage/migrations/` — Alembic, configured in code (no `alembic.ini`), so it runs
   the same from the repo and inside the image. `versions/0001_baseline.py` onwards,
   numbered `0001`, `0002`, …
