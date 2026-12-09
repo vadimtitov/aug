@@ -5,7 +5,6 @@ Each test starts from a database at 0001 (``threads`` still there) and a data di
 its own, then migrates to the newest revision as AUG's boot does.
 """
 
-import importlib.util
 import json
 import logging
 import os
@@ -13,7 +12,6 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import asyncpg
@@ -27,10 +25,10 @@ from sqlalchemy import make_url
 from aug.api.interfaces.rest import RestApiInterface
 from aug.api.interfaces.telegram.interface import TelegramInterface
 from aug.api.interfaces.telegram.utils import get_context_id
-from aug.core.registry import NEW_CONVERSATION_PROFILE
+from aug.core.registry import DEFAULT_PROFILE, NEW_CONVERSATION_PROFILE, migrate_conversations
 from aug.storage import Database, MigrationError
 from aug.storage import database as database_module
-from aug.storage.database import MIGRATIONS_DIR, alembic_config
+from aug.storage.database import alembic_config
 from aug.storage.schema import metadata
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
@@ -89,7 +87,6 @@ _STATE = {
             "903": {"session": True},
             "904": {"session": " +4.00 "},
             "905": {"session": -1},
-            "906": {"session": 2**31},  # fits no integer column
             "907": "x",
         }
     },
@@ -191,7 +188,6 @@ async def test_imports_threads_settings_and_sessions(
         "conversations.tg-badagent.",
         "chats.666.",
         "chats.888.",
-        "chats.906.",
         "chats.907 ",
     ):
         assert key in warned
@@ -402,25 +398,30 @@ async def test_imported_files_resolve_as_the_files_did(
     assert await rest.get_agent_version("abc") == "v13_kimi"
 
 
-# JSON values for a state.json session counter, each with what the old model made of
-# it. The parity test below checks the import against pydantic itself.
-_SESSION_VALUES = [
+# state.json session counters, as JSON text: the reviewers' examples, pydantic's lax
+# int edge cases, and the column's range boundaries.
+_SESSION_LITERALS = [
     "3",
     "-1",
     "0",
+    "-0",
     "true",
     "false",
     "3.0",
     "-0.0",
     "1e3",
-    "1E2",
+    "30e-1",
+    "2.9999999999999999999",
     "3.5",
     "1.0000000001",
+    "1e20",
     "1e400",
+    "NaN",
     "null",
     "[]",
     "{}",
-    "99999999999999999999",
+    str(2**31 - 1),
+    str(-(2**31)),
     *(
         json.dumps(text)
         for text in [
@@ -432,74 +433,160 @@ _SESSION_VALUES = [
             "\x1c3",
             chr(0x200B) + "3",
             "+3",
-            "-3",
-            "-0",
             "03",
-            "00000000000000000000003",
-            "3.0",
             "3.00",
-            "+3.0",
-            "-3.00",
+            " +4.00 ",
             "0003.000",
             "1_000",
-            "1_0_0",
-            "0_1",
-            "1_000.0",
+            "0__3",
+            "00-1",
+            "1__0",
+            "_1",
+            "1_",
             "3.",
             ".0",
             "3.5",
-            "3.10",
-            "3.0.0",
+            "3.0_0",
             "1e3",
             "0x10",
-            "0b1",
             "true",
             "",
-            " ",
-            "+",
             "-",
             "+-3",
-            "--3",
-            "_1",
-            "1_",
-            "1__0",
-            "+_1",
-            "1_.0",
-            "1._0",
-            "1.0_0",
-            "1 0",
-            "1,0",
             chr(0xFF13),
             chr(0x663),
             "3\x00",
-            "99999999999999999999",
-            "+99999999999999999999",
-            "99999999999999999999.00",
-            "1" * 4300,
+            "+" + "0" * 4299 + "3",
+            "0" * 4300 + "3",
             "1" * 4301,
+            str(2**31 - 1),
+            str(-(2**31)),
         ]
     ),
 ]
 
+# Counters the old model accepted that the session column cannot hold.
+_SESSION_OUT_OF_RANGE = [
+    str(2**31),
+    str(-(2**31) - 1),
+    json.dumps(str(2**31)),
+    "99999999999999999999",
+    "1e10",
+    "9007199254740993.0",
+    json.dumps("+" + "0" * 4289 + "2147483648"),
+    json.dumps("1" * 4300),
+    "1" * 4300,
+]
 
-def test_session_count_reads_what_the_old_model_read() -> None:
-    """``_session_count`` gives exactly what ``TelegramChatState.session: int`` (lax,
-    from JSON, as ``load_state`` validated it) gave — or ``None`` where it failed."""
 
-    class OldChatState(BaseModel):
-        model_config = ConfigDict(extra="ignore")
+class _OldTelegramChatState(BaseModel):
+    """main's ``aug.utils.state`` shape, down to the session counter."""
 
-        session: int = 0
+    model_config = ConfigDict(extra="ignore")
 
-    session_count = _migration_module()._session_count
-    for literal in _SESSION_VALUES:
-        try:
-            expected: int | None = OldChatState.model_validate_json(
-                f'{{"session": {literal}}}'
-            ).session
-        except ValidationError:
-            expected = None
-        assert session_count(json.loads(literal)) == expected, literal
+    session: int = 0
+
+
+class _OldTelegramState(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    chats: dict[str, _OldTelegramChatState] = {}
+
+
+class _OldAppState(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    telegram: _OldTelegramState = _OldTelegramState()
+
+
+def _state_text(sessions: dict[int, str]) -> str:
+    """A state.json whose chats have these session counters (JSON text)."""
+    chats = ", ".join(f'"{chat_id}": {{"session": {text}}}' for chat_id, text in sessions.items())
+    return f'{{"telegram": {{"chats": {{{chats}}}}}}}'
+
+
+def _old_session(literal: str) -> int | None:
+    """What main's ``load_state()`` (``AppState.model_validate_json``) read, or ``None``
+    where it rejected the file."""
+    try:
+        state = _OldAppState.model_validate_json(_state_text({1: literal}))
+        return state.telegram.chats["1"].session
+    except ValidationError:
+        return None
+
+
+async def test_session_counters_resolve_as_the_old_model_read_them(
+    at_0001: Database,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each counter, through the real import: the context id the old model gave the
+    chat, or (where it rejected the counter) session 0 and a warning naming it."""
+    chats = {1000 + index: literal for index, literal in enumerate(_SESSION_LITERALS)}
+    (data_dir / "state.json").write_text(_state_text(chats))
+
+    with caplog.at_level(logging.WARNING):
+        await at_0001.migrate()
+    monkeypatch.setattr(database_module, "_database", at_0001)
+
+    warned = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    for chat_id, literal in chats.items():
+        expected = _old_session(literal)
+        assert expected is None or -(2**31) <= expected < 2**31, literal  # in range here
+        context_id = await get_context_id(chat_id, None)
+        assert context_id == f"tg-{chat_id}-{expected or 0}", literal[:40]
+        assert (f"chats.{chat_id}.session is not a count" in warned) == (expected is None)
+
+
+@pytest.mark.parametrize("literal", _SESSION_OUT_OF_RANGE, ids=lambda literal: literal[:20])
+async def test_a_counter_the_column_cannot_hold_fails_the_migration(
+    at_0001: Database, data_dir: Path, literal: str
+) -> None:
+    """Accepted by the old model, but no integer column holds it: the boot stops,
+    naming the file and the key, rather than reset the chat to session 0."""
+    assert _old_session(literal) is not None
+    (data_dir / "state.json").write_text(_state_text({1: '"3"', 2: literal}))
+
+    with pytest.raises(MigrationError, match=r"state\.json: telegram\.chats\.2\.session"):
+        await at_0001.migrate()
+
+    assert await _revision(at_0001) == "0001"
+    assert "conversations" not in await _tables(at_0001)
+
+
+async def test_an_empty_agent_name_moves_at_startup_as_before(
+    at_0001: Database, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``"agent": ""`` names no profile: main's startup reassignment moved it to
+    DEFAULT_PROFILE, for a DM and for a topic (not to the group's selection). It is
+    imported as ``""``, so the same reassignment moves it the same way."""
+    _write(
+        data_dir,
+        settings={
+            "conversations": {
+                "tg-321": {"agent": ""},
+                "tg--200": {"agent": "v13_glm"},
+                "tg--200-topic-5": {"agent": ""},
+            }
+        },
+        state={},
+    )
+    await at_0001.migrate()
+    monkeypatch.setattr(database_module, "_database", at_0001)
+    assert {k: r["agent_version"] for k, r in (await _conversations(at_0001)).items()} == {
+        "tg-321": "",
+        "tg--200": "v13_glm",
+        "tg--200-topic-5": "",
+    }
+
+    assert sorted(await migrate_conversations()) == ["tg--200-topic-5", "tg-321"]
+
+    telegram = TelegramInterface()
+    # What main resolved after its startup reassignment.
+    assert await telegram.get_agent_version("tg-321-0") == DEFAULT_PROFILE == "v13_kimi"
+    assert await telegram.get_agent_version("tg--200-topic-5") == DEFAULT_PROFILE
+    assert await telegram.get_agent_version("tg--200-topic-6") == "v13_glm"
 
 
 @pytest.mark.parametrize("contents", ["empty", "rows"])
@@ -641,12 +728,3 @@ def _inject(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
         monkeypatch.setattr(op, "drop_table", then_fail(op.drop_table))
     else:
         monkeypatch.setattr(HeadMaintainer, "update_to_step", boom)
-
-
-def _migration_module() -> ModuleType:
-    path = MIGRATIONS_DIR / "versions" / "0002_conversations.py"
-    spec = importlib.util.spec_from_file_location("migration_0002", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module

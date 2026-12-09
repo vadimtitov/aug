@@ -29,11 +29,14 @@ Earlier sources win: a conversation already imported is never overwritten by a l
 one (only step 4 adds its session to an existing row), and a row already in
 ``conversations`` is left alone. Then ``threads`` is dropped.
 
-A session counter is imported as AUG's old state model read it: lax integer
-validation of ``state.json`` (``3``, ``3.0``, ``"3"``, ``" 3 "``, ``"3.00"``,
-``"1_0"``, ``true`` …; see ``_session_count``). A value that model rejected (it then
-failed to load all of state.json) is skipped with a warning, as is one too large for
-the column, which no /clear count reaches.
+An explicit empty agent name (``""``) is kept as it is: it names no profile, so the
+startup reassignment moves it to the default profile, as it did before.
+
+A session counter is imported as AUG's old state model read it: pydantic's own lax
+integer validation, JSON input (``3``, ``3.0``, ``"3"``, ``" 3 "``, ``"0__3"``,
+``true`` …; see ``_session_count``). A value that model rejected (it then failed to
+load all of state.json) is skipped with a warning. A value it accepted that the
+``session`` column cannot hold fails the migration, naming the file and key.
 
 A row's interface comes from its id: ``tg-`` → ``telegram``, ``rest-`` → ``rest_api``.
 Any other id (only a hand edit makes one) is kept, with interface ``unknown`` and a
@@ -56,14 +59,13 @@ The whole migration is one transaction, on SQLite too (``migrations/env.py``).
 
 import json
 import logging
-import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pydantic
 import sqlalchemy as sa
 from alembic import op
 
@@ -84,23 +86,11 @@ _NO_SELECTION = "default"
 # The session column's range (PostgreSQL ``integer``).
 _SESSION_MIN, _SESSION_MAX = -(2**31), 2**31 - 1
 
-# How pydantic-core (2.41, behind the old ``TelegramChatState.session: int``) read a
-# string as an integer: trimmed of whitespace (Rust's ``str::trim``, Unicode
-# White_Space — unlike Python's ``str.strip()``, not U+001C..U+001F), an optional sign,
-# ASCII digits with single underscores between them, optionally ``.`` and zeros only.
-_RUST_WHITESPACE = "".join(
-    chr(code)
-    for code in (
-        *range(0x09, 0x0E),
-        *(0x20, 0x85, 0xA0, 0x1680),
-        *range(0x2000, 0x200B),
-        *(0x2028, 0x2029, 0x202F, 0x205F, 0x3000),
-    )
-)
-_LAX_INT = re.compile(r"[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?", re.ASCII)
-# pydantic-core rejects longer integer strings (int_parsing_size), as Python's int()
-# does by default.
-_MAX_INT_DIGITS = 4300
+# The old ``TelegramChatState.session: int``, validated as ``AppState.model_validate_json``
+# did: pydantic's lax integer validation, JSON input. Each value is fed back to it
+# re-encoded with ``json.dumps``, which gives pydantic-core (2.41) what the file gave it,
+# floats included.
+_SESSION_VALIDATOR = pydantic.TypeAdapter(int)
 
 _conversations = sa.table(
     "conversations",
@@ -257,7 +247,7 @@ def _import_settings(settings: Any, rows: dict[str, _Row]) -> None:
                 "%s: conversations.%s.agent is not a version name — skipped", _SETTINGS_FILE, key
             )
             continue
-        rows.setdefault(key, _Row(key, _selection(agent, f"conversations.{key}.agent")))
+        rows.setdefault(key, _Row(key, _selection(agent)))
 
     chats = _telegram_chats(settings, _SETTINGS_FILE)
     unfolded: list[str] = []
@@ -304,13 +294,10 @@ def _import_sessions(state: Any, rows: dict[str, _Row]) -> None:
             )
             continue
         if not _SESSION_MIN <= session <= _SESSION_MAX:
-            logger.warning(
-                "%s: telegram.chats.%s.session (%d) is out of range — skipped",
-                _STATE_FILE,
-                chat_id,
-                session,
+            raise RuntimeError(
+                f"{data.DATA_DIR / _STATE_FILE}: telegram.chats.{chat_id}.session ({session}) "
+                "does not fit the conversations.session column; fix it, then start AUG again"
             )
-            continue
         key = f"tg-{chat_id}"
         if key in rows:
             rows[key].session = session
@@ -319,36 +306,19 @@ def _import_sessions(state: Any, rows: dict[str, _Row]) -> None:
 
 
 def _session_count(value: Any) -> int | None:
-    """``value`` as the old ``TelegramChatState.session: int`` read it from state.json
-    (pydantic's lax integer validation, JSON input), or ``None`` where it was rejected:
-    an int; a bool (``true`` → 1); a finite float without a fractional part
-    (``3.0``, ``1e3``); a string matching ``_LAX_INT`` once trimmed (``" 3 "``, ``"+3"``,
-    ``"3.00"``, ``"1_000"``). Not ``null``, ``"3.5"``, ``"1e3"``, ``"0x10"``, ``"true"``,
-    lists or objects."""
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if math.isfinite(value) and value.is_integer() else None
-    if isinstance(value, str):
-        text = value.strip(_RUST_WHITESPACE)
-        if len(text) > _MAX_INT_DIGITS or not _LAX_INT.fullmatch(text):
-            return None
-        return int(text.partition(".")[0].replace("_", ""))
-    return None
+    """``value`` as the old ``TelegramChatState.session: int`` read it from state.json, or
+    ``None`` where that model rejected it."""
+    try:
+        return _SESSION_VALIDATOR.validate_json(json.dumps(value))
+    except pydantic.ValidationError:
+        return None
 
 
-def _selection(agent: str | None, where: str | None = None) -> str | None:
+def _selection(agent: str | None) -> str | None:
     """The stored selection for an old agent value: ``None`` for ``"default"`` (no
-    selection) and for an empty name (``where`` says which, for the warning)."""
-    if agent == _NO_SELECTION:
-        return None
-    if not agent:
-        if where is not None:
-            logger.warning("%s: %s is empty — imported as no selection", _SETTINGS_FILE, where)
-        return None
-    return agent
+    selection). An empty name is kept: it names no profile, so startup reassignment
+    (``migrate_conversations()``) moves it, as it did before."""
+    return None if agent == _NO_SELECTION else agent
 
 
 def _telegram_chats(document: dict[str, Any], name: str) -> dict[str, Any]:
