@@ -15,7 +15,6 @@ from datetime import datetime
 from typing import Any, Literal
 
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
 
 from aug.storage import schema
 from aug.storage.database import get_database
@@ -28,10 +27,6 @@ PushType = Literal["forward", "agent", "agent_isolated", "inject"]
 _UPDATABLE = frozenset(
     {"name", "message", "schedule_type", "schedule_params", "enabled", "thread_id", "push_type"}
 )
-
-
-class TaskNameTaken(ValueError):
-    """Another task already has this name (names are unique)."""
 
 
 @dataclass(frozen=True)
@@ -85,7 +80,8 @@ async def create(
     schedule_params: dict,
     push_type: str = "agent",
 ) -> str:
-    """Insert a new task and return its id. Raises TaskNameTaken if the name is in use."""
+    """Insert a new task and return its id. Raises StorageError if the name is in use
+    (names are unique)."""
     task_id = uuid.uuid4()
     row = schema.ScheduledTask(
         id=task_id,
@@ -97,13 +93,8 @@ async def create(
         schedule_params=schedule_params,
         push_type=push_type,
     )
-    try:
-        async with get_database().session() as session, session.begin():
-            session.add(row)
-    except IntegrityError as exc:
-        if _is_name_taken(exc):
-            raise TaskNameTaken(f"A task named {name!r} already exists.") from exc
-        raise
+    async with get_database().session() as session, session.begin():
+        session.add(row)
     return str(task_id)
 
 
@@ -135,7 +126,7 @@ async def update(task_id: str, **fields: Any) -> bool:
 
     Returns ``True`` if the task was found and updated, ``False`` if it was not found
     or no fields were given. Raises ValueError for a field outside that list, and
-    TaskNameTaken for a ``name`` another task has.
+    StorageError for a ``name`` another task has.
     """
     invalid = set(fields) - _UPDATABLE
     if invalid:
@@ -152,12 +143,7 @@ async def update(task_id: str, **fields: Any) -> bool:
         .values(values)
         .returning(schema.ScheduledTask.id)
     )
-    try:
-        return await _changed_one(statement)
-    except IntegrityError as exc:
-        if _is_name_taken(exc):
-            raise TaskNameTaken(f"A task named {fields.get('name')!r} already exists.") from exc
-        raise
+    return await _changed_one(statement)
 
 
 async def mark_fired(task_id: str) -> bool:
@@ -200,12 +186,6 @@ async def _changed_one(statement) -> bool:
     async with get_database().session() as session, session.begin():
         result = await session.execute(statement, execution_options={"synchronize_session": False})
         return result.first() is not None
-
-
-def _is_name_taken(exc: IntegrityError) -> bool:
-    """Whether ``exc`` is the unique constraint on ``name`` (PostgreSQL / SQLite wording)."""
-    message = str(exc.orig)
-    return "scheduled_tasks_name_key" in message or "scheduled_tasks.name" in message
 
 
 def _uuid(task_id: str) -> uuid.UUID:

@@ -1,10 +1,19 @@
 """Unit tests for the set_reminder tool, on a real (SQLite) database."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from aug.core.tools.set_reminder import set_reminder
 from aug.storage import Database, tasks
 from aug.storage.tasks import ScheduledTask
+from tests.fixtures.storage import (
+    assert_no_sql_leak,
+    drop_tasks_table,
+    duplicate_name_error,
+    missing_tasks_table_error,
+)
 
 _CONFIG = {"configurable": {"context_id": "test-thread", "interface": "telegram", "sender_id": ""}}
 
@@ -56,6 +65,34 @@ async def test_set_reminder_db_error(monkeypatch):
     result = await _invoke(_future_iso(2), "test")
 
     assert "failed" in result.lower()
+
+
+async def test_set_reminder_with_a_taken_name_reports_the_drivers_error(store: Database):
+    await tasks.create(
+        name="reminder-abcdef12",
+        interface="telegram",
+        thread_id="default",
+        message="first",
+        schedule_type="date",
+        schedule_params={"run_date": _future_iso(2)},
+    )
+    # Only the tool's name is fixed (its module's uuid); storage's ids stay random.
+    fixed = SimpleNamespace(uuid4=lambda: uuid.UUID(int=0xABCDEF12 << 96))
+    with patch("aug.core.tools.set_reminder.uuid", fixed):
+        result = await _invoke(_future_iso(3), "second")
+
+    assert result == f"Failed to save reminder: {duplicate_name_error(store, 'reminder-abcdef12')}"
+    assert_no_sql_leak(result)
+    assert len(await tasks.list_all()) == 1
+
+
+async def test_set_reminder_reports_a_database_failure_as_the_drivers_message(store: Database):
+    await drop_tasks_table(store)
+
+    result = await _invoke(_future_iso(2), "test")
+
+    assert result == f"Failed to save reminder: {missing_tasks_table_error(store)}"
+    assert_no_sql_leak(result)
 
 
 async def test_set_reminder_naive_datetime_accepted(db: Database):

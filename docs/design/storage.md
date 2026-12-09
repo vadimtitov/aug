@@ -16,6 +16,10 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 - One module per data area — `tasks.py`, `oauth.py`, `threads.py` — of plain async
   functions, each its own short transaction (never held across network I/O), that
   return frozen dataclasses rather than ORM rows. There is no SQL anywhere else.
+  An operation that must change several tables atomically is one storage function
+  owning one session; never compose separately committed public functions for it.
+  A database error leaves these functions as `StorageError`, whose text is the
+  driver's own message (what the agent's tools report), not SQLAlchemy's dump.
 - ORM rules: no relationships, no lazy loading; sessions use `expire_on_commit=False`,
   one short-lived session per operation, never shared across concurrent tasks; rows
   are modified only inside `aug/storage`.

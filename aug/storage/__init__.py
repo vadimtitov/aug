@@ -8,9 +8,17 @@ return records, never ORM rows: ``from aug.storage import tasks; await tasks.get
 from aug.storage.database import (
     Database,
     MigrationError,
+    StorageError,
     get_database,
     open_database,
     set_database,
 )
 
-__all__ = ["Database", "MigrationError", "get_database", "open_database", "set_database"]
+__all__ = [
+    "Database",
+    "MigrationError",
+    "StorageError",
+    "get_database",
+    "open_database",
+    "set_database",
+]

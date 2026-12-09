@@ -1,5 +1,6 @@
 """aug.storage on SQLite: migrations build schema.metadata exactly, and only it."""
 
+import asyncio
 import ssl as ssl_module
 from collections.abc import AsyncIterator
 from contextlib import ExitStack
@@ -381,6 +382,64 @@ async def test_postgres_engine_keeps_the_old_pools_capacity() -> None:
         assert db.engine.pool._max_overflow == 0  # type: ignore[attr-defined]
     finally:
         await db.dispose()
+
+
+async def test_postgres_engine_waits_for_a_free_connection_without_a_time_limit() -> None:
+    """As asyncpg's pool.acquire() did: no checkout timeout (SQLAlchemy's default is 30 s)."""
+    db = Database("postgresql://u:p@db.example:5432/aug")
+    try:
+        assert db.engine.pool.timeout() is None  # type: ignore[attr-defined]
+    finally:
+        await db.dispose()
+
+
+async def test_dispose_waits_for_a_borrowed_connection_to_come_back(
+    database: Database,
+) -> None:
+    holding = asyncio.Event()
+    returned = asyncio.Event()
+
+    async def hold() -> None:
+        async with database.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            holding.set()
+            await asyncio.sleep(0.3)
+        returned.set()
+
+    holder = asyncio.create_task(hold())
+    await holding.wait()
+
+    await database.dispose(drain_seconds=5)
+
+    assert returned.is_set()
+    assert holder.done()
+
+
+async def test_dispose_gives_up_on_a_stuck_connection_after_its_bound(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        async with database.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            holding.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    await holding.wait()
+    try:
+        started = asyncio.get_running_loop().time()
+        await database.dispose(drain_seconds=0.2)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        assert 0.2 <= elapsed < 2
+        assert not holder.done()
+        assert "1 database connection(s) still in use" in caplog.text
+    finally:
+        release.set()
+        await holder
 
 
 async def test_sslmode_require_reaches_asyncpg_as_a_dsn_option() -> None:

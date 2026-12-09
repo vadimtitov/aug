@@ -18,6 +18,12 @@ import pytest
 
 from aug.core.tools.tasks import create_task, delete_task, list_tasks, update_task
 from aug.storage import Database, tasks
+from tests.fixtures.storage import (
+    assert_no_sql_leak,
+    drop_tasks_table,
+    duplicate_name_error,
+    missing_tasks_table_error,
+)
 
 _DM_CONFIG = {
     "configurable": {
@@ -133,7 +139,7 @@ async def test_create_task_db_error_returns_error_string(monkeypatch):
     assert "failed" in result.lower()
 
 
-async def test_create_task_with_a_taken_name_fails_and_says_so(db: Database):
+async def test_create_task_with_a_taken_name_reports_the_drivers_error(store: Database):
     await _stored("dup")
 
     result = await create_task.ainvoke(
@@ -146,8 +152,40 @@ async def test_create_task_with_a_taken_name_fails_and_says_so(db: Database):
         config=_DM_CONFIG,
     )
 
-    assert result == "Failed to create task: A task named 'dup' already exists."
+    assert result == f"Failed to create task: {duplicate_name_error(store, 'dup')}"
     assert len(await tasks.list_all()) == 1
+
+
+async def test_task_tools_report_a_database_failure_as_the_drivers_message(store: Database):
+    """A real failure in the database (its table is gone) reaches the agent as the
+    driver's own text: no SQL statement, parameters or SQLAlchemy link."""
+    await _stored("t")
+    await drop_tasks_table(store)
+    error = missing_tasks_table_error(store)
+
+    results = [
+        await create_task.ainvoke(
+            {
+                "name": "new",
+                "schedule_type": "cron",
+                "schedule_params": _CRON_PARAMS,
+                "message": "m",
+            },
+            config=_DM_CONFIG,
+        ),
+        await list_tasks.ainvoke({}, config=_DM_CONFIG),
+        await update_task.ainvoke({"name": "t", "message": "x"}, config=_DM_CONFIG),
+        await delete_task.ainvoke({"name": "t"}, config=_DM_CONFIG),
+    ]
+
+    assert results == [
+        f"Failed to create task: {error}",
+        f"Failed to list tasks: {error}",
+        f"Failed to update task 't': {error}",
+        f"Failed to delete task 't': {error}",
+    ]
+    for result in results:
+        assert_no_sql_leak(result)
 
 
 # ── list_tasks ────────────────────────────────────────────────────────────────

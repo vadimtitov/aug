@@ -4,10 +4,13 @@ import asyncio
 import os
 import shlex
 import shutil
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import asyncpg
 import pytest
+from sqlalchemy import make_url
 
 # These must be set at module level (before pytest collects tests) so that
 # aug.config.Settings() can be instantiated without a real .env file.
@@ -24,6 +27,8 @@ from aug.core.harness import Address, ToolContext, TurnContext
 from aug.storage import Database
 from aug.storage import database as database_module
 from aug.utils.storage import file_store
+
+_SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +63,48 @@ async def db(_migrated_sqlite, tmp_path, monkeypatch) -> AsyncIterator[Database]
     monkeypatch.setattr(database_module, "_database", database)
     yield database
     await database.dispose()
+
+
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param(
+            "postgresql",
+            marks=[
+                pytest.mark.postgres,
+                pytest.mark.skipif(not _SERVER_URL, reason="TEST_POSTGRES_URL not set"),
+            ],
+        ),
+    ]
+)
+async def store(
+    request: pytest.FixtureRequest, _migrated_sqlite: Path, tmp_path: Path, monkeypatch
+) -> AsyncIterator[Database]:
+    """The process's database at the newest migration: SQLite, or a fresh PostgreSQL
+    database dropped afterwards."""
+    if request.param == "sqlite":
+        path = tmp_path / "aug.db"
+        path.write_bytes(_migrated_sqlite.read_bytes())
+        database = Database(f"sqlite+aiosqlite:///{path}")
+        monkeypatch.setattr(database_module, "_database", database)
+        yield database
+        await database.dispose()
+        return
+
+    assert _SERVER_URL
+    server = make_url(_SERVER_URL)
+    name = f"aug_test_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(_dsn(server.render_as_string(hide_password=False)))
+    await admin.execute(f'CREATE DATABASE "{name}"')
+    database = Database(server.set(database=name).render_as_string(hide_password=False))
+    try:
+        await database.migrate()
+        monkeypatch.setattr(database_module, "_database", database)
+        yield database
+    finally:
+        await database.dispose()
+        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+        await admin.close()
 
 
 @pytest.fixture
@@ -122,3 +169,7 @@ def fake_hushed(tmp_path, monkeypatch) -> Path:
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return log
+
+
+def _dsn(url: str) -> str:
+    return url.replace("postgresql+asyncpg://", "postgresql://", 1)

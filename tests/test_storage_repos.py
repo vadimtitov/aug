@@ -7,65 +7,18 @@ tests/test_storage_postgres.py), each in a fresh database at the newest migratio
 import asyncio
 import os
 import uuid
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 
-import asyncpg
 import pytest
 import sqlalchemy as sa
-from sqlalchemy import make_url
-from sqlalchemy.exc import IntegrityError
 
-from aug.storage import Database, oauth, schema, tasks, threads
-from aug.storage import database as database_module
-from aug.storage.tasks import ScheduledTask, TaskNameTaken
+from aug.storage import Database, StorageError, oauth, schema, tasks, threads
+from aug.storage.tasks import ScheduledTask
+from tests.fixtures.storage import duplicate_name_error
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
 
 _CRON_PARAMS = {"hour": 10, "minute": 0, "timezone": "Europe/Berlin"}
-
-
-@pytest.fixture(
-    params=[
-        "sqlite",
-        pytest.param(
-            "postgresql",
-            marks=[
-                pytest.mark.postgres,
-                pytest.mark.skipif(not _SERVER_URL, reason="TEST_POSTGRES_URL not set"),
-            ],
-        ),
-    ]
-)
-async def store(
-    request: pytest.FixtureRequest, _migrated_sqlite: Path, tmp_path: Path, monkeypatch
-) -> AsyncIterator[Database]:
-    """The process's database at the newest migration: SQLite, or a fresh PostgreSQL
-    database dropped afterwards."""
-    if request.param == "sqlite":
-        path = tmp_path / "aug.db"
-        path.write_bytes(_migrated_sqlite.read_bytes())
-        database = Database(f"sqlite+aiosqlite:///{path}")
-        monkeypatch.setattr(database_module, "_database", database)
-        yield database
-        await database.dispose()
-        return
-
-    assert _SERVER_URL
-    server = make_url(_SERVER_URL)
-    name = f"aug_test_{uuid.uuid4().hex[:12]}"
-    admin = await asyncpg.connect(_dsn(server.render_as_string(hide_password=False)))
-    await admin.execute(f'CREATE DATABASE "{name}"')
-    database = Database(server.set(database=name).render_as_string(hide_password=False))
-    try:
-        await database.migrate()
-        monkeypatch.setattr(database_module, "_database", database)
-        yield database
-    finally:
-        await database.dispose()
-        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
-        await admin.close()
 
 
 # ── tasks ─────────────────────────────────────────────────────────────────────
@@ -117,24 +70,38 @@ async def test_schedule_params_round_trip_as_a_dict(store: Database) -> None:
 async def test_create_with_a_taken_name_raises(store: Database) -> None:
     await _create_task("dup")
 
-    with pytest.raises(TaskNameTaken, match="'dup' already exists"):
+    with pytest.raises(StorageError) as raised:
         await _create_task("dup")
+
+    assert str(raised.value) == duplicate_name_error(store, "dup")
     assert [t.name for t in await tasks.list_all()] == ["dup"]
 
 
-async def test_create_with_a_missing_column_is_not_reported_as_a_taken_name(
-    store: Database,
+@pytest.mark.parametrize("column", ["name", "message"])
+async def test_create_with_a_missing_column_raises_the_drivers_not_null_error(
+    store: Database, column: str
 ) -> None:
-    with pytest.raises(IntegrityError) as raised:
-        await tasks.create(
-            name="t",
-            interface="telegram",
-            thread_id="default",
-            message=None,  # type: ignore[arg-type]
-            schedule_type="cron",
-            schedule_params={},
+    fields = {
+        "name": "t",
+        "interface": "telegram",
+        "thread_id": "default",
+        "message": "m",
+        "schedule_type": "cron",
+        "schedule_params": {},
+    }
+    fields[column] = None
+
+    with pytest.raises(StorageError) as raised:
+        await tasks.create(**fields)
+
+    if store.engine.dialect.name == "postgresql":
+        assert str(raised.value).startswith(
+            f'null value in column "{column}" of relation "scheduled_tasks"'
+            " violates not-null constraint"
         )
-    assert not isinstance(raised.value, TaskNameTaken)
+    else:
+        assert str(raised.value) == f"NOT NULL constraint failed: scheduled_tasks.{column}"
+    assert await tasks.list_all() == []
 
 
 async def test_get_and_get_by_name_miss_with_none(store: Database) -> None:
@@ -217,8 +184,10 @@ async def test_update_to_a_taken_name_raises(store: Database) -> None:
     await _create_task("a")
     task_id = await _create_task("b")
 
-    with pytest.raises(TaskNameTaken):
+    with pytest.raises(StorageError) as raised:
         await tasks.update(task_id, name="a")
+
+    assert str(raised.value) == duplicate_name_error(store, "a")
 
 
 @pytest.mark.parametrize(
@@ -345,6 +314,29 @@ async def test_expired_state_cannot_be_claimed(store: Database) -> None:
     await _expire(store, schema.OAuthState, "st")
 
     assert await oauth.claim_state("st") is None
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not _SERVER_URL, reason="TEST_POSTGRES_URL not set")
+@pytest.mark.parametrize("store", ["postgresql"], indirect=True)
+async def test_a_saturated_pool_makes_an_operation_wait_for_a_returned_connection(
+    store: Database,
+) -> None:
+    """Every connection borrowed: the next operation waits (no error), and runs as
+    soon as one comes back."""
+    pool_size = store.engine.pool.size()  # type: ignore[attr-defined]
+    held = [await store.engine.connect() for _ in range(pool_size)]
+    try:
+        waiter = asyncio.create_task(tasks.list_all())
+        await asyncio.sleep(0.5)
+        assert not waiter.done()
+
+        await held.pop().close()
+
+        assert await asyncio.wait_for(waiter, timeout=5) == []
+    finally:
+        for conn in held:
+            await conn.close()
 
 
 @pytest.mark.postgres
@@ -554,7 +546,3 @@ async def _updated_at(store: Database, provider: str, account: str) -> datetime:
         )
     assert value is not None
     return value if value.tzinfo else value.replace(tzinfo=UTC)
-
-
-def _dsn(url: str) -> str:
-    return url.replace("postgresql+asyncpg://", "postgresql://", 1)
