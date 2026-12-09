@@ -11,8 +11,11 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   is both the table and its typed row. Constraint and index names follow PostgreSQL's
   defaults.
 - `aug/storage/database.py` — `Database`: the async engine, wait-for-ready, `migrate()`,
-  `connect()` / `begin()` (migrations), `session()` (ORM). One per process
-  (`open_database()` in the lifespan, `get_database()` elsewhere).
+  `connect()` / `begin()` (migrations), `session()` (ORM), `ping()` (`/health`). One
+  per process (`open_database()` in the lifespan, `get_database()` elsewhere).
+- One module per data area — `tasks.py`, `oauth.py`, `threads.py` — of plain async
+  functions, each its own short transaction (never held across network I/O), that
+  return frozen dataclasses rather than ORM rows. There is no SQL anywhere else.
 - ORM rules: no relationships, no lazy loading; sessions use `expire_on_commit=False`,
   one short-lived session per operation, never shared across concurrent tasks; rows
   are modified only inside `aug/storage`.
@@ -20,9 +23,10 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   the same from the repo and inside the image. `versions/0001_baseline.py` onwards,
   numbered `0001`, `0002`, …
 - Types are portable; PostgreSQL gets JSONB and the server defaults only it evaluates
-  (`postgres_only`). AUG runs on PostgreSQL; the schema also builds on SQLite.
-  SQLite support is schema portability only for now, not runtime parity: uuid values
-  must be given explicitly (no server default) and timestamps lose their time zone.
+  (`postgres_only`). AUG runs on PostgreSQL; the schema and the data
+  modules also run on SQLite (the tests use it): uuids and "now" are computed in
+  Python, and every datetime is bound as UTC and returned timezone-aware (SQLite
+  stores it naive).
 - Every table in the database is AUG's except a fixed, named set of foreign ones
   (`FOREIGN_TABLES` in `database.py`: LangGraph's `checkpoints`, `checkpoint_blobs`,
   `checkpoint_writes`, `checkpoint_migrations`, and `alembic_version`), which no
@@ -50,7 +54,7 @@ into `conversations`). LangGraph's checkpoint tables stay LangGraph's.
 
 1. **A1** — `aug/storage`: engine, schema, Alembic; the tables that existed become
    migration `0001`. No behaviour change.
-2. **A5** — the raw-asyncpg queries (scheduled tasks, reminders, OAuth, REST threads)
+2. **A5** (done) — the raw-asyncpg queries (scheduled tasks, reminders, OAuth, REST threads)
    move behind `aug/storage`; the asyncpg pool in `aug/utils/db.py` goes away. From
    here on there is no SQL outside `aug/storage`.
 3. **A2** — `conversations`: agent selection from `settings.json`, REST `threads`,

@@ -265,7 +265,7 @@ the need for a second status endpoint on the public API.
 **Failure is non-fatal.** The socket is bound explicitly before uvicorn receives it,
 because uvicorn calls `sys.exit` when it cannot bind and `SystemExit` escapes
 `except Exception` — a port conflict would otherwise kill AUG at boot. It stops
-before the asyncpg pool closes.
+before the database engine is disposed.
 
 **Why loopback and not a path on the main app.** Port 8000 sits behind the public
 proxy; a credential-attaching endpoint there would be internet-reachable, one typo
