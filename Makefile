@@ -1,4 +1,4 @@
-.PHONY: run down rebuild test lint format check logs shell
+.PHONY: run down rebuild test lint format check logs shell migration
 
 # Build and start — streams aug + postgres logs, suppresses chromium noise
 run:
@@ -28,6 +28,14 @@ lint:
 # Auto-fix formatting and import order
 format:
 	.venv/bin/ruff format .
+
+# Write the next migration from schema.py changes: make migration m="add conversations"
+# Brings DATABASE_URL to the newest migration first, then writes the next one. Review it.
+migration:
+	@test -n "$(m)" || (echo 'usage: make migration m="what changed"' && exit 1)
+	.venv/bin/python scripts/make_migration.py -m "$(m)"
+	.venv/bin/ruff format aug/storage/migrations/versions
+	.venv/bin/ruff check --fix aug/storage/migrations/versions
 
 # Tail logs from the aug container
 logs:

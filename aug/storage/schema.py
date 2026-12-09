@@ -1,0 +1,180 @@
+"""Every table AUG owns, in one place.
+
+This file is the schema: each table, column, type, default, key and index AUG keeps in
+its database is declared here, as one ORM class per table on ``Base`` (whose
+``metadata`` Alembic compares against). A class is both the table and the type of its
+rows: ``Mapped[X]`` is a NOT NULL column, ``Mapped[X | None]`` a nullable one. A
+change here needs a migration (``make migration m="..."``, see CLAUDE.md → Storage).
+Every other table in the database is AUG's too, except the foreign ones named in
+``database.FOREIGN_TABLES`` (LangGraph's checkpoint tables), which migrations never
+touch: removing a table from this file makes the next migration drop it.
+
+Types are portable (the schema builds on SQLite too); PostgreSQL gets JSONB for JSON
+and server defaults only it can evaluate (``postgres_only``). The raw-SQL inserts that
+predate this module rely on the server defaults, so they stay.
+
+No relationships, no ORM events, no Python-side defaults: a row is its columns.
+"""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    Index,
+    LargeBinary,
+    MetaData,
+    PrimaryKeyConstraint,
+    Text,
+    Uuid,
+    false,
+    func,
+    text,
+    true,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from aug.storage.dialects import postgres_only
+
+
+class Base(DeclarativeBase):
+    """The base of every AUG table class; ``Base.metadata`` is the whole schema."""
+
+    # Constraint and index names follow PostgreSQL's own defaults, so the tables created
+    # before migrations existed (by plain CREATE TABLE) already carry these names.
+    metadata = MetaData(
+        naming_convention={
+            "ix": "%(table_name)s_%(column_0_N_name)s_idx",
+            "uq": "%(table_name)s_%(column_0_N_name)s_key",
+            "ck": "%(table_name)s_%(constraint_name)s_check",
+            "fk": "%(table_name)s_%(column_0_N_name)s_fkey",
+            "pk": "%(table_name)s_pkey",
+        }
+    )
+    type_annotation_map = {
+        str: Text(),
+        datetime: DateTime(timezone=True),
+        dict[str, Any]: JSON().with_variant(JSONB(), "postgresql"),
+        uuid.UUID: Uuid(),
+        bytes: LargeBinary(),
+    }
+
+
+metadata = Base.metadata
+
+
+class Thread(Base):
+    """REST chat threads: which agent version each REST thread runs on."""
+
+    __tablename__ = "threads"
+
+    thread_id: Mapped[str] = mapped_column(primary_key=True)
+    agent_version: Mapped[str]
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
+
+
+class Reminder(Base):
+    """Legacy one-shot reminders. Nothing writes here any more (scheduled_tasks
+    replaced them); kept so existing databases keep their rows."""
+
+    __tablename__ = "reminders"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=postgres_only("gen_random_uuid()")
+    )
+    message: Mapped[str]
+    trigger_at: Mapped[datetime]
+    fired: Mapped[bool] = mapped_column(server_default=false())
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    notification_interface: Mapped[str] = mapped_column(server_default="")
+    notification_target: Mapped[str] = mapped_column(server_default="")
+    retry_count: Mapped[int] = mapped_column(server_default=text("0"))
+    next_retry_at: Mapped[datetime | None]
+    last_error: Mapped[str | None]
+    dead_lettered_at: Mapped[datetime | None]
+
+    __table_args__ = (
+        Index(
+            "reminders_pending_idx",
+            "trigger_at",
+            postgresql_where=fired == false(),
+            sqlite_where=fired == false(),
+        ),
+    )
+
+
+class ScheduledTask(Base):
+    """Scheduled pushes (APScheduler): a message sent to a thread on a cron, interval
+    or date schedule, by the agent ("agent") or verbatim ("forward")."""
+
+    __tablename__ = "scheduled_tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=postgres_only("gen_random_uuid()")
+    )
+    name: Mapped[str] = mapped_column(unique=True)
+    interface: Mapped[str]
+    thread_id: Mapped[str]
+    message: Mapped[str]
+    schedule_type: Mapped[str]
+    schedule_params: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
+    enabled: Mapped[bool] = mapped_column(server_default=true())
+    push_type: Mapped[str] = mapped_column(server_default="agent")
+    fired_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class OAuthStartToken(Base):
+    """OAuth: one-time tokens behind the links that start an authorization."""
+
+    __tablename__ = "oauth_start_tokens"
+
+    token: Mapped[str] = mapped_column(primary_key=True)
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    expires_at: Mapped[datetime]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (Index("oauth_start_tokens_expiry_idx", "expires_at"),)
+
+
+class OAuthState(Base):
+    """OAuth: authorizations in flight — the state parameter and its PKCE verifier."""
+
+    __tablename__ = "oauth_states"
+
+    state: Mapped[str] = mapped_column(primary_key=True)
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    code_verifier: Mapped[str]
+    redirect_uri: Mapped[str]
+    issuer: Mapped[str | None]
+    expires_at: Mapped[datetime]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (Index("oauth_states_expiry_idx", "expires_at"),)
+
+
+class OAuthToken(Base):
+    """OAuth: granted tokens per provider and account, encrypted (OAUTH_ENCRYPTION_KEY)."""
+
+    __tablename__ = "oauth_tokens"
+
+    provider: Mapped[str]
+    account: Mapped[str] = mapped_column(server_default="primary")
+    access_token_enc: Mapped[bytes]
+    refresh_token_enc: Mapped[bytes | None]
+    token_type: Mapped[str] = mapped_column(server_default="Bearer")
+    scopes: Mapped[str] = mapped_column(server_default="")
+    issuer: Mapped[str | None]
+    expires_at: Mapped[datetime | None]
+    needs_reauth: Mapped[bool] = mapped_column(server_default=false())
+    last_error: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (PrimaryKeyConstraint("provider", "account"),)

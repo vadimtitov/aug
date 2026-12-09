@@ -26,6 +26,7 @@ def client():
 
     with (
         patch("aug.app.create_pool", new=AsyncMock(return_value=mock_pool)),
+        patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(mock_checkpointer)),
         patch("aug.app.init_workspace"),
         patch("aug.app.job_runner", new=MagicMock(start=AsyncMock(), stop=AsyncMock())),

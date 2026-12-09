@@ -17,6 +17,7 @@ _HEADERS = {"X-API-Key": "test-api-key"}
 def client():
     with (
         patch("aug.app.create_pool", new=AsyncMock(return_value=MagicMock(close=AsyncMock()))),
+        patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(MagicMock())),
         patch("aug.app.init_workspace"),
         patch("aug.app.job_runner", new=MagicMock(start=AsyncMock(), stop=AsyncMock())),
