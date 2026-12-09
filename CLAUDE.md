@@ -238,7 +238,10 @@ anything uses it; a failed migration stops the boot.
    postgres on localhost:5432), after bringing that database to the newest migration.
 3. Review the generated file: it is a draft. Existing installs must survive it
    (inspect before create, data steps idempotent), and its `downgrade()` must undo it
-   (only the baseline `0001` has no downgrade).
+   (only the baseline `0001` has no downgrade). Autogenerate does not see a changed
+   partial-index predicate (`postgresql_where` / `sqlite_where`): write that by hand,
+   drop the index and create it again with the new predicate (the schema test catches
+   a predicate the migrations don't match).
 4. Commit it with the `schema.py` change. `tests/test_storage.py` fails if the two
    disagree.
 

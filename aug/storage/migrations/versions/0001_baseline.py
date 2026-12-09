@@ -6,12 +6,14 @@ Create Date: 2026-12-07
 
 Databases from before migrations already hold these tables (the old startup code
 created and extended them on every boot) and have no ``alembic_version``. On those this
-migration only adds what is missing — a table, a column added by a later version, an
-index — and never touches rows. A fresh database gets everything.
+migration adds what is missing — a table, a column added by a later version, an
+index — and changes no existing row. A fresh database gets everything.
 
-The old boot also copied unfired future ``reminders`` into ``scheduled_tasks``. That
-step is gone: nothing has written ``reminders`` since the reminder loop was removed,
-and the copy ran (idempotently) on every boot since, so there is nothing left to move.
+One data step, on PostgreSQL only (where the old code ran it): like the old boot, it
+copies unfired, future ``reminders`` into ``scheduled_tasks``, where they get
+delivered. An install upgraded straight from a version that still wrote reminders has
+such rows; one that already ran the copy gets nothing new (``ON CONFLICT (name) DO
+NOTHING``, the task's name derived from the reminder's id).
 
 There is no way back from the baseline: ``downgrade()`` refuses, because on an
 adopted install it would drop tables (and rows) this migration never created.
@@ -53,6 +55,9 @@ def upgrade() -> None:
     for name, table, columns, options in _INDEXES:
         if name not in {index["name"] for index in inspector.get_indexes(table)}:
             op.create_index(name, table, columns, **options)
+
+    if op.get_bind().dialect.name == "postgresql":
+        op.get_bind().exec_driver_sql(_IMPORT_REMINDERS)
 
 
 def downgrade() -> None:
@@ -178,3 +183,31 @@ _INDEXES: list[tuple[str, str, list[str], dict[str, object]]] = [
     ("oauth_states_expiry_idx", "oauth_states", ["expires_at"], {}),
     ("oauth_start_tokens_expiry_idx", "oauth_start_tokens", ["expires_at"], {}),
 ]
+
+# The old boot's copy of pending reminders into scheduled_tasks, verbatim (aug/utils/db.py
+# before aug.storage): idempotent, run once both tables have all their columns.
+_IMPORT_REMINDERS = """
+INSERT INTO scheduled_tasks
+    (name, interface, thread_id, message, schedule_type, schedule_params, push_type, created_at)
+SELECT
+    'reminder-' || substr(id::text, 1, 8) AS name,
+    notification_interface                 AS interface,
+    CASE
+        WHEN notification_interface = 'telegram' AND notification_target <> ''
+            THEN 'default:' || notification_target
+        ELSE 'default'
+    END                                    AS thread_id,
+    chr(9200) || ' ' || message            AS message,
+    'date'                                 AS schedule_type,
+    jsonb_build_object(
+        'run_date',
+        to_char(trigger_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+    )                                          AS schedule_params,
+    'forward'                              AS push_type,
+    created_at
+FROM reminders
+WHERE fired = FALSE
+  AND dead_lettered_at IS NULL
+  AND trigger_at > NOW()
+ON CONFLICT (name) DO NOTHING;
+"""

@@ -7,7 +7,18 @@ from typing import Any
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import Column, Connection, DateTime, MetaData, Table, Text, Uuid, func, inspect
+from sqlalchemy import (
+    Column,
+    ColumnElement,
+    Connection,
+    DateTime,
+    MetaData,
+    Table,
+    Text,
+    Uuid,
+    func,
+    inspect,
+)
 
 from aug.storage import database as database_module
 from aug.storage.database import MIGRATIONS_DIR, migration_options
@@ -15,27 +26,26 @@ from aug.storage.dialects import postgres_only
 from aug.storage.schema import metadata
 
 # reminders_pending_idx's WHERE clause as each database reflects it, normalised by
-# _predicate(). Alembic does not compare index predicates, so the tests do.
+# _normalise().
 PENDING_IDX_PREDICATE = {"sqlite": "fired = 0", "postgresql": "fired = false"}
 
 
 def schema_differences(conn: Connection, target: MetaData = metadata) -> list[Any]:
-    """What the database lacks or has beyond ``target``: Alembic's comparison, plus a
-    wrong or missing predicate on ``reminders_pending_idx``."""
-    context = MigrationContext.configure(conn, opts=migration_options(conn))
+    """What the database lacks or has beyond ``target``: Alembic's comparison, plus
+    every index of ``target`` whose WHERE clause differs from the database's (Alembic
+    does not compare index predicates)."""
+    context = MigrationContext.configure(conn, opts=migration_options())
     differences: list[Any] = list(compare_metadata(context, target))
-    if "reminders" in target.tables and inspect(conn).has_table("reminders"):
-        expected = PENDING_IDX_PREDICATE[conn.dialect.name]
-        actual = index_predicates(conn, "reminders").get("reminders_pending_idx")
-        if actual != expected:
-            differences.append(("index_predicate", "reminders_pending_idx", actual, expected))
+    differences.extend(_predicate_differences(conn, target))
     return differences
 
 
 def index_predicates(conn: Connection, table: str) -> dict[str, str | None]:
     """Index name → its normalised WHERE clause (``None`` for a full index)."""
     return {
-        index["name"]: _predicate(index.get("dialect_options", {}), conn.dialect.name)
+        index["name"]: _normalise(
+            index.get("dialect_options", {}).get(f"{conn.dialect.name}_where")
+        )
         for index in inspect(conn).get_indexes(table)
         if index["name"]
     }
@@ -80,8 +90,63 @@ def use_temp_migrations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return location / "versions"
 
 
-def _predicate(options: dict[str, Any], dialect: str) -> str | None:
-    where = options.get(f"{dialect}_where")
-    if where is None:
+def with_index_predicate(index: str, where: ColumnElement[bool]) -> MetaData:
+    """A copy of ``schema.metadata`` whose ``index`` has ``where`` as its predicate on
+    every dialect."""
+    copy = MetaData(naming_convention=metadata.naming_convention)
+    for original in metadata.tables.values():
+        original.to_metadata(copy)
+    for table in copy.tables.values():
+        for candidate in table.indexes:
+            if candidate.name == index:
+                for dialect in ("postgresql", "sqlite"):
+                    candidate.dialect_options[dialect]["where"] = where
+    return copy
+
+
+def _predicate_differences(conn: Connection, target: MetaData) -> list[Any]:
+    """``("index_predicate", index, in the database, in target)`` for every index of
+    ``target`` in the database whose WHERE clause differs."""
+    dialect = conn.dialect
+    compiler = dialect.ddl_compiler(dialect, None).sql_compiler
+    existing = set(inspect(conn).get_table_names())
+    differences: list[Any] = []
+    for table in target.tables.values():
+        if table.name not in existing:
+            continue
+        reflected = index_predicates(conn, table.name)
+        for index in table.indexes:
+            if index.name not in reflected:
+                continue  # a missing index is Alembic's to report
+            where = index.dialect_options[dialect.name].get("where")
+            expected = (
+                None
+                if where is None
+                else _normalise(compiler.process(where, include_table=False, literal_binds=True))
+            )
+            if reflected[index.name] != expected:
+                differences.append(("index_predicate", index.name, reflected[index.name], expected))
+    return differences
+
+
+def _normalise(predicate: object) -> str | None:
+    """A WHERE clause as text, without the outer parentheses and spacing PostgreSQL
+    adds when it reflects one."""
+    if predicate is None:
         return None
-    return str(where).strip().strip("()").strip().lower()
+    text = " ".join(str(predicate).split()).lower()
+    while _wrapped_in_parentheses(text):
+        text = text[1:-1].strip()
+    return text
+
+
+def _wrapped_in_parentheses(text: str) -> bool:
+    """``(a = 1)`` yes; ``(a = 1) and (b = 2)`` no."""
+    if not text.startswith("("):
+        return False
+    depth = 0
+    for position, char in enumerate(text):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            return position == len(text) - 1
+    return False

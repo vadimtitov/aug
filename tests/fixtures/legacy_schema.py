@@ -124,6 +124,9 @@ CREATE INDEX IF NOT EXISTS oauth_states_expiry_idx       ON oauth_states (expire
 CREATE INDEX IF NOT EXISTS oauth_start_tokens_expiry_idx ON oauth_start_tokens (expires_at);
 """
 
+# The step that copied pending reminders into scheduled_tasks, on its own.
+LEGACY_REMINDERS_IMPORT = _MIGRATE_REMINDERS_TO_TASKS
+
 # _ensure_schema(): each statement in this order, on every boot.
 LEGACY_SCHEMA_STATEMENTS: list[str] = [
     _CREATE_THREADS_TABLE,

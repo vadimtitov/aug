@@ -21,6 +21,8 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   numbered `0001`, `0002`, …
 - Types are portable; PostgreSQL gets JSONB and the server defaults only it evaluates
   (`postgres_only`). AUG runs on PostgreSQL; the schema also builds on SQLite.
+  SQLite support is schema portability only for now, not runtime parity: uuid values
+  must be given explicitly (no server default) and timestamps lose their time zone.
 - Every table in the database is AUG's except a fixed, named set of foreign ones
   (`FOREIGN_TABLES` in `database.py`: LangGraph's `checkpoints`, `checkpoint_blobs`,
   `checkpoint_writes`, `checkpoint_migrations`, and `alembic_version`), which no
@@ -64,14 +66,26 @@ Each step that moves data ships its import as a data migration in the same PR.
   (a test compares them on SQLite and PostgreSQL).
 - AUG migrates at boot, before anything uses the database. A failed migration stops the
   boot; on PostgreSQL all pending migrations run in one transaction, so a failure leaves
-  the database as it was.
+  the database as it was. That transaction holds an advisory lock (processes booting
+  at once migrate one after the other) and gives up when a lock wait passes 10 s or a
+  statement 5 min, rather than hang the boot behind a long-running transaction.
 - Migrations are idempotent on existing installs: they inspect before they create, so
   a database that already has (part of) the schema — every install from before
-  migrations — is brought up to date without touching rows.
+  migrations — is brought up to date without changing its rows. (`0001` also repeats
+  the old boot's idempotent copy of pending `reminders` into `scheduled_tasks`, for
+  installs upgraded straight from a version that still wrote reminders.)
 - Upgrading an install: **back up** the database (and `data/`) → **migrate** (start the
   new version; it migrates at boot) → **verify** (`/health`, the logs' "Database schema
   at …" line, a quick look at the moved data).
-- Downgrades exist for development (`0002` onwards); production rolls back by restoring
-  the backup. The baseline `0001` has none: it adopted tables that installs already
-  had, so its `downgrade()` refuses rather than drop them — to start over, drop the
-  database.
+- Rolling back: an additive migration (new tables, nullable or defaulted columns,
+  indexes) needs no restore — deploy the previous image, which still works on the
+  newer schema. A1 is additive: the image before it ignores `alembic_version` and
+  re-runs its own `CREATE … IF NOT EXISTS`, so rolling back A1 is just the previous
+  image, with every write since kept.
+- Restoring the backup is for an incompatible migration (dropped or renamed columns,
+  moved data) only: stop AUG first so nothing writes, restore, then start the previous
+  image — and say which backup is the recovery point, since everything written after
+  it is lost.
+- Downgrades exist for development (`0002` onwards). The baseline `0001` has none: it
+  adopted tables that installs already had, so its `downgrade()` refuses rather than
+  drop them — to start over, drop the database.

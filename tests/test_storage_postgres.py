@@ -10,7 +10,9 @@ databases, e.g. a throwaway container:
 Each test runs in a database of its own, dropped afterwards.
 """
 
+import asyncio
 import os
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -19,19 +21,21 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 from alembic import command
-from sqlalchemy import inspect, make_url, text
+from sqlalchemy import inspect, make_url, text, true
 
 from aug.storage import Database, MigrationError, open_database
 from aug.storage import database as database_module
 from aug.storage.database import alembic_config
 from aug.storage.schema import metadata
-from tests.fixtures.legacy_schema import LEGACY_SCHEMA_STATEMENTS
+from tests.fixtures.legacy_schema import LEGACY_REMINDERS_IMPORT, LEGACY_SCHEMA_STATEMENTS
 from tests.fixtures.storage import (
     PENDING_IDX_PREDICATE,
     index_predicates,
     schema_differences,
     use_temp_migrations,
+    with_index_predicate,
     with_widgets,
+    without,
 )
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
@@ -262,6 +266,194 @@ async def test_failed_migration_leaves_database_as_it_was(
         await conn.close()
 
 
+async def test_migration_gives_up_on_a_held_lock(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = use_temp_migrations(tmp_path, monkeypatch)
+    db = await open_database(database_url)
+    await db.dispose()
+    (versions / "0002_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
+    monkeypatch.setattr(database_module, "_MIGRATION_LOCK_TIMEOUT_MS", 1000)
+
+    holder = await asyncpg.connect(_dsn(database_url))
+    try:
+        transaction = holder.transaction()
+        await transaction.start()
+        # Any open transaction that read the table: ALTER TABLE has to wait for it.
+        await holder.execute("LOCK TABLE threads IN ACCESS SHARE MODE")
+
+        started = time.monotonic()
+        with pytest.raises(MigrationError, match="lock timeout"):
+            await open_database(database_url)
+        assert time.monotonic() - started < 5
+        await transaction.rollback()
+    finally:
+        await holder.close()
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        columns = await conn.fetch(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'threads'"
+        )
+        assert "note" not in {row["column_name"] for row in columns}
+        # No lock or connection of the failed migration is left behind.
+        assert await conn.fetchval("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == 0
+    finally:
+        await conn.close()
+
+
+async def test_concurrent_boots_migrate_one_after_the_other(database_url: str) -> None:
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        for statement in LEGACY_SCHEMA_STATEMENTS:
+            await conn.execute(statement)
+        await conn.execute("ALTER TABLE reminders DROP COLUMN retry_count")
+        await conn.execute("DROP INDEX oauth_states_expiry_idx")
+    finally:
+        await conn.close()
+
+    databases = [Database(database_url), Database(database_url)]
+    try:
+        await asyncio.gather(*(db.migrate() for db in databases))
+        async with databases[0].connect() as sa_conn:
+            assert await sa_conn.run_sync(schema_differences) == []
+    finally:
+        for db in databases:
+            await db.dispose()
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert [tuple(r) for r in await conn.fetch("SELECT version_num FROM alembic_version")] == [
+            ("0001",)
+        ]
+    finally:
+        await conn.close()
+
+
+async def test_pending_reminders_become_scheduled_tasks_as_before(database_url: str) -> None:
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        for statement in LEGACY_SCHEMA_STATEMENTS:
+            await conn.execute(statement)
+        await conn.execute(
+            """
+            INSERT INTO reminders (message, trigger_at, notification_interface,
+                notification_target)
+                VALUES ('call mum', NOW() + INTERVAL '2 days', 'telegram', '82810876');
+            INSERT INTO reminders (message, trigger_at, fired)
+                VALUES ('done', NOW() + INTERVAL '2 days', TRUE);
+            INSERT INTO reminders (message, trigger_at) VALUES ('past', NOW() - INTERVAL '1 day');
+            """
+        )
+        # What the old boot made of these rows: its own statement, rolled back.
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(LEGACY_REMINDERS_IMPORT)
+        expected = await _scheduled_tasks(conn)
+        await transaction.rollback()
+        assert await _scheduled_tasks(conn) == []
+    finally:
+        await conn.close()
+
+    # The second run (0001 again, as if never stamped) must not add a duplicate.
+    for _ in range(2):
+        db = Database(database_url)
+        try:
+            await db.migrate()
+        finally:
+            await db.dispose()
+        conn = await asyncpg.connect(_dsn(database_url))
+        try:
+            assert await _scheduled_tasks(conn) == expected
+            await conn.execute("DELETE FROM alembic_version")
+        finally:
+            await conn.close()
+
+    [task] = expected
+    assert task["name"].startswith("reminder-")
+    assert task["thread_id"] == "default:82810876"
+    assert task["message"] == "\u23f0 call mum"
+    assert task["schedule_type"] == "date"
+    assert task["push_type"] == "forward"
+
+
+async def test_changed_index_predicate_is_reported(database_url: str) -> None:
+    db = Database(database_url)
+    try:
+        await db.migrate()
+        target = with_index_predicate(
+            "reminders_pending_idx", metadata.tables["reminders"].c.fired == true()
+        )
+        async with db.connect() as conn:
+            assert await conn.run_sync(schema_differences, target) == [
+                ("index_predicate", "reminders_pending_idx", "fired = false", "fired = true")
+            ]
+    finally:
+        await db.dispose()
+
+
+async def test_column_change_generated_on_postgres_applies_on_sqlite(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_temp_migrations(tmp_path, monkeypatch)
+    target = without("threads", "agent_version", nullable=True)
+    db = Database(database_url)
+    try:
+        await db.migrate()
+        monkeypatch.setattr(database_module, "metadata", target)
+        path = await db.make_migration("agent version optional")
+        await db.migrate()
+        async with db.connect() as conn:
+            assert await conn.run_sync(schema_differences, target) == []
+    finally:
+        await db.dispose()
+
+    assert "batch_alter_table" in path.read_text()
+    sqlite_db = Database(f"sqlite+aiosqlite:///{tmp_path / 'aug.db'}")
+    try:
+        async with sqlite_db.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE TABLE threads (thread_id TEXT NOT NULL, agent_version TEXT NOT NULL,"
+                    " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,"
+                    " CONSTRAINT threads_pkey PRIMARY KEY (thread_id))"
+                )
+            )
+            await conn.execute(
+                text("INSERT INTO threads VALUES ('t', 'v13_kimi', '2026-01-01', '2026-01-01')")
+            )
+        await sqlite_db.migrate()
+        async with sqlite_db.begin() as conn:
+            assert await conn.run_sync(schema_differences, target) == []
+            await conn.execute(
+                text("INSERT INTO threads VALUES ('u', NULL, '2026-01-01', '2026-01-01')")
+            )
+            rows = (await conn.execute(text("SELECT thread_id, agent_version FROM threads"))).all()
+            assert sorted(tuple(r) for r in rows) == [("t", "v13_kimi"), ("u", None)]
+    finally:
+        await sqlite_db.dispose()
+
+
+_ADD_COLUMN_MIGRATION = """
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0002"
+down_revision = "0001"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.add_column("threads", sa.Column("note", sa.Text(), nullable=True))
+
+
+def downgrade() -> None:
+    op.drop_column("threads", "note")
+"""
+
+
 # Creates a table, rewrites rows, then fails: none of it may survive.
 _BROKEN_MIGRATION = """
 import sqlalchemy as sa
@@ -284,6 +476,14 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("widgets")
 """
+
+
+async def _scheduled_tasks(conn: asyncpg.Connection) -> list[dict[str, Any]]:
+    rows = await conn.fetch(
+        "SELECT name, interface, thread_id, message, schedule_type, schedule_params,"
+        " enabled, push_type, fired_at, created_at FROM scheduled_tasks ORDER BY name"
+    )
+    return [dict(row) for row in rows]
 
 
 async def _table_names(conn: asyncpg.Connection) -> list[str]:

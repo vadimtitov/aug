@@ -6,18 +6,22 @@ reached through ``get_database()``. Alembic is configured here, in code — ther
 """
 
 import asyncio
+import inspect
 import logging
 import re
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
+import asyncpg
 from alembic import command
 from alembic.autogenerate.api import AutogenContext
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Column, Connection, text
+from sqlalchemy import URL, Column, Connection, make_url, text
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -25,6 +29,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -51,6 +56,29 @@ FOREIGN_TABLES = frozenset(
 _READY_TIMEOUT_SECONDS = 90.0
 _MAX_RETRY_DELAY_SECONDS = 10.0
 
+# How long a query may run before asyncpg gives up on it (the old asyncpg pool's value).
+_COMMAND_TIMEOUT_SECONDS = 30.0
+
+# PostgreSQL: how long the migration transaction waits for a lock (the boot lock below,
+# or a table another connection holds), and how long any one of its statements may run.
+# Either running out rolls the migration back and stops the boot.
+_MIGRATION_LOCK_TIMEOUT_MS = 10_000
+_MIGRATION_STATEMENT_TIMEOUT_MS = 300_000
+# The migration connection's client-side limit: past the server's statement timeout,
+# so the server's error (and its rollback) arrives first.
+_MIGRATION_COMMAND_TIMEOUT_SECONDS = _MIGRATION_STATEMENT_TIMEOUT_MS / 1000 + 30
+
+# PostgreSQL advisory lock that serialises migrations between AUG processes booting
+# at once against one database ("AUGMIGRT" as 8 ASCII bytes).
+_MIGRATION_LOCK_KEY = 0x4155474D49475254
+
+# asyncpg.connect()'s keyword arguments. Any other URL query parameter (sslmode,
+# sslrootcert, application_name, …) is a libpq DSN option, which asyncpg reads only
+# from a DSN; SQLAlchemy would pass it as a keyword asyncpg rejects.
+_ASYNCPG_KEYWORDS = frozenset(inspect.signature(asyncpg.connect).parameters) - {"dsn"}
+# Query parameters SQLAlchemy's asyncpg dialect consumes itself.
+_SQLALCHEMY_ASYNCPG_OPTIONS = frozenset({"prepared_statement_cache_size"})
+
 
 class MigrationError(RuntimeError):
     """The database could not be brought to the schema this code expects."""
@@ -60,8 +88,10 @@ class Database:
     """The engine behind AUG's tables, and the migrations that shape them."""
 
     def __init__(self, url: str) -> None:
-        self.url = _async_url(url)
-        self.engine: AsyncEngine = create_async_engine(self.url, pool_pre_ping=True)
+        self.url, self._connect_args = _engine_url_and_connect_args(url)
+        self.engine: AsyncEngine = create_async_engine(
+            self.url, pool_pre_ping=True, connect_args=self._connect_args
+        )
         # Committed rows stay readable: nothing is reloaded lazily after a commit.
         self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
@@ -89,10 +119,23 @@ class Database:
         """Upgrade the schema to the newest migration.
 
         On PostgreSQL all pending migrations run in one transaction: a failure rolls
-        every one of them back and raises MigrationError.
+        every one of them back and raises MigrationError. That transaction first takes
+        an advisory lock, so AUG processes booting at once migrate one after the other,
+        and it gives up (rolls back, MigrationError) when a lock wait or a statement
+        runs past its timeout.
         """
         try:
-            async with self.engine.connect() as conn:
+            async with self._migration_connection() as conn:
+                if conn.dialect.name == "postgresql":
+                    await conn.exec_driver_sql(
+                        f"SET LOCAL lock_timeout = {_MIGRATION_LOCK_TIMEOUT_MS}"
+                    )
+                    await conn.exec_driver_sql(
+                        f"SET LOCAL statement_timeout = {_MIGRATION_STATEMENT_TIMEOUT_MS}"
+                    )
+                    await conn.exec_driver_sql(
+                        f"SELECT pg_advisory_xact_lock({_MIGRATION_LOCK_KEY})"
+                    )
                 await conn.run_sync(_upgrade_to_head)
                 await conn.commit()
         except Exception as exc:
@@ -126,6 +169,29 @@ class Database:
     async def dispose(self) -> None:
         await self.engine.dispose()
 
+    @asynccontextmanager
+    async def _migration_connection(self) -> AsyncIterator[AsyncConnection]:
+        """A connection for migrating. On PostgreSQL a separate one, whose client-side
+        timeout outlasts the migration's statement timeout (the pool's 30 s would cut a
+        long migration short)."""
+        if self.engine.dialect.name != "postgresql":
+            async with self.engine.connect() as conn:
+                yield conn
+            return
+        engine = create_async_engine(
+            self.url,
+            poolclass=NullPool,
+            connect_args={
+                **self._connect_args,
+                "command_timeout": _MIGRATION_COMMAND_TIMEOUT_SECONDS,
+            },
+        )
+        try:
+            async with engine.connect() as conn:
+                yield conn
+        finally:
+            await engine.dispose()
+
 
 async def open_database(url: str) -> Database:
     """Connect to ``url``, wait until it answers and migrate it to the newest schema.
@@ -142,20 +208,22 @@ async def open_database(url: str) -> Database:
     return database
 
 
-def migration_options(connection: Connection) -> dict[str, Any]:
+def migration_options() -> dict[str, Any]:
     """How Alembic sees AUG's schema — shared by ``env.py`` and the schema tests.
 
     Every table in the database is AUG's except ``FOREIGN_TABLES``, which Alembic
     never sees: a table dropped from ``schema.py`` shows up as a removal. Server
     defaults are compared on every dialect (see ``_compare_server_default`` for the
-    one SQLite quirk). Generated migrations keep ``postgres_only`` and SQL function
-    defaults portable (see ``_render_item``).
+    one SQLite quirk). Generated migrations stay portable: column changes are written
+    as batch operations, which SQLite runs by copying the table and PostgreSQL as plain
+    ALTERs, and ``postgres_only`` and SQL function defaults keep their declared form
+    (see ``_render_item``).
     """
     return {
         "target_metadata": metadata,
         "include_name": _is_owned,
         "compare_server_default": _compare_server_default,
-        "render_as_batch": connection.dialect.name == "sqlite",
+        "render_as_batch": True,
         "render_item": _render_item,
     }
 
@@ -185,9 +253,27 @@ def get_database() -> Database:
     return _database
 
 
-def _async_url(url: str) -> str:
-    """``postgresql://`` / ``postgres://`` → ``postgresql+asyncpg://``; others unchanged."""
-    return re.sub(r"^postgres(ql)?://", "postgresql+asyncpg://", url)
+def _engine_url_and_connect_args(url: str) -> tuple[URL, dict[str, Any]]:
+    """The engine's URL and the arguments it passes to every new connection.
+
+    ``postgresql://`` / ``postgres://`` become ``postgresql+asyncpg://``. Its libpq
+    query options (``sslmode``, ``sslrootcert``, ``sslcert``, …) move into a DSN of
+    their own, given to ``asyncpg.connect(dsn=...)`` next to the host, user and
+    database SQLAlchemy passes as keywords, so asyncpg parses them exactly as it did
+    when AUG handed it the whole URL — same TLS modes, same certificate checks.
+    """
+    parsed = make_url(re.sub(r"^postgres(ql)?://", "postgresql+asyncpg://", url))
+    if parsed.drivername != "postgresql+asyncpg":
+        return parsed, {}
+    libpq = {
+        key: value
+        for key, value in parsed.query.items()
+        if key not in _ASYNCPG_KEYWORDS and key not in _SQLALCHEMY_ASYNCPG_OPTIONS
+    }
+    connect_args: dict[str, Any] = {"command_timeout": _COMMAND_TIMEOUT_SECONDS}
+    if libpq:
+        connect_args["dsn"] = f"postgresql://?{urlencode(libpq, doseq=True)}"
+    return parsed.difference_update_query(libpq), connect_args
 
 
 def _upgrade_to_head(connection: Connection) -> None:

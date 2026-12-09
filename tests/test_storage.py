@@ -1,16 +1,21 @@
 """aug.storage on SQLite: migrations build schema.metadata exactly, and only it."""
 
+import ssl as ssl_module
 from collections.abc import AsyncIterator
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
+import certifi
 import pytest
 from alembic import command
+from asyncpg import connect_utils
 from fastapi import FastAPI
-from sqlalchemy import Connection, inspect, text
+from sqlalchemy import Connection, inspect, text, true
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.schema import CreateTable, DefaultClause
 
@@ -24,6 +29,7 @@ from tests.fixtures.storage import (
     index_predicates,
     schema_differences,
     use_temp_migrations,
+    with_index_predicate,
     with_widgets,
     without,
 )
@@ -175,6 +181,16 @@ async def test_full_index_in_place_of_partial_is_reported(database: Database) ->
         ]
 
 
+async def test_changed_index_predicate_is_reported(database: Database) -> None:
+    await database.migrate()
+    target = with_index_predicate("reminders_pending_idx", reminders.c.fired == true())
+
+    async with database.connect() as conn:
+        assert await conn.run_sync(schema_differences, target) == [
+            ("index_predicate", "reminders_pending_idx", "fired = 0", "fired = 1")
+        ]
+
+
 async def test_tables_aug_does_not_own_are_left_alone(database: Database) -> None:
     async with database.begin() as conn:
         await conn.execute(text("CREATE TABLE checkpoints (thread_id TEXT PRIMARY KEY)"))
@@ -292,9 +308,8 @@ async def test_wait_until_ready_gives_up(tmp_path: Path) -> None:
         await db.dispose()
 
 
-async def test_generated_migrations_keep_defaults_portable(database: Database) -> None:
-    async with database.connect() as conn:
-        render = await conn.run_sync(lambda c: migration_options(c)["render_item"])
+def test_generated_migrations_keep_defaults_portable() -> None:
+    render = migration_options()["render_item"]
     context = SimpleNamespace(imports=set())
     uuid_default = scheduled_tasks.c.id.server_default
     now_default = scheduled_tasks.c.created_at.server_default
@@ -308,7 +323,57 @@ async def test_generated_migrations_keep_defaults_portable(database: Database) -
 
 def test_plain_postgres_url_uses_asyncpg() -> None:
     db = Database("postgresql://u:p@localhost:5432/aug")
-    assert db.url == "postgresql+asyncpg://u:p@localhost:5432/aug"
+    assert (
+        db.url.render_as_string(hide_password=False)
+        == "postgresql+asyncpg://u:p@localhost:5432/aug"
+    )
+
+
+async def test_url_without_sslmode_connects_as_asyncpg_would() -> None:
+    url = "postgresql://u:p@db.example:5432/aug"
+
+    kwargs = await _asyncpg_connect_kwargs(url)
+
+    assert kwargs == {
+        "host": "db.example",
+        "port": 5432,
+        "user": "u",
+        "password": "p",
+        "database": "aug",
+        "command_timeout": 30.0,
+    }
+    assert _ssl_as_asyncpg_sees_it(kwargs) == _ssl_as_asyncpg_sees_it({"dsn": url})
+
+
+async def test_sslmode_require_reaches_asyncpg_as_a_dsn_option() -> None:
+    url = "postgresql://u:p@db.example:5432/aug?sslmode=require"
+
+    kwargs = await _asyncpg_connect_kwargs(url)
+
+    assert kwargs["dsn"] == "postgresql://?sslmode=require"
+    assert "sslmode" not in kwargs
+    ssl = _ssl_as_asyncpg_sees_it(kwargs)
+    assert ssl == _ssl_as_asyncpg_sees_it({"dsn": url})
+    # require: encrypted, certificate not verified (libpq's meaning, as before)
+    assert ssl == ("require", False, ssl_module.CERT_NONE)
+
+
+async def test_sslmode_verify_full_keeps_certificate_checks() -> None:
+    root = certifi.where()
+    url = (
+        f"postgres://u:p@db.example/aug?sslmode=verify-full&sslrootcert={root}&application_name=aug"
+    )
+
+    kwargs = await _asyncpg_connect_kwargs(url)
+
+    assert parse_qs(urlparse(kwargs["dsn"]).query) == {
+        "sslmode": ["verify-full"],
+        "sslrootcert": [root],
+        "application_name": ["aug"],
+    }
+    ssl = _ssl_as_asyncpg_sees_it(kwargs)
+    assert ssl == _ssl_as_asyncpg_sees_it({"dsn": url})
+    assert ssl == ("verify_full", True, ssl_module.CERT_REQUIRED)
 
 
 def test_get_database_before_startup_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -332,3 +397,44 @@ def _lifespan_patches(open_database: AsyncMock) -> ExitStack:
 
 def _table_names(conn: Connection) -> list[str]:
     return inspect(conn).get_table_names()
+
+
+async def _asyncpg_connect_kwargs(url: str) -> dict[str, Any]:
+    """The keyword arguments ``Database(url)``'s engine hands ``asyncpg.connect``."""
+    connect = AsyncMock(side_effect=ConnectionRefusedError("no server in this test"))
+    db = Database(url)
+    try:
+        with patch("asyncpg.connect", connect), pytest.raises(ConnectionRefusedError):
+            async with db.connect():
+                pass
+    finally:
+        await db.dispose()
+    connect.assert_awaited_once()
+    return dict(connect.await_args.kwargs)
+
+
+def _ssl_as_asyncpg_sees_it(kwargs: dict[str, Any]) -> tuple[str, bool, ssl_module.VerifyMode]:
+    """asyncpg's own reading of these connect arguments: (sslmode, check_hostname,
+    verify_mode) of the TLS context it would use."""
+    arguments: dict[str, Any] = dict.fromkeys(
+        [
+            "dsn",
+            "host",
+            "port",
+            "user",
+            "password",
+            "passfile",
+            "database",
+            "ssl",
+            "service",
+            "servicefile",
+            "direct_tls",
+            "server_settings",
+            "target_session_attrs",
+            "krbsrvname",
+            "gsslib",
+        ]
+    )
+    arguments.update({k: v for k, v in kwargs.items() if k in arguments})
+    _, params = connect_utils._parse_connect_dsn_and_args(**arguments)
+    return params.sslmode.name, params.ssl.check_hostname, params.ssl.verify_mode

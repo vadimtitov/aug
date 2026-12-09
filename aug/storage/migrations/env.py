@@ -17,6 +17,6 @@ if connection is None or context.is_offline_mode():
         "not the alembic command line"
     )
 
-context.configure(connection=connection, **migration_options(connection))
+context.configure(connection=connection, **migration_options())
 with context.begin_transaction():
     context.run_migrations()
