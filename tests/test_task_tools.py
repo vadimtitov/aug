@@ -12,6 +12,7 @@ Behaviors under test:
   - delete_task: task not found → returns not-found message
 """
 
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
@@ -186,6 +187,57 @@ async def test_task_tools_report_a_database_failure_as_the_drivers_message(store
     ]
     for result in results:
         assert_no_sql_leak(result)
+
+
+_NOT_JSON = "Object of type datetime is not JSON serializable"
+
+
+def _aug_log(caplog: pytest.LogCaptureFixture) -> str:
+    """What AUG's own loggers wrote (the drivers' DEBUG traces are not AUG's)."""
+    return "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("aug."))
+
+
+async def test_create_task_with_a_non_json_schedule_param_reports_the_original_error(
+    store: Database, caplog: pytest.LogCaptureFixture
+):
+    """A value the JSON column cannot hold fails before the database: the agent and
+    the log get json's own message (as before SQLAlchemy), not the INSERT with its
+    parameters, and no row is written."""
+    result = await create_task.ainvoke(
+        {
+            "name": "bad",
+            "schedule_type": "date",
+            "schedule_params": {"run_date": datetime(2027, 1, 1, tzinfo=UTC)},
+            "message": "secret task message",
+        },
+        config=_DM_CONFIG,
+    )
+
+    assert result == f"Failed to create task: {_NOT_JSON}"
+    assert _NOT_JSON in _aug_log(caplog)
+    for text in (result, _aug_log(caplog)):
+        assert_no_sql_leak(text)
+        assert "secret task message" not in text
+    assert await tasks.list_all() == []
+
+
+async def test_update_task_with_a_non_json_schedule_param_reports_the_original_error(
+    store: Database, caplog: pytest.LogCaptureFixture
+):
+    await _stored("t", message="secret task message")
+    before = await tasks.get_by_name("t")
+
+    result = await update_task.ainvoke(
+        {"name": "t", "schedule_params": {"run_date": datetime(2027, 1, 1, tzinfo=UTC)}},
+        config=_DM_CONFIG,
+    )
+
+    assert result == f"Failed to update task 't': {_NOT_JSON}"
+    assert _NOT_JSON in _aug_log(caplog)
+    for text in (result, _aug_log(caplog)):
+        assert_no_sql_leak(text)
+        assert "UPDATE " not in text and "secret task message" not in text
+    assert await tasks.get_by_name("t") == before
 
 
 # ── list_tasks ────────────────────────────────────────────────────────────────

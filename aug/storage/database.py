@@ -22,7 +22,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import URL, Column, Connection, make_url, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -193,13 +193,26 @@ class Database:
         between concurrent tasks. ``async with db.session() as session: ...``
 
         Rows stay readable after commit (``expire_on_commit=False``). A database error
-        inside the block (or in closing the session) leaves it as StorageError.
+        inside the block (or in closing the session) leaves it as StorageError. A
+        statement that fails before it reaches the database (a value its column cannot
+        take, e.g. a ``datetime`` in a JSON column) raises the original error itself
+        (``TypeError: Object of type datetime is not JSON serializable``), as the
+        code before SQLAlchemy did — never SQLAlchemy's wrapper, whose text carries
+        the statement and its parameters.
         """
         try:
             async with self._sessions() as session:
                 yield session
         except DBAPIError as exc:
             raise StorageError(_driver_message(exc)) from exc
+        except StatementError as exc:
+            # Not StorageError: nothing failed in the database, and callers (and the
+            # agent) saw this exception's own type and text before SQLAlchemy. Raised
+            # from None so a logged traceback does not chain the wrapper (SQL and
+            # parameters) back in.
+            if isinstance(exc.orig, Exception):
+                raise exc.orig from None
+            raise StorageError(str(exc.args[0]) if exc.args else type(exc).__name__) from None
 
     async def dispose(self, drain_seconds: float = _DRAIN_TIMEOUT_SECONDS) -> None:
         """Close every connection. Borrowed connections are waited for first, up to
