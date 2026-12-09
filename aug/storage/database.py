@@ -9,8 +9,7 @@ import asyncio
 import inspect
 import logging
 import re
-from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -67,6 +66,11 @@ _MIGRATION_STATEMENT_TIMEOUT_MS = 300_000
 # The migration connection's client-side limit: past the server's statement timeout,
 # so the server's error (and its rollback) arrives first.
 _MIGRATION_COMMAND_TIMEOUT_SECONDS = _MIGRATION_STATEMENT_TIMEOUT_MS / 1000 + 30
+# The whole PostgreSQL migration, however many statements it runs: past this it is
+# cancelled and rolled back. Closing its connection afterwards (the rollback, which
+# also frees the advisory lock) gets its own short limit, then the connection is dropped.
+_MIGRATION_DEADLINE_SECONDS = 600.0
+_MIGRATION_CLEANUP_SECONDS = 10.0
 
 # PostgreSQL advisory lock that serialises migrations between AUG processes booting
 # at once against one database ("AUGMIGRT" as 8 ASCII bytes).
@@ -122,22 +126,17 @@ class Database:
         every one of them back and raises MigrationError. That transaction first takes
         an advisory lock, so AUG processes booting at once migrate one after the other,
         and it gives up (rolls back, MigrationError) when a lock wait or a statement
-        runs past its timeout.
+        runs past its timeout, or the whole migration past its deadline.
         """
         try:
-            async with self._migration_connection() as conn:
-                if conn.dialect.name == "postgresql":
-                    await conn.exec_driver_sql(
-                        f"SET LOCAL lock_timeout = {_MIGRATION_LOCK_TIMEOUT_MS}"
-                    )
-                    await conn.exec_driver_sql(
-                        f"SET LOCAL statement_timeout = {_MIGRATION_STATEMENT_TIMEOUT_MS}"
-                    )
-                    await conn.exec_driver_sql(
-                        f"SELECT pg_advisory_xact_lock({_MIGRATION_LOCK_KEY})"
-                    )
-                await conn.run_sync(_upgrade_to_head)
-                await conn.commit()
+            if self.engine.dialect.name == "postgresql":
+                await self._migrate_postgres()
+            else:
+                async with self.engine.connect() as conn:
+                    await conn.run_sync(_upgrade_to_head)
+                    await conn.commit()
+        except MigrationError:
+            raise
         except Exception as exc:
             raise MigrationError(f"Database migration failed: {exc}") from exc
         logger.info("Database schema at %s", _head_revision())
@@ -169,15 +168,10 @@ class Database:
     async def dispose(self) -> None:
         await self.engine.dispose()
 
-    @asynccontextmanager
-    async def _migration_connection(self) -> AsyncIterator[AsyncConnection]:
-        """A connection for migrating. On PostgreSQL a separate one, whose client-side
-        timeout outlasts the migration's statement timeout (the pool's 30 s would cut a
-        long migration short)."""
-        if self.engine.dialect.name != "postgresql":
-            async with self.engine.connect() as conn:
-                yield conn
-            return
+    async def _migrate_postgres(self) -> None:
+        """Migrate on a connection of its own, whose client-side timeout outlasts the
+        statement timeout (the pool's 30 s would cut a long migration short), within
+        ``_MIGRATION_DEADLINE_SECONDS``."""
         engine = create_async_engine(
             self.url,
             poolclass=NullPool,
@@ -186,10 +180,27 @@ class Database:
                 "command_timeout": _MIGRATION_COMMAND_TIMEOUT_SECONDS,
             },
         )
+        conn: AsyncConnection | None = None
         try:
-            async with engine.connect() as conn:
-                yield conn
+            async with asyncio.timeout(_MIGRATION_DEADLINE_SECONDS) as deadline:
+                conn = await engine.connect()
+                await conn.exec_driver_sql(f"SET LOCAL lock_timeout = {_MIGRATION_LOCK_TIMEOUT_MS}")
+                await conn.exec_driver_sql(
+                    f"SET LOCAL statement_timeout = {_MIGRATION_STATEMENT_TIMEOUT_MS}"
+                )
+                await conn.exec_driver_sql(f"SELECT pg_advisory_xact_lock({_MIGRATION_LOCK_KEY})")
+                await conn.run_sync(_upgrade_to_head)
+                await conn.commit()
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise MigrationError(
+                f"Database migration did not finish within {_MIGRATION_DEADLINE_SECONDS:.0f}s"
+                " and was rolled back"
+            ) from exc
         finally:
+            if conn is not None:
+                await _close_within(conn, _MIGRATION_CLEANUP_SECONDS)
             await engine.dispose()
 
 
@@ -274,6 +285,17 @@ def _engine_url_and_connect_args(url: str) -> tuple[URL, dict[str, Any]]:
     if libpq:
         connect_args["dsn"] = f"postgresql://?{urlencode(libpq, doseq=True)}"
     return parsed.difference_update_query(libpq), connect_args
+
+
+async def _close_within(conn: AsyncConnection, seconds: float) -> None:
+    """Close ``conn``, rolling back what it left open; past ``seconds``, or if closing
+    fails, drop the connection instead (the server rolls back when it notices)."""
+    try:
+        async with asyncio.timeout(seconds):
+            await conn.close()
+    except Exception:
+        logger.warning("Closing the migration connection failed — dropping it", exc_info=True)
+        await conn.invalidate()
 
 
 def _upgrade_to_head(connection: Connection) -> None:

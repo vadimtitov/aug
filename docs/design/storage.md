@@ -77,15 +77,13 @@ Each step that moves data ships its import as a data migration in the same PR.
 - Upgrading an install: **back up** the database (and `data/`) → **migrate** (start the
   new version; it migrates at boot) → **verify** (`/health`, the logs' "Database schema
   at …" line, a quick look at the moved data).
-- Rolling back: an additive migration (new tables, nullable or defaulted columns,
-  indexes) needs no restore — deploy the previous image, which still works on the
-  newer schema. A1 is additive: the image before it ignores `alembic_version` and
-  re-runs its own `CREATE … IF NOT EXISTS`, so rolling back A1 is just the previous
-  image, with every write since kept.
-- Restoring the backup is for an incompatible migration (dropped or renamed columns,
-  moved data) only: stop AUG first so nothing writes, restore, then start the previous
-  image — and say which backup is the recovery point, since everything written after
-  it is lost.
+- Rolling back A1: deploy the previous image. A1 is additive and the image before it
+  ignores `alembic_version` (it re-runs its own `CREATE … IF NOT EXISTS`), so every
+  write since is kept. This holds for A1 only.
+- Rolling back from `0002` on: the older image does not know the newer revision and
+  refuses to boot, even on a compatible schema. Restore the backup taken before the
+  upgrade: stop AUG so nothing writes, restore, start the previous image — and say
+  which backup is the recovery point, since everything written after it is lost.
 - Downgrades exist for development (`0002` onwards). The baseline `0001` has none: it
   adopted tables that installs already had, so its `downgrade()` refuses rather than
   drop them — to start over, drop the database.

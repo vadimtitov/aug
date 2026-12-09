@@ -303,6 +303,42 @@ async def test_migration_gives_up_on_a_held_lock(
         await conn.close()
 
 
+async def test_migration_past_its_deadline_is_rolled_back(
+    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = use_temp_migrations(tmp_path, monkeypatch)
+    db = await open_database(database_url)
+    await db.dispose()
+    (versions / "0002_slow.py").write_text(_SLOW_MIGRATION)
+    monkeypatch.setattr(database_module, "_MIGRATION_DEADLINE_SECONDS", 1.0)
+
+    started = time.monotonic()
+    with pytest.raises(MigrationError, match="did not finish within 1s"):
+        await open_database(database_url)
+    assert time.monotonic() - started < 10
+
+    conn = await asyncpg.connect(_dsn(database_url))
+    try:
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        columns = await conn.fetch(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'threads'"
+        )
+        assert "note" not in {row["column_name"] for row in columns}
+        # The advisory lock is free at once: another boot could migrate now.
+        assert await conn.fetchval(
+            f"SELECT pg_try_advisory_lock({database_module._MIGRATION_LOCK_KEY})"
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%'"
+                " AND pid <> pg_backend_pid()"
+            )
+            == 0
+        )
+    finally:
+        await conn.close()
+
+
 async def test_concurrent_boots_migrate_one_after_the_other(database_url: str) -> None:
     conn = await asyncpg.connect(_dsn(database_url))
     try:
@@ -447,6 +483,27 @@ depends_on = None
 
 def upgrade() -> None:
     op.add_column("threads", sa.Column("note", sa.Text(), nullable=True))
+
+
+def downgrade() -> None:
+    op.drop_column("threads", "note")
+"""
+
+
+# Changes the schema, then runs far past any deadline a test sets.
+_SLOW_MIGRATION = """
+import sqlalchemy as sa
+from alembic import op
+
+revision = "0002"
+down_revision = "0001"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.add_column("threads", sa.Column("note", sa.Text(), nullable=True))
+    op.execute("SELECT pg_sleep(60)")
 
 
 def downgrade() -> None:

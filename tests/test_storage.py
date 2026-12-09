@@ -191,6 +191,33 @@ async def test_changed_index_predicate_is_reported(database: Database) -> None:
         ]
 
 
+@pytest.mark.parametrize(
+    ("in_database", "declared", "reported"),
+    [
+        ("message = 'A'", "a", True),
+        ("message = 'a b'", "a  b", True),
+        ("(MESSAGE   =  'a b')", "a b", False),
+    ],
+)
+async def test_predicate_literals_are_compared_exactly(
+    database: Database, in_database: str, declared: str, reported: bool
+) -> None:
+    await database.migrate()
+    async with database.begin() as conn:
+        await conn.execute(text("DROP INDEX reminders_pending_idx"))
+        await conn.execute(
+            text(
+                f"CREATE INDEX reminders_pending_idx ON reminders (trigger_at) WHERE {in_database}"
+            )
+        )
+    target = with_index_predicate("reminders_pending_idx", reminders.c.message == declared)
+
+    async with database.connect() as conn:
+        differences = await conn.run_sync(schema_differences, target)
+
+    assert bool(differences) is reported
+
+
 async def test_tables_aug_does_not_own_are_left_alone(database: Database) -> None:
     async with database.begin() as conn:
         await conn.execute(text("CREATE TABLE checkpoints (thread_id TEXT PRIMARY KEY)"))

@@ -1,5 +1,6 @@
 """Helpers the aug.storage tests share across SQLite and PostgreSQL."""
 
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,9 @@ from aug.storage.schema import metadata
 # reminders_pending_idx's WHERE clause as each database reflects it, normalised by
 # _normalise().
 PENDING_IDX_PREDICATE = {"sqlite": "fired = 0", "postgresql": "fired = false"}
+
+# A quoted string literal or identifier, doubled quotes included.
+_QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
 
 
 def schema_differences(conn: Connection, target: MetaData = metadata) -> list[Any]:
@@ -131,10 +135,15 @@ def _predicate_differences(conn: Connection, target: MetaData) -> list[Any]:
 
 def _normalise(predicate: object) -> str | None:
     """A WHERE clause as text, without the outer parentheses and spacing PostgreSQL
-    adds when it reflects one."""
+    adds when it reflects one. Keyword case and whitespace are normalised outside
+    quotes only: ``'A'`` and ``'a'``, or ``"Kind"`` and ``"kind"``, stay different."""
     if predicate is None:
         return None
-    text = " ".join(str(predicate).split()).lower()
+    # split() with one capturing group alternates: unquoted, quoted, unquoted, …
+    parts = _QUOTED.split(str(predicate))
+    text = "".join(
+        part if index % 2 else re.sub(r"\s+", " ", part).lower() for index, part in enumerate(parts)
+    ).strip()
     while _wrapped_in_parentheses(text):
         text = text[1:-1].strip()
     return text
