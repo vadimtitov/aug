@@ -360,7 +360,7 @@ class MCPManager:
 # ---------------------------------------------------------------------------
 # Module-level singleton — tools/mcp.py reads health / triggers restarts
 # without needing app.state plumbed through every tool call, same pattern as
-# aug/utils/db.py's get_pool()/set_pool().
+# aug/storage's get_database()/set_database().
 # ---------------------------------------------------------------------------
 
 _manager: MCPManager | None = None

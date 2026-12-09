@@ -279,9 +279,9 @@ async def test_lifespan_disposes_database_when_later_startup_fails() -> None:
 
     with (
         _lifespan_patches(open_database=AsyncMock(return_value=database)),
-        patch("aug.app.create_pool", new=AsyncMock(side_effect=OSError("pool down"))),
+        patch("aug.app._checkpointer_context", side_effect=OSError("checkpointer down")),
     ):
-        with pytest.raises(OSError, match="pool down"):
+        with pytest.raises(OSError, match="checkpointer down"):
             async with lifespan(FastAPI()):
                 pass
 
@@ -289,17 +289,17 @@ async def test_lifespan_disposes_database_when_later_startup_fails() -> None:
 
 
 async def test_lifespan_stops_before_anything_else_when_migration_fails() -> None:
-    create_pool = AsyncMock()
+    checkpointer = MagicMock()
 
     with (
         _lifespan_patches(open_database=AsyncMock(side_effect=MigrationError("boom"))),
-        patch("aug.app.create_pool", new=create_pool),
+        patch("aug.app._checkpointer_context", new=checkpointer),
     ):
         with pytest.raises(MigrationError):
             async with lifespan(FastAPI()):
                 pass
 
-    create_pool.assert_not_awaited()
+    checkpointer.assert_not_called()
 
 
 async def test_generated_migration_applies_on_sqlite(
@@ -368,8 +368,19 @@ async def test_url_without_sslmode_connects_as_asyncpg_would() -> None:
         "password": "p",
         "database": "aug",
         "command_timeout": 30.0,
+        "server_settings": {"application_name": "aug"},
     }
     assert _ssl_as_asyncpg_sees_it(kwargs) == _ssl_as_asyncpg_sees_it({"dsn": url})
+
+
+async def test_postgres_engine_keeps_the_old_pools_capacity() -> None:
+    """At most 15 connections, as the asyncpg pool it replaced (max_size=15)."""
+    db = Database("postgresql://u:p@db.example:5432/aug")
+    try:
+        assert db.engine.pool.size() == 15  # type: ignore[attr-defined]
+        assert db.engine.pool._max_overflow == 0  # type: ignore[attr-defined]
+    finally:
+        await db.dispose()
 
 
 async def test_sslmode_require_reaches_asyncpg_as_a_dsn_option() -> None:

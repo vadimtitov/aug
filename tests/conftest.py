@@ -1,7 +1,10 @@
 """Test configuration — set required env vars before any aug module is imported."""
 
+import asyncio
 import os
 import shlex
+import shutil
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,8 @@ os.environ.setdefault("OAUTH_ENCRYPTION_KEY", "A" * 43 + "=")  # 32 zero-ish byt
 
 # aug imports only after the env vars above are set.
 from aug.core.harness import Address, ToolContext, TurnContext
+from aug.storage import Database
+from aug.storage import database as database_module
 from aug.utils.storage import file_store
 
 
@@ -25,6 +30,34 @@ from aug.utils.storage import file_store
 def _workspace_files(tmp_path, monkeypatch):
     """Every test stores its files in its own tmp dir, never under /app/data."""
     monkeypatch.setattr(file_store, "root", tmp_path / "files")
+
+
+@pytest.fixture(scope="session")
+def _migrated_sqlite(tmp_path_factory) -> Path:
+    """A SQLite database at the newest migration, built once; each test gets a copy."""
+    path = tmp_path_factory.mktemp("storage") / "template.db"
+
+    async def migrate() -> None:
+        database = Database(f"sqlite+aiosqlite:///{path}")
+        try:
+            await database.migrate()
+        finally:
+            await database.dispose()
+
+    asyncio.run(migrate())
+    return path
+
+
+@pytest.fixture
+async def db(_migrated_sqlite, tmp_path, monkeypatch) -> AsyncIterator[Database]:
+    """The process's database for this test: a fresh SQLite file at the newest
+    migration, reachable through get_database(); disposed afterwards."""
+    path = tmp_path / "aug.db"
+    shutil.copyfile(_migrated_sqlite, path)
+    database = Database(f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(database_module, "_database", database)
+    yield database
+    await database.dispose()
 
 
 @pytest.fixture

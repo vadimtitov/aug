@@ -44,21 +44,17 @@ async def _async_ctx(value):
 
 
 @pytest.fixture()
-def client():
-    mock_pool = MagicMock()
-    mock_pool.close = AsyncMock()
+def client(db):
     mock_checkpointer = MagicMock()
 
     with (
-        patch("aug.app.create_pool", new=AsyncMock(return_value=mock_pool)),
-        patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
+        patch("aug.app.open_database", new=AsyncMock(return_value=db)),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(mock_checkpointer)),
         patch("aug.app.init_workspace"),
         patch("aug.app.job_runner", new=MagicMock(start=AsyncMock(), stop=AsyncMock())),
         patch("aug.app.start_scheduler", new=AsyncMock(return_value=MagicMock())),
         patch("aug.app.stop_scheduler", new=AsyncMock()),
         patch("aug.app.set_app"),
-        patch("aug.app.set_pool"),
         patch("aug.app.serve_gateway", new=AsyncMock()),
         patch.object(TelegramInterface, "start_polling", new=AsyncMock()),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),

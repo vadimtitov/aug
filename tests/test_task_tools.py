@@ -1,4 +1,5 @@
-"""Tests for aug.core.tools.tasks — agent-facing task management tools.
+"""Tests for aug.core.tools.tasks — agent-facing task management tools, on a real
+(SQLite) database.
 
 Behaviors under test:
   - create_task: DM thread_id → stores "default:{chat_id}"; topic thread_id → stores as-is
@@ -11,10 +12,12 @@ Behaviors under test:
   - delete_task: task not found → returns not-found message
 """
 
-from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
+
+from aug.core.tools.tasks import create_task, delete_task, list_tasks, update_task
+from aug.storage import Database, tasks
 
 _DM_CONFIG = {
     "configurable": {
@@ -33,218 +36,204 @@ _TOPIC_CONFIG = {
 }
 
 _CRON_PARAMS = {"hour": 10, "minute": 0}
-_NOW = datetime(2026, 5, 17, 10, 0, tzinfo=UTC)
 
 
-def _task_row(**overrides):
-    row = {
-        "id": "uuid-1",
-        "name": "morning-news",
+@pytest.fixture(autouse=True)
+def _no_scheduler():
+    """create_task registers the job with APScheduler; there is none in these tests."""
+    with patch("aug.core.tools.tasks.add_task_job"), patch("aug.core.tools.tasks.cancel_job"):
+        yield
+
+
+async def _stored(name: str = "morning-news", **overrides) -> str:
+    fields = {
+        "name": name,
         "interface": "telegram",
         "thread_id": "default:123456",
         "message": "search for news",
         "schedule_type": "cron",
         "schedule_params": _CRON_PARAMS,
-        "enabled": True,
-        "push_type": "agent",
-        "fired_at": None,
-        "created_at": _NOW,
     }
-    row.update(overrides)
-    return row
-
-
-_UNSET = object()
-
-
-def _make_conn(fetchval=_UNSET, fetchrow=_UNSET, fetch=_UNSET):
-    conn = AsyncMock()
-    if fetchval is not _UNSET:
-        conn.fetchval = AsyncMock(return_value=fetchval)
-    if fetchrow is not _UNSET:
-        conn.fetchrow = AsyncMock(return_value=fetchrow)
-    if fetch is not _UNSET:
-        conn.fetch = AsyncMock(return_value=fetch)
-    return conn
-
-
-def _make_pool(conn):
-    """Return a mock asyncpg pool whose acquire() context manager yields conn."""
-    pool = MagicMock()
-    cm = AsyncMock()
-    cm.__aenter__ = AsyncMock(return_value=conn)
-    cm.__aexit__ = AsyncMock(return_value=None)
-    pool.acquire.return_value = cm
-    return pool
+    fields.update(overrides)
+    return await tasks.create(**fields)
 
 
 # ── create_task ───────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_create_task_dm_thread_stores_default_with_chat_id():
+async def test_create_task_dm_thread_stores_default_with_chat_id(db: Database):
     """A task created from a DM thread stores 'default:{chat_id}' as thread_id."""
-    from aug.core.tools.tasks import create_task
-
-    conn = _make_conn(fetchval="uuid-abc")
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await create_task.ainvoke(
-            {
-                "name": "morning-news",
-                "schedule_type": "cron",
-                "schedule_params": _CRON_PARAMS,
-                "message": "search for news",
-            },
-            config=_DM_CONFIG,
-        )
+    result = await create_task.ainvoke(
+        {
+            "name": "morning-news",
+            "schedule_type": "cron",
+            "schedule_params": _CRON_PARAMS,
+            "message": "search for news",
+        },
+        config=_DM_CONFIG,
+    )
 
     assert "morning-news" in result
-    call_args = conn.fetchval.call_args
-    assert "default:123456" in call_args.args
+    task = await tasks.get_by_name("morning-news")
+    assert task is not None
+    assert task.thread_id == "default:123456"
+    assert task.interface == "telegram"
+    assert task.schedule_params == _CRON_PARAMS
+    assert task.push_type == "agent"
+    assert f"id: {task.id[:8]}…" in result
 
 
-@pytest.mark.asyncio
-async def test_create_task_topic_thread_stores_specific_id():
+async def test_create_task_topic_thread_stores_specific_id(db: Database):
     """A task created from a topic thread stores the exact thread_id."""
-    from aug.core.tools.tasks import create_task
+    await create_task.ainvoke(
+        {
+            "name": "topic-task",
+            "schedule_type": "cron",
+            "schedule_params": _CRON_PARAMS,
+            "message": "do something",
+        },
+        config=_TOPIC_CONFIG,
+    )
 
-    conn = _make_conn(fetchval="uuid-abc")
+    task = await tasks.get_by_name("topic-task")
+    assert task is not None and task.thread_id == "tg-123456-topic-99"
 
-    with patch("aug.utils.db._pool", _make_pool(conn)):
+
+async def test_create_task_registers_the_job_with_the_new_id(db: Database):
+    with patch("aug.core.tools.tasks.add_task_job") as add_task_job:
         await create_task.ainvoke(
             {
-                "name": "topic-task",
-                "schedule_type": "cron",
-                "schedule_params": _CRON_PARAMS,
-                "message": "do something",
-            },
-            config=_TOPIC_CONFIG,
-        )
-
-    call_args = conn.fetchval.call_args
-    assert "tg-123456-topic-99" in call_args.args
-
-
-@pytest.mark.asyncio
-async def test_create_task_db_error_returns_error_string():
-    """A database error should return an explicit failure message."""
-    from aug.core.tools.tasks import create_task
-
-    with patch("aug.core.tools.tasks.get_pool", side_effect=RuntimeError("pool not ready")):
-        result = await create_task.ainvoke(
-            {
-                "name": "broken-task",
-                "schedule_type": "cron",
-                "schedule_params": _CRON_PARAMS,
-                "message": "will fail",
+                "name": "t",
+                "schedule_type": "interval",
+                "schedule_params": {"minutes": 30},
+                "message": "m",
             },
             config=_DM_CONFIG,
         )
 
+    task = await tasks.get_by_name("t")
+    assert task is not None
+    assert add_task_job.call_args.args[0] == task.id
+
+
+async def test_create_task_db_error_returns_error_string(monkeypatch):
+    """A database error should return an explicit failure message."""
+    monkeypatch.setattr("aug.storage.database._database", None)  # not opened
+
+    result = await create_task.ainvoke(
+        {
+            "name": "broken-task",
+            "schedule_type": "cron",
+            "schedule_params": _CRON_PARAMS,
+            "message": "will fail",
+        },
+        config=_DM_CONFIG,
+    )
+
     assert "failed" in result.lower()
+
+
+async def test_create_task_with_a_taken_name_fails_and_says_so(db: Database):
+    await _stored("dup")
+
+    result = await create_task.ainvoke(
+        {
+            "name": "dup",
+            "schedule_type": "cron",
+            "schedule_params": _CRON_PARAMS,
+            "message": "again",
+        },
+        config=_DM_CONFIG,
+    )
+
+    assert result == "Failed to create task: A task named 'dup' already exists."
+    assert len(await tasks.list_all()) == 1
 
 
 # ── list_tasks ────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_list_tasks_empty_returns_informative_message():
-    from aug.core.tools.tasks import list_tasks
+async def test_list_tasks_empty_returns_informative_message(db: Database):
+    result = await list_tasks.ainvoke({}, config=_DM_CONFIG)
 
-    conn = _make_conn(fetch=[])
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await list_tasks.ainvoke({}, config=_DM_CONFIG)
-
-    assert "no" in result.lower()
+    assert result == "No scheduled tasks."
 
 
-@pytest.mark.asyncio
-async def test_list_tasks_returns_task_names():
-    from aug.core.tools.tasks import list_tasks
+async def test_list_tasks_returns_task_names(db: Database):
+    await _stored("morning-news")
+    await _stored("evening-check")
+    once = await _stored("once", schedule_type="date", schedule_params={"run_date": "x"})
+    await tasks.mark_fired(once)
 
-    conn = _make_conn(fetch=[_task_row(), _task_row(id="uuid-2", name="evening-check")])
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await list_tasks.ainvoke({}, config=_DM_CONFIG)
+    result = await list_tasks.ainvoke({}, config=_DM_CONFIG)
 
     assert "morning-news" in result
     assert "evening-check" in result
+    assert "• once" in result and "[already fired]" in result
 
 
 # ── update_task ───────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_update_task_found_confirms_update():
-    from aug.core.tools.tasks import update_task
+async def test_update_task_found_confirms_update(db: Database):
+    await _stored("morning-news")
 
-    conn = _make_conn(fetchrow=_task_row(), fetchval="uuid-1")
+    result = await update_task.ainvoke(
+        {"name": "morning-news", "message": "fetch tech headlines", "enabled": False},
+        config=_DM_CONFIG,
+    )
 
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await update_task.ainvoke(
-            {"name": "morning-news", "message": "fetch tech headlines"},
-            config=_DM_CONFIG,
-        )
-
-    assert "updated" in result.lower() or "morning-news" in result
+    assert result == "Task 'morning-news' updated (message, enabled)."
+    task = await tasks.get_by_name("morning-news")
+    assert task is not None
+    assert task.message == "fetch tech headlines"
+    assert task.enabled is False
 
 
-@pytest.mark.asyncio
-async def test_update_task_concurrent_delete_returns_error():
+async def test_update_task_concurrent_delete_returns_error(db: Database):
     """If the task is deleted between SELECT and UPDATE, return an explicit error."""
-    from aug.core.tools.tasks import update_task
+    task_id = await _stored("morning-news")
+    get_by_name = tasks.get_by_name
 
-    # fetchrow finds the task, but fetchval (the UPDATE RETURNING) returns None
-    conn = _make_conn(fetchrow=_task_row(), fetchval=None)
+    async def found_then_deleted(name: str):
+        task = await get_by_name(name)
+        await tasks.delete(task_id)
+        return task
 
-    with patch("aug.utils.db._pool", _make_pool(conn)):
+    with patch("aug.storage.tasks.get_by_name", side_effect=found_then_deleted):
         result = await update_task.ainvoke(
             {"name": "morning-news", "message": "too late"},
             config=_DM_CONFIG,
         )
 
-    assert "could not be updated" in result.lower() or "deleted" in result.lower()
+    assert "could not be updated" in result.lower()
 
 
-@pytest.mark.asyncio
-async def test_update_task_not_found_returns_not_found_message():
-    from aug.core.tools.tasks import update_task
+async def test_update_task_not_found_returns_not_found_message(db: Database):
+    result = await update_task.ainvoke(
+        {"name": "nonexistent", "message": "something"},
+        config=_DM_CONFIG,
+    )
 
-    conn = _make_conn(fetchrow=None)
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await update_task.ainvoke(
-            {"name": "nonexistent", "message": "something"},
-            config=_DM_CONFIG,
-        )
-
-    assert "not found" in result.lower() or "nonexistent" in result.lower()
+    assert result == "Task 'nonexistent' not found."
 
 
 # ── delete_task ───────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_delete_task_found_confirms_deletion():
-    from aug.core.tools.tasks import delete_task
+async def test_delete_task_found_confirms_deletion(db: Database):
+    task_id = await _stored("morning-news")
+    await _stored("other")
 
-    conn = _make_conn(fetchrow=_task_row(), fetchval="uuid-1")
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
+    with patch("aug.core.tools.tasks.cancel_job") as cancel_job:
         result = await delete_task.ainvoke({"name": "morning-news"}, config=_DM_CONFIG)
 
-    assert "deleted" in result.lower() or "morning-news" in result
+    assert result == "Task 'morning-news' deleted."
+    assert [t.name for t in await tasks.list_all()] == ["other"]
+    cancel_job.assert_called_once_with(task_id)
 
 
-@pytest.mark.asyncio
-async def test_delete_task_not_found_returns_not_found_message():
-    from aug.core.tools.tasks import delete_task
+async def test_delete_task_not_found_returns_not_found_message(db: Database):
+    result = await delete_task.ainvoke({"name": "nonexistent"}, config=_DM_CONFIG)
 
-    conn = _make_conn(fetchrow=None)
-
-    with patch("aug.utils.db._pool", _make_pool(conn)):
-        result = await delete_task.ainvoke({"name": "nonexistent"}, config=_DM_CONFIG)
-
-    assert "not found" in result.lower() or "nonexistent" in result.lower()
+    assert result == "Task 'nonexistent' not found."

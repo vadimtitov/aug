@@ -69,7 +69,7 @@ async def test_fresh_database_upgrades_to_metadata(database_url: str) -> None:
 
         async with db.connect() as conn:
             assert await conn.run_sync(schema_differences) == []
-            # The raw-SQL inserts rely on these server defaults.
+            # Rows inserted without these columns get the server defaults.
             row = (
                 await conn.exec_driver_sql(
                     "INSERT INTO scheduled_tasks (name, interface, thread_id, message,"

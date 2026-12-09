@@ -57,6 +57,8 @@ _MAX_RETRY_DELAY_SECONDS = 10.0
 
 # How long a query may run before asyncpg gives up on it (the old asyncpg pool's value).
 _COMMAND_TIMEOUT_SECONDS = 30.0
+# PostgreSQL connections the engine keeps open at most (the old asyncpg pool's max_size).
+_POOL_SIZE = 15
 
 # PostgreSQL: how long the migration transaction waits for a lock (the boot lock below,
 # or a table another connection holds), and how long any one of its statements may run.
@@ -95,8 +97,11 @@ class Database:
 
     def __init__(self, url: str) -> None:
         self.url, self._connect_args = _engine_url_and_connect_args(url)
+        pool: dict[str, Any] = {}
+        if self.url.drivername == "postgresql+asyncpg":
+            pool = {"pool_size": _POOL_SIZE, "max_overflow": 0}
         self.engine: AsyncEngine = create_async_engine(
-            self.url, pool_pre_ping=True, connect_args=self._connect_args
+            self.url, pool_pre_ping=True, connect_args=self._connect_args, **pool
         )
         # Committed rows stay readable: nothing is reloaded lazily after a commit.
         self._sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -120,6 +125,11 @@ class Database:
                         delay = min(delay * 2, _MAX_RETRY_DELAY_SECONDS)
         except TimeoutError:
             raise RuntimeError(f"Database did not become ready within {max_wait:.0f}s") from None
+
+    async def ping(self) -> None:
+        """Run ``SELECT 1``; raises if the database does not answer."""
+        async with self.engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
 
     async def migrate(self) -> None:
         """Upgrade the schema to the newest migration.
@@ -290,7 +300,10 @@ def _engine_url_and_connect_args(url: str) -> tuple[URL, dict[str, Any]]:
         for key, value in parsed.query.items()
         if key not in _ASYNCPG_KEYWORDS and key not in _SQLALCHEMY_ASYNCPG_OPTIONS
     }
-    connect_args: dict[str, Any] = {"command_timeout": _COMMAND_TIMEOUT_SECONDS}
+    connect_args: dict[str, Any] = {
+        "command_timeout": _COMMAND_TIMEOUT_SECONDS,
+        "server_settings": {"application_name": "aug"},
+    }
     if libpq:
         connect_args["dsn"] = f"postgresql://?{urlencode(libpq, doseq=True)}"
     return parsed.difference_update_query(libpq), connect_args

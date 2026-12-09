@@ -2,7 +2,7 @@
 
 Startup sequence:
 1. Configure structured logging.
-2. Open the database, migrate it to the newest schema, open the asyncpg pool.
+2. Open the database and migrate it to the newest schema.
 3. Create LangGraph Postgres checkpointer (shared across all agents).
 4. Mount API routers.
 5. Optionally start Telegram polling bot.
@@ -55,9 +55,8 @@ from aug.core.registry import (
 )
 from aug.core.skill_deps import warm_all_skills
 from aug.core.workspace import init_workspace
-from aug.storage import open_database, set_database
+from aug.storage import get_database, open_database, set_database
 from aug.utils.app_ref import set_app
-from aug.utils.db import create_pool, set_pool
 from aug.utils.logging import configure_logging, set_correlation_id
 from aug.utils.ratelimit import RateLimiter
 from aug.utils.scheduler import start_scheduler, stop_scheduler
@@ -148,11 +147,6 @@ async def lifespan(app: FastAPI):
 
     # The engine is disposed however startup or shutdown ends.
     try:
-        # asyncpg pool, for the queries that have not moved to aug.storage yet
-        pool = await create_pool(get_settings().DATABASE_URL)
-        app.state.db_pool = pool
-        set_pool(pool)
-
         # LangGraph Postgres checkpointer
         # Strip the +asyncpg driver suffix — psycopg expects a plain postgres:// URI.
         dsn = re.sub(r"^postgresql\+asyncpg://", "postgresql://", get_settings().DATABASE_URL)
@@ -242,9 +236,6 @@ async def lifespan(app: FastAPI):
             await harness_stack.aclose()
             await app.state.browser_view_hub.aclose()
             await mcp_manager.aclose()
-
-        # Shutdown
-        await pool.close()
     finally:
         await database.dispose()
     logger.info("AUG shutdown complete.")
@@ -278,8 +269,7 @@ def create_app() -> FastAPI:
 
         # DB probe
         try:
-            async with app.state.db_pool.acquire() as conn:
-                await conn.fetchval("SELECT 1")
+            await get_database().ping()
             checks["db"] = "ok"
         except Exception:
             checks["db"] = "error"

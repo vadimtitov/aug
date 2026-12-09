@@ -7,8 +7,7 @@ from datetime import UTC, datetime
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from aug.utils.db import get_pool
-from aug.utils.tasks import create_task
+from aug.storage import tasks
 
 logger = logging.getLogger(__name__)
 
@@ -50,17 +49,15 @@ async def set_reminder(when: str, message: str, config: RunnableConfig) -> str:
     full_message = f"⏰ {message}"
 
     try:
-        async with get_pool().acquire() as conn:
-            task_id = await create_task(
-                conn,
-                name=name,
-                interface=interface,
-                thread_id=thread_id,
-                message=full_message,
-                schedule_type="date",
-                schedule_params={"run_date": trigger_at.isoformat()},
-                push_type="forward",
-            )
+        task_id = await tasks.create(
+            name=name,
+            interface=interface,
+            thread_id=thread_id,
+            message=full_message,
+            schedule_type="date",
+            schedule_params={"run_date": trigger_at.isoformat()},
+            push_type="forward",
+        )
     except Exception as e:
         logger.error("set_reminder DB error: %s", e)
         return f"Failed to save reminder: {e}"

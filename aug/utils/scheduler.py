@@ -1,7 +1,7 @@
 """APScheduler integration — timing engine for scheduled tasks.
 
-Uses an in-memory job store; ``scheduled_tasks`` Postgres table is the
-authoritative store.  On startup the reconciler loads all enabled tasks and
+Uses an in-memory job store; the ``scheduled_tasks`` table (``aug.storage.tasks``)
+is the authoritative store.  On startup the reconciler loads all enabled tasks and
 registers them with APScheduler.  A background reconciler re-reads the table
 every 30 seconds to pick up changes made by agent tools (create, update, delete).
 
@@ -14,19 +14,14 @@ import json
 import logging
 from datetime import UTC, datetime, timedelta
 
-import asyncpg
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 
 from aug.core.dispatch import TASK_RETRY_JOB_PREFIX, fire_task
+from aug.storage import tasks
+from aug.storage.tasks import ScheduledTask
 from aug.utils.job_control import set_fire_task_fn, set_scheduler
-from aug.utils.tasks import (
-    ScheduledTask,
-    list_tasks,
-    make_trigger,
-    mark_fired,
-    normalize_run_date,
-)
+from aug.utils.tasks import make_trigger, normalize_run_date
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +34,7 @@ _MISSED_ONE_SHOT_AFTER = timedelta(minutes=5)
 
 
 async def start_scheduler(app: FastAPI) -> asyncio.Task:
-    """Create, start, and return an APScheduler backed by Postgres.
+    """Create, start, and return an APScheduler backed by the scheduled_tasks table.
 
     Performs an initial reconciliation to register all enabled tasks, then
     launches a background asyncio.Task that re-syncs every
@@ -79,23 +74,21 @@ async def _reconciler_loop(app: FastAPI) -> None:
 
 async def _reconcile(app: FastAPI) -> None:
     """Sync APScheduler jobs with the current state of the scheduled_tasks table."""
-    pool = app.state.db_pool
     scheduler: AsyncIOScheduler = app.state.scheduler
     # Keyed by job_id; value is "schedule_type:json(schedule_params)".
     # Only reschedule when this changes so interval triggers are not reset every 30 s.
     schedule_cache: dict[str, str] = getattr(app.state, "_scheduler_cache", {})
 
-    async with pool.acquire() as conn:
-        tasks = await list_tasks(conn)
+    all_tasks = await tasks.list_all()
 
     current_job_ids = {job.id for job in scheduler.get_jobs()}
     wanted_ids: set[str] = set()
 
-    for task in tasks:
+    for task in all_tasks:
         if not task.enabled or task.fired_at is not None:
             continue
         if _is_missed_one_shot(task):
-            await _write_off(pool, task)
+            await _write_off(task)
             continue
 
         job_id = task.id
@@ -132,7 +125,7 @@ async def _reconcile(app: FastAPI) -> None:
         schedule_cache.pop(job_id, None)
 
     app.state._scheduler_cache = schedule_cache
-    logger.debug("scheduler_reconcile total=%d enabled=%d", len(tasks), len(wanted_ids))
+    logger.debug("scheduler_reconcile total=%d enabled=%d", len(all_tasks), len(wanted_ids))
 
 
 def _is_missed_one_shot(task: ScheduledTask) -> bool:
@@ -162,7 +155,7 @@ def _is_missed_one_shot(task: ScheduledTask) -> bool:
     return parsed < datetime.now(UTC) - _MISSED_ONE_SHOT_AFTER
 
 
-async def _write_off(pool: asyncpg.Pool, task: ScheduledTask) -> None:
+async def _write_off(task: ScheduledTask) -> None:
     """Record a missed one-shot as finished, so it is judged once and not every pass.
 
     Says nothing about delivery — ``fire_task`` never reads this column, so a retry
@@ -173,7 +166,6 @@ async def _write_off(pool: asyncpg.Pool, task: ScheduledTask) -> None:
         task.name,
     )
     try:
-        async with pool.acquire() as conn:
-            await mark_fired(conn, task.id)
+        await tasks.mark_fired(task.id)
     except Exception:
         logger.exception("Could not write off missed task %r", task.name)

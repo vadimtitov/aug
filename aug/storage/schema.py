@@ -10,8 +10,8 @@ Every other table in the database is AUG's too, except the foreign ones named in
 touch: removing a table from this file makes the next migration drop it.
 
 Types are portable (the schema builds on SQLite too); PostgreSQL gets JSONB for JSON
-and server defaults only it can evaluate (``postgres_only``). The raw-SQL inserts that
-predate this module rely on the server defaults, so they stay.
+and server defaults only it can evaluate (``postgres_only``); the data modules
+(``tasks.py``, …) supply those values themselves, so they work on SQLite too.
 
 No relationships, no ORM events, no Python-side defaults: a row is its columns.
 """
