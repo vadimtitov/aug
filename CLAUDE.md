@@ -32,7 +32,7 @@ aug/
 │   │   │   └── codex/          ← CodexHarness: shared app-server runtime, thread events, dynamic tools, guard hook, login
 │   │   ├── run.py              ← run_registry: per-context run lock, routing lock, LangGraph AgentRuns
 │   │   ├── dispatch.py         ← fire_task / fire_push / broadcast — pushes run through the harness
-│   │   ├── transcript.py       ← AUG's own append-only turn log, data/transcripts/<conversation>.jsonl
+│   │   ├── transcript.py       ← AUG's own append-only turn log (the `events` table); never fails a turn
 │   │   ├── mcp/                ← MCP servers: manager (sessions → tools), install plans, restart flow
 │   │   ├── agents/
 │   │   │   ├── base_agent.py   ← BaseAgent ABC with agentic loop in build()
@@ -52,7 +52,7 @@ aug/
 │   │   └── interfaces/         ← BaseInterface + Telegram + REST: receive, build a Message, render events
 │   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
 │   │   │                          migrations/ (Alembic, numbered 0001…), one module per data area
-│   │   │                          (tasks.py, oauth.py, conversations.py) — see "Storage" below
+│   │   │                          (tasks.py, oauth.py, conversations.py, events.py) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
 │       ├── storage.py          ← File storage abstraction
@@ -252,7 +252,7 @@ Rules:
   relationships or lazy loading. Rows are modified only inside `aug/storage`.
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL and no database driver outside `aug/storage`. Each data area has a module
-  there (`tasks.py`, `oauth.py`, `conversations.py`) of plain async functions, one short
+  there (`tasks.py`, `oauth.py`, `conversations.py`, `events.py`) of plain async functions, one short
   transaction each, that return frozen dataclasses, never ORM rows; callers import the
   module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
   PostgreSQL and SQLite alike: "now" is computed in Python with

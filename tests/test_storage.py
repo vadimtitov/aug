@@ -37,6 +37,7 @@ from tests.fixtures.storage import (
 
 _AUG_TABLES = {
     "conversations",
+    "events",
     "reminders",
     "scheduled_tasks",
     "oauth_start_tokens",
@@ -45,7 +46,7 @@ _AUG_TABLES = {
 }
 
 # What 0001 left: today's tables, with REST threads where conversations are now.
-_BASELINE_TABLES = _AUG_TABLES - {"conversations"} | {"threads"}
+_BASELINE_TABLES = _AUG_TABLES - {"conversations", "events"} | {"threads"}
 
 reminders = metadata.tables["reminders"]
 scheduled_tasks = metadata.tables["scheduled_tasks"]
@@ -84,7 +85,7 @@ async def test_upgrade_on_empty_database_matches_metadata(database: Database) ->
         assert await conn.run_sync(schema_differences) == []
         assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
         assert (await conn.execute(text("SELECT version_num FROM alembic_version"))).all() == [
-            ("0002",)
+            ("0003",)
         ]
 
 
@@ -328,7 +329,7 @@ async def test_generated_migration_applies_on_sqlite(
     await database.migrate()
 
     assert path == versions / path.name
-    assert path.name.startswith("0003_")
+    assert path.name.startswith("0004_")
     source = path.read_text()
     assert "postgres_only('gen_random_uuid()')" in source
     assert "sa.func.now()" in source

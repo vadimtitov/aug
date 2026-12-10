@@ -42,9 +42,12 @@ class Harness(ABC):
   that started it: `/stop` and a message typed mid-turn go to that harness, whichever
   agent is selected now, and a harness acts only on its own runs (`_active_run`).
 - The base `run()` logs every turn and tool call and appends it to AUG's own
-  transcript, `data/transcripts/<conversation_id>.jsonl`, the same way on every
-  harness. Files appear in it as path, media type, filename, size and sha256, never
-  bytes. The transcript is a record; nothing feeds it back to a model.
+  transcript (`aug/core/transcript.py`: the conversation's rows of the `events`
+  table, `aug/storage/events.py`), the same way on every harness. Files appear in it
+  as path, media type, filename, size and sha256, never bytes. The transcript is a
+  record; nothing feeds it back to a model. It never costs a turn anything: a write or
+  read that fails, or that the database doesn't answer within a few seconds, is
+  logged and dropped (a read gives the reflexes no history); `/stop` still cancels.
 
 ## Tools: `ToolContext` (`aug/core/harness/tool_context.py`)
 

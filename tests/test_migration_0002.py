@@ -218,7 +218,7 @@ async def test_imports_threads_settings_and_sessions(
     # The files were only read, and threads is gone.
     assert _read(data_dir) == files
     assert "threads" not in await _tables(at_0001)
-    assert await _revision(at_0001) == "0002"
+    assert await _revision(at_0001) == database_module._head_revision()
 
 
 async def test_no_files_imports_the_threads_alone(at_0001: Database, data_dir: Path) -> None:
@@ -631,7 +631,7 @@ async def test_a_failed_upgrade_leaves_the_database_as_it_was(
     monkeypatch.undo()
     monkeypatch.setattr("aug.utils.data.DATA_DIR", data_dir)
     await at_0001.migrate()
-    assert await _revision(at_0001) == "0002"
+    assert await _revision(at_0001) == database_module._head_revision()
 
 
 async def test_a_failed_downgrade_leaves_the_database_as_it_was(
@@ -647,7 +647,7 @@ async def test_a_failed_downgrade_leaves_the_database_as_it_was(
             await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0001"))
             await conn.commit()
 
-    assert await _revision(at_0001) == "0002"
+    assert await _revision(at_0001) == database_module._head_revision()
     assert "threads" not in await _tables(at_0001)
     assert await _conversations(at_0001) == before
 

@@ -13,7 +13,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 - `aug/storage/database.py` — `Database`: the async engine, wait-for-ready, `migrate()`,
   `connect()` / `begin()` (migrations), `session()` (ORM), `ping()` (`/health`). One
   per process (`open_database()` in the lifespan, `get_database()` elsewhere).
-- One module per data area — `tasks.py`, `oauth.py`, `conversations.py` — of plain async
+- One module per data area — `tasks.py`, `oauth.py`, `conversations.py`, `events.py` — of plain async
   functions, each its own short transaction (never held across network I/O), that
   return frozen dataclasses rather than ORM rows. There is no SQL anywhere else.
   An operation that must change several tables atomically is one storage function
@@ -45,7 +45,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 | Table | Holds | Today |
 |---|---|---|
 | `conversations` | one row per conversation: agent version, interface, current session (Telegram's /clear counter), timestamps | done (A2); was `settings.json` → `conversations`, REST `threads`, `state.json` → `telegram.chats` |
-| `events` | AUG's append-only record of every turn, per conversation | `data/transcripts/<conversation>.jsonl` |
+| `events` | AUG's append-only record of every turn, per conversation | done (A3); was `data/transcripts/<conversation>.jsonl` |
 | `locations` | latest shared location per conversation and user, live-until, location-run throttle | `state.json` → live locations |
 | `service_state` | small keyed runtime state written by the app (job timestamps, MCP operations and install plans, login records) | `state.json` → everything else |
 | `scheduled_tasks` | scheduled pushes | unchanged |
@@ -65,7 +65,7 @@ into `conversations`). LangGraph's checkpoint tables stay LangGraph's.
    here on there is no SQL outside `aug/storage`.
 3. **A2** (done) — `conversations`: agent selection from `settings.json`, REST `threads`,
    Telegram's session counter from `state.json`. See "Conversations" below.
-4. **A3** — `events`, replacing the transcript files.
+4. **A3** (done) — `events`, replacing the transcript files. See "Events" below.
 5. **A4** — `locations` and `service_state`; `state.json` is deleted.
 
 Each step that moves data ships its import as a data migration in the same PR.
@@ -105,6 +105,48 @@ before. It only reads the files (a blank one imports nothing, with a warning): t
 stale keys go at the next save (both models ignore unknown keys). Like every
 migration it is one transaction, on SQLite too (`migrations/env.py` opens it with
 `BEGIN`, since Python's sqlite3 would run DDL outside any transaction).
+
+## Events
+
+`events` (`aug/storage/events.py`) is AUG's append-only record of every turn, written
+by `Harness.run()` through `aug/core/transcript.py` — one row per record:
+
+| Column | |
+|---|---|
+| `id` | big integer, autoincrement primary key: append order |
+| `conversation_id` | `BaseInterface.conversation_id`; no foreign key (most conversations have no `conversations` row) |
+| `context_id` | the session the record belongs to |
+| `kind` | `turn_started`, `turn_ended`, `tool_started`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed` |
+| `at` | when it was written (`timestamps.now(session)`) |
+| `data` | the record's other fields, JSON (JSONB on PostgreSQL), as `json.dumps(..., default=str)` writes them |
+
+Two indexes, each serving one read: `(conversation_id, id)` — a conversation's events
+in order — and `(conversation_id, context_id, id)` — a session's events newest first
+(a B-tree scanned backwards), what the reflexes read through `recent_messages`: the
+last *n* messages of turns someone was there for, looking only at the session's last
+`RECENT_WINDOW` (400) records, about what the old file's 256 KB tail held, so a long
+history costs no more than a short one.
+
+PostgreSQL refuses NUL in text and JSON and cannot encode a lone UTF-16 surrogate:
+both become U+FFFD in every string (keys too), on live writes and on import; a
+non-finite float becomes its name (`"NaN"`). A write or read is never the reason a
+turn fails or stalls: the transcript bounds each to a few seconds and logs and drops
+what fails (a cancelled turn still ends cancelled).
+
+Migration `0003` created it and imported every `data/transcripts/*.jsonl`, in
+file-name order and each file in line order (so `id` order is the files' order): the
+file stem became `conversation_id` (the id itself for every id AUG makes — `tg-…`,
+`rest-<uuid>`; the old writer replaced other characters with `_`, which can't be
+undone, so such a file is imported under its stem), each line's `at`, `event` and
+`context_id` became the columns and the rest `data`. A line that isn't a JSON object
+with a parseable `at` and string `event` and `context_id` is skipped with one warning
+per file (count and line numbers): the old reader skipped such lines silently. A file
+that can't be read fails the migration naming it.
+
+The migration only reads the files. They stay in `data/transcripts/`, which nothing
+reads or writes any more: **remove the directory by hand once the upgrade is verified**
+(the log's `Imported N event(s) from M transcript file(s)` line, and a recent chat's
+rows in `events`).
 
 ## Migration policy
 

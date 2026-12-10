@@ -19,9 +19,10 @@ from sqlalchemy import (
     Uuid,
     func,
     inspect,
+    select,
 )
 
-from aug.storage import Database
+from aug.storage import Database, get_database, schema
 from aug.storage import database as database_module
 from aug.storage.database import MIGRATIONS_DIR, migration_options
 from aug.storage.dialects import postgres_only
@@ -190,3 +191,17 @@ async def drop_tasks_table(database: Database) -> None:
     """Make every task query fail in the database itself (not in AUG)."""
     async with database.begin() as conn:
         await conn.exec_driver_sql("DROP TABLE scheduled_tasks")
+
+
+async def transcript_records(conversation_id: str) -> list[dict[str, Any]]:
+    """The conversation's ``events`` rows, in order, each in the shape of the old
+    transcript file's line: ``at``, ``event`` (its kind), ``context_id``, then its data."""
+    table = schema.Event
+    async with get_database().session() as session:
+        rows = await session.scalars(
+            select(table).where(table.conversation_id == conversation_id).order_by(table.id)
+        )
+        return [
+            {"at": row.at, "event": row.kind, "context_id": row.context_id, **row.data}
+            for row in rows
+        ]

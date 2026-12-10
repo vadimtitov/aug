@@ -1,9 +1,8 @@
 """Reflexes: run_reflexes, and Harness.run() running them before a turn."""
 
 import asyncio
-import json
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,6 +19,8 @@ from aug.core.harness import (
 )
 from aug.core.reflexes import Exchange, Reflex, ReflexOutput, run_reflexes
 from aug.core.transcript import Transcript
+from aug.storage import StorageError
+from tests.fixtures.storage import transcript_records
 from tests.harness_fakes import ScriptedHarness
 
 _TURN = TurnContext(reply_to=Address(interface="telegram", conversation_id="tg-1"), attended=True)
@@ -34,9 +35,9 @@ def _msg(text: str) -> Message:
 
 
 @pytest.fixture
-def transcripts(tmp_path):
-    with patch("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts"):
-        yield tmp_path / "transcripts"
+def transcripts(db):
+    """Turns' records go to the test's own database."""
+    return db
 
 
 class _ReflexHarness(ScriptedHarness):
@@ -139,7 +140,7 @@ async def test_the_transcript_keeps_the_users_own_words_and_records_the_reflex(
 
     await _collect(harness, _msg("turn on the lamp"))
 
-    records = [json.loads(line) for line in (transcripts / "tg-1.jsonl").read_text().splitlines()]
+    records = await transcript_records("tg-1")
     started = next(r for r in records if r["event"] == "turn_started")
     assert started["text"] == "turn on the lamp"
     assert next(r for r in records if r["event"] == "reflexed")["notes"] == ["did it"]
@@ -191,12 +192,12 @@ async def test_a_reflex_sees_the_sessions_earlier_messages_without_the_current_o
 
 
 # ---------------------------------------------------------------------------
-# Transcript.recent()
+# Transcript.recent()  (the query itself: tests/test_events.py)
 # ---------------------------------------------------------------------------
 
 
-async def test_recent_returns_the_sessions_last_messages_oldest_first(tmp_path) -> None:
-    t = Transcript("tg-1", root=tmp_path)
+async def test_recent_returns_the_sessions_last_messages_oldest_first(transcripts) -> None:
+    t = Transcript("tg-1")
     for i in range(4):
         await t.append("turn_started", "s1", text=f"q{i}")
         await t.append("tool_started", "s1", tool="x")
@@ -206,11 +207,15 @@ async def test_recent_returns_the_sessions_last_messages_oldest_first(tmp_path) 
 
     records = await t.recent("s1", 3)
 
-    assert [r["text"] for r in records] == ["a2", "q3", "a3"]
+    assert [(r.kind, r.data["text"]) for r in records] == [
+        ("turn_ended", "a2"),
+        ("turn_started", "q3"),
+        ("turn_ended", "a3"),
+    ]
 
 
-async def test_recent_leaves_out_turns_nobody_was_there_for(tmp_path) -> None:
-    t = Transcript("tg-1", root=tmp_path)
+async def test_recent_leaves_out_turns_nobody_was_there_for(transcripts) -> None:
+    t = Transcript("tg-1")
     await t.append("turn_started", "s1", text="turn off the hall light", attended=True)
     await t.append("turn_ended", "s1", text="Done.")
     await t.append("turn_started", "s1", text="Scheduled task: check the weather", attended=False)
@@ -218,18 +223,41 @@ async def test_recent_leaves_out_turns_nobody_was_there_for(tmp_path) -> None:
 
     records = await t.recent("s1", 4)
 
-    assert [r["text"] for r in records] == ["turn off the hall light", "Done."]
+    assert [r.data["text"] for r in records] == ["turn off the hall light", "Done."]
 
 
-async def test_recent_with_no_transcript_is_empty(tmp_path) -> None:
-    assert await Transcript("tg-1", root=tmp_path).recent("s1", 3) == []
+async def test_recent_with_no_transcript_is_empty(transcripts) -> None:
+    assert await Transcript("tg-1").recent("s1", 3) == []
 
 
-async def test_recent_reads_only_the_tail_of_a_long_transcript(tmp_path) -> None:
-    t = Transcript("tg-1", root=tmp_path)
-    with patch("aug.core.transcript._TAIL_BYTES", 200):
-        for i in range(50):
-            await t.append("turn_started", "s1", text=f"q{i}")
-        records = await t.recent("s1", 100)
-    assert records and len(records) < 50
-    assert records[-1]["text"] == "q49"
+async def test_recent_is_empty_when_the_database_fails(monkeypatch) -> None:
+    async def broken(*_: object) -> None:
+        raise StorageError("database is down")
+
+    monkeypatch.setattr("aug.storage.events.recent_messages", broken)
+
+    assert await Transcript("tg-1").recent("s1", 3) == []
+
+
+async def test_recent_gives_up_on_a_hung_database(monkeypatch) -> None:
+    async def hung(*_: object) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr("aug.storage.events.recent_messages", hung)
+    monkeypatch.setattr("aug.core.transcript._DATABASE_SECONDS", 0.05)
+
+    started = time.monotonic()
+    assert await Transcript("tg-1").recent("s1", 3) == []
+    assert time.monotonic() - started < 2
+
+
+async def test_a_reflex_still_runs_when_the_history_cannot_be_read(monkeypatch) -> None:
+    async def broken(*_: object) -> None:
+        raise StorageError("database is down")
+
+    monkeypatch.setattr("aug.storage.events.recent_messages", broken)
+    reflex = _make_reflex(None)
+
+    await _collect(_ReflexHarness([reflex]), _msg("turn on the lamp"))
+
+    reflex.assert_awaited_once_with("turn on the lamp", [])

@@ -140,10 +140,9 @@ def fake_client(monkeypatch):
 
 
 @pytest.fixture
-def harness(workspace, tmp_path, monkeypatch, fake_client):
+def harness(workspace, tmp_path, monkeypatch, fake_client, db):
     monkeypatch.setattr(cc, "WORKSPACE_DIR", workspace)
     monkeypatch.setattr(cc, "SKILLS_DIR", workspace / "skills")
-    monkeypatch.setattr("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts")
 
     def no_token(name: str) -> str:
         raise HushedError("not set")

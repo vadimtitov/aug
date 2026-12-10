@@ -167,7 +167,7 @@ class Harness(ABC):
             return []
         records = await transcript.recent(context_id, REFLEX_HISTORY)
         history = [
-            Exchange(role="user" if r["event"] == "turn_started" else "assistant", text=r["text"])
+            Exchange(role="user" if r.kind == "turn_started" else "assistant", text=r.data["text"])
             for r in records
         ]
         return await run_reflexes(self.reflexes, message.text, history)
