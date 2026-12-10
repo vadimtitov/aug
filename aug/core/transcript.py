@@ -48,6 +48,7 @@ _DROPPED_WARNING_SECONDS = 60.0
 _QUEUE_FULL = "the queue is full"
 _INSERT_STUCK = "a timed-out INSERT is still running"
 _CLOSING = "the writer is closing"
+_STOPPING = "the last writer has not stopped yet"
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +94,13 @@ class Transcripts:
     that takes longer is cancelled and left to finish (``_stuck``): its records count as
     lost, and until it has finished the writer drops what it takes from the queue
     rather than start another INSERT — so at most one INSERT is ever running, and one
-    that commits late cannot land after records queued behind it.  No new writer
-    starts while the last one, or its stuck INSERT, is still running.
+    that commits late cannot land after records queued behind it.
+
+    ``close()`` leaves it stopped: the writer cancelled, what is still queued dropped.
+    Nothing but ``add()`` starts a writer — never a callback, so nothing is written
+    after ``close()`` returns until a record is appended again — and ``add()`` starts
+    one only once the last writer and its stuck INSERT are gone; until then it drops
+    the record, so a queued record always has a writer that will take it.
 
     Records are numbered as they are queued; ``_written`` is the number of the last one
     the writer is done with (inserted or dropped), so "has record k been written?" is
@@ -113,6 +119,13 @@ class Transcripts:
         self._bind()
         if self._closing:
             self._drop(1, _CLOSING)
+            return
+        if self._writer is None or self._writer.done():
+            if self._stuck is not None:
+                self._drop(1, _INSERT_STUCK)
+                return
+        elif self._stopped:
+            self._drop(1, _STOPPING)
             return
         number = self._queued + 1
         try:
@@ -174,25 +187,43 @@ class Transcripts:
 
     async def close(self) -> None:
         """Write what is queued (up to ``_CLOSE_SECONDS``), then stop the writer —
-        before the database is disposed.  Records appended meanwhile are dropped
-        (counted).  Bounded even when the database hangs: a running INSERT is cancelled
-        and left behind, and the writer is waited for at most ``_STOP_SECONDS``; one
-        still running then keeps a new writer from starting until it has stopped."""
+        before the database is disposed; nothing is inserted after this returns.
+        Records appended meanwhile are dropped (counted).  Bounded even when the
+        database hangs: a running INSERT is cancelled and left behind, what is still
+        queued is dropped, and the writer is waited for at most ``_STOP_SECONDS``."""
         self._bind()
         writer = self._writer
         if writer is None or writer.done():
             return
         self._closing = True
         try:
-            if not await self._wait_written(self._queued, _CLOSE_SECONDS):
-                logger.warning(
-                    "transcript: %d record(s) not written by shutdown",
-                    self._queued - self._written,
-                )
+            written = await self._wait_written(self._queued, _CLOSE_SECONDS)
+            self._stopped = True
             writer.cancel()
             await asyncio.wait({writer}, timeout=_STOP_SECONDS)
+            if not written:
+                self._give_up_queue()
         finally:
             self._closing = False
+
+    def _give_up_queue(self) -> None:
+        """Drop (and count) what is still queued once the writer is cancelled, and
+        settle it as written, so no reader waits for it: shutdown is giving up."""
+        unwritten = self._queued - self._written
+        queued = 0
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            queued += 1
+        self.dropped += queued
+        logger.warning(
+            "transcript: %d record(s) not written by shutdown, %d of them dropped from the queue",
+            unwritten,
+            queued,
+        )
+        self._written = self._queued
+        self._last_of.clear()
+        self._progress.set()
+        self._progress = asyncio.Event()
 
     async def _write(self) -> None:
         """The writer: take the queue, in order, a batch at a time, and insert each
@@ -260,20 +291,19 @@ class Transcripts:
                     conversations,
                     exc_info=task.exception(),
                 )
-            self._start_writer()
 
         insert.add_done_callback(finished)
 
     def _start_writer(self) -> None:
-        """Start the writer if records wait and nothing is running that would make it
-        a second one: neither a writer, nor a stuck INSERT, nor ``close()``."""
+        """Start the writer (only ``add()`` calls this) unless one is running, or a
+        stuck INSERT, or ``close()``."""
         if (
-            self._queue.empty()
-            or self._closing
+            self._closing
             or self._stuck is not None
             or (self._writer is not None and not self._writer.done())
         ):
             return
+        self._stopped = False
         self._writer = asyncio.get_running_loop().create_task(
             self._write(), name="transcript-writer"
         )
@@ -345,6 +375,7 @@ class Transcripts:
         self._writer: asyncio.Task[None] | None = None
         self._stuck: asyncio.Task[None] | None = None  # a timed-out INSERT still running
         self._closing = False
+        self._stopped = False  # close() cancelled the writer; add() clears it
         self._queued = 0
         self._written = 0
         self._last_of: dict[str, int] = {}  # conversation → its last queued record

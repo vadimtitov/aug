@@ -20,24 +20,89 @@ def database(db: Database) -> Database:
     return db
 
 
+# How long a test waits for something it expects to happen soon, at most.
+SOON = 10.0
+
+
 async def hung(*_: object) -> None:
     await asyncio.sleep(3600)
 
 
-def slow_first_close(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
-    """The next session takes ``seconds`` to close (SQLAlchemy finishes that even when
-    cancelled, as for a hung database's rollback); every later one closes as usual."""
-    close = AsyncSession.close
-    first = True
+class Hung:
+    """A patched coroutine function that hangs, and says when it has been entered."""
 
-    async def slow_close(self: AsyncSession) -> None:
-        nonlocal first
-        if first:
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+
+    async def __call__(self, *_: object) -> None:
+        self.entered.set()
+        await asyncio.sleep(3600)
+
+
+class HeldClose:
+    """The next session's close is held until ``release`` is set (SQLAlchemy finishes
+    a close even when cancelled, as for a hung database's rollback): ``entered`` once
+    it is held, ``completed`` once it has really closed.  Every later session closes
+    as usual."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.completed = asyncio.Event()
+        close = AsyncSession.close
+        first = True
+
+        async def held_close(session: AsyncSession) -> None:
+            nonlocal first
+            if not first:
+                await close(session)
+                return
             first = False
-            await asyncio.sleep(seconds)
-        await close(self)
+            self.entered.set()
+            try:
+                await self.release.wait()
+                await close(session)
+            finally:
+                self.completed.set()
 
-    monkeypatch.setattr(AsyncSession, "close", slow_close)
+        monkeypatch.setattr(AsyncSession, "close", held_close)
+
+    async def until_entered(self) -> None:
+        await asyncio.wait_for(self.entered.wait(), SOON)
+
+    async def finish(self) -> None:
+        """Release the held close and wait until it has completed."""
+        self.release.set()
+        await asyncio.wait_for(self.completed.wait(), SOON)
+
+
+def write_deadline_passes_when(monkeypatch: pytest.MonkeyPatch, event: asyncio.Event) -> None:
+    """The writer's wait for its next INSERT (``_WRITE_SECONDS``) runs out when
+    ``event`` is set, not after a time that a loaded host might overrun before the
+    INSERT gets where the test wants it; later INSERTs are waited for ``SOON``."""
+    marker = 0.0501  # a timeout nothing else waits with; logged as 0.1s
+    monkeypatch.setattr(transcript_module, "_WRITE_SECONDS", marker)
+    wait = asyncio.wait
+    fired = False
+
+    async def wait_for_event(fs, **options):
+        nonlocal fired
+        if options.get("timeout") != marker:
+            return await wait(fs, **options)
+        if fired:
+            return await wait(fs, **{**options, "timeout": SOON})
+        fired = True
+        await event.wait()
+        return await wait(fs, **{**options, "timeout": 0})
+
+    monkeypatch.setattr(asyncio, "wait", wait_for_event)
+
+
+async def until(condition, seconds: float = SOON) -> None:
+    """Wait until ``condition()`` holds; fail after ``seconds``."""
+    async with asyncio.timeout(seconds):
+        while not condition():  # noqa: ASYNC110 — no event announces these states
+            await asyncio.sleep(0.005)
 
 
 class Running:
@@ -73,15 +138,16 @@ async def test_append_never_waits_for_a_hung_database(monkeypatch) -> None:
 
 
 async def test_append_never_waits_for_a_slow_session_close(monkeypatch) -> None:
-    slow_session_close(monkeypatch, 0.5)
+    close = HeldClose(monkeypatch)
     t = Transcript("tg-1")
 
-    started = time.monotonic()
     t.append("turn_started", "s1", text="q")
-    await asyncio.sleep(0.05)  # the writer is now inside its INSERT's session
+    await close.until_entered()  # the writer is now closing its INSERT's session
+    started = time.monotonic()
     t.append("turn_ended", "s1", text="a")
 
-    assert time.monotonic() - started < 0.2
+    assert time.monotonic() - started < 0.05
+    await close.finish()
     assert [r["text"] for r in await transcript_records("tg-1")] == ["q", "a"]
 
 
@@ -112,15 +178,18 @@ async def test_a_full_queue_drops_records_and_warns_now_and_then(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(transcript_module, "_QUEUE_SIZE", 5)
-    monkeypatch.setattr(transcript_module, "_DROPPED_WARNING_SECONDS", 0.05)
-    monkeypatch.setattr(events, "insert", hung)
+    monkeypatch.setattr(transcript_module, "_DROPPED_WARNING_SECONDS", 3600)
+    insert = Hung()
+    monkeypatch.setattr(events, "insert", insert)
     dropped_before = transcripts.dropped
     t = Transcript("tg-1")
 
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
         for i in range(20):  # the writer has not run yet: 5 queued, 15 dropped
             t.append("tool_started", "s1", n=i)
-        await asyncio.sleep(0.1)  # the writer takes the 5 (and hangs on them)
+        # The writer has taken the 5 (and hangs on them).
+        await asyncio.wait_for(insert.entered.wait(), SOON)
+        monkeypatch.setattr(transcript_module, "_DROPPED_WARNING_SECONDS", 0)
         for i in range(6):  # 5 queued, 1 dropped
             t.append("tool_started", "s1", n=i)
 
@@ -161,27 +230,26 @@ async def test_the_writer_survives_a_failing_insert(
 async def test_a_timed_out_insert_holds_back_writing_until_it_has_finished(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The INSERT commits, then its session takes 0.5 s to close: the writer gives up on
-    it at 0.05 s and goes on, dropping what comes while it still runs (so it can never
-    land after them), and writes again once it has finished."""
-    monkeypatch.setattr(transcript_module, "_WRITE_SECONDS", 0.05)
-    slow_first_close(monkeypatch, 0.5)
+    """The INSERT commits, then its session's close is held: the writer gives up on it
+    and goes on, dropping what comes while it still runs (so it can never land after
+    them), and writes again once it has finished."""
+    close = HeldClose(monkeypatch)
     inserts = Running(monkeypatch, events, "insert")
     dropped_before = transcripts.dropped
     t = Transcript("tg-1")
 
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
-        started = time.monotonic()
+        write_deadline_passes_when(monkeypatch, close.entered)
         t.append("turn_started", "s1", text="given up on")
-        assert await transcripts.flush(0.3)  # the writer is past it
-        assert time.monotonic() - started < 0.2
+        await close.until_entered()
+        assert await transcripts.flush(SOON)  # the writer is past it
         t.append("turn_ended", "s1", text="dropped 1")
         t.append("turn_started", "s1", text="dropped 2")
-        assert await transcripts.flush(0.1)
+        assert await transcripts.flush(SOON)
         assert inserts.now == 1  # the one left behind, still closing
 
-        await asyncio.sleep(0.6)
-        assert inserts.now == 0
+        await close.finish()
+        await until(lambda: inserts.now == 0)
         t.append("turn_ended", "s1", text="written")
 
         assert [r["text"] for r in await transcript_records("tg-1")] == [
@@ -214,17 +282,21 @@ async def test_close_is_bounded_when_the_database_hangs(
 ) -> None:
     monkeypatch.setattr(transcript_module, "_CLOSE_SECONDS", 0.1)
     monkeypatch.setattr(transcript_module, "_STOP_SECONDS", 0.1)
+    entered, release = asyncio.Event(), asyncio.Event()
 
     async def stubborn(*_: object) -> None:
-        """Hangs, and takes its time to stop when cancelled (like a session's close)."""
+        """Hangs, and does not stop when cancelled until released (like a session's
+        close)."""
+        entered.set()
         try:
             await asyncio.sleep(3600)
         finally:
-            await asyncio.shield(asyncio.sleep(0.5))
+            await asyncio.shield(release.wait())
 
     monkeypatch.setattr(events, "insert", stubborn)
+    inserts = Running(monkeypatch, events, "insert")
     Transcript("tg-1").append("turn_started", "s1", text="q")
-    await asyncio.sleep(0)
+    await asyncio.wait_for(entered.wait(), SOON)
 
     started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
@@ -232,25 +304,27 @@ async def test_close_is_bounded_when_the_database_hangs(
 
     assert time.monotonic() - started < 0.4
     assert [r.getMessage() for r in caplog.records] == [
-        "transcript: 1 record(s) not written by shutdown"
+        "transcript: 1 record(s) not written by shutdown, 0 of them dropped from the queue"
     ]
-    await asyncio.sleep(0.6)  # the cancelled insert finishes before the test's loop closes
+    release.set()  # the cancelled insert finishes before the test's loop closes
+    await until(lambda: inserts.now == 0)
 
 
 async def test_records_appended_during_close_are_dropped(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    slow_first_close(monkeypatch, 0.2)
+    close = HeldClose(monkeypatch)
     writers = Running(monkeypatch, Transcripts, "_write")
     dropped_before = transcripts.dropped
     t = Transcript("tg-1")
     t.append("turn_started", "s1", text="queued")
-    await asyncio.sleep(0)
+    await close.until_entered()
 
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
         closing = asyncio.create_task(transcripts.close())
-        await asyncio.sleep(0.05)
+        await until(lambda: transcripts._closing)
         t.append("turn_ended", "s1", text="during close")
+        close.release.set()
         await closing
 
     assert transcripts.dropped - dropped_before == 1
@@ -261,24 +335,64 @@ async def test_records_appended_during_close_are_dropped(
     assert writers.calls == 1
 
 
-async def test_no_second_writer_after_a_timed_out_close(monkeypatch) -> None:
-    """Close gives up on an INSERT whose session takes 0.5 s to close; a record
-    appended right after waits for it to finish before a writer starts again."""
+async def test_nothing_is_written_after_a_timed_out_close(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Close gives up on an INSERT whose session's close is held, with batches queued
+    behind it: they are dropped, and once the held INSERT finishes nothing starts —
+    no INSERT, no writer — until a record is appended again."""
+    monkeypatch.setattr(transcript_module, "_BATCH", 1)
     monkeypatch.setattr(transcript_module, "_CLOSE_SECONDS", 0.05)
-    monkeypatch.setattr(transcript_module, "_STOP_SECONDS", 0.05)
-    slow_first_close(monkeypatch, 0.5)
+    monkeypatch.setattr(transcript_module, "_STOP_SECONDS", SOON)
+    close = HeldClose(monkeypatch)
     writers = Running(monkeypatch, Transcripts, "_write")
     inserts = Running(monkeypatch, events, "insert")
+    dropped_before = transcripts.dropped
+    t = Transcript("tg-1")
+    for text in ("held", "queued 1", "queued 2", "queued 3"):
+        t.append("tool_started", "s1", text=text)
+    await close.until_entered()
+
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        await transcripts.close()
+    assert [r.getMessage() for r in caplog.records] == [
+        "transcript: 4 record(s) not written by shutdown, 3 of them dropped from the queue"
+    ]
+    assert transcripts.dropped - dropped_before == 3
+    assert await transcripts.flush(0)  # nobody waits for what was given up
+    assert (writers.now, inserts.now) == (0, 1)  # only the INSERT left behind runs
+
+    await close.finish()
+    await until(lambda: transcripts._stuck is None)  # its done-callback has run
+    assert (writers.now, inserts.now) == (0, 0)
+    assert (writers.calls, inserts.calls) == (1, 1)
+
+    t.append("tool_started", "s1", text="after")
+    assert [r["text"] for r in await transcript_records("tg-1")] == ["held", "after"]
+    assert (writers.calls, inserts.calls) == (2, 2)
+    assert writers.most == 1 and inserts.most == 1
+
+
+async def test_an_append_waits_for_the_insert_close_gave_up_on(monkeypatch) -> None:
+    """Appended while the INSERT close gave up on still runs: dropped, no writer
+    starts; appended once it has finished: written."""
+    monkeypatch.setattr(transcript_module, "_CLOSE_SECONDS", 0.05)
+    close = HeldClose(monkeypatch)
+    writers = Running(monkeypatch, Transcripts, "_write")
+    inserts = Running(monkeypatch, events, "insert")
+    dropped_before = transcripts.dropped
     t = Transcript("tg-1")
     t.append("turn_started", "s1", text="before")
-    await asyncio.sleep(0.01)
-
-    started = time.monotonic()
+    await close.until_entered()
     await transcripts.close()
-    assert time.monotonic() - started < 0.3
+
+    t.append("turn_ended", "s1", text="while it runs")
+    assert transcripts.dropped - dropped_before == 1
+    assert (writers.now, inserts.now) == (0, 1)
+
+    await close.finish()
+    await until(lambda: transcripts._stuck is None)
     t.append("turn_ended", "s1", text="after")
-    await asyncio.sleep(0.1)
-    assert (writers.now, inserts.now) == (0, 1)  # only the INSERT left behind runs
 
     assert [r["text"] for r in await transcript_records("tg-1")] == ["before", "after"]
     assert writers.calls == 2 and writers.most == 1
@@ -312,8 +426,9 @@ async def test_recent_is_bounded_when_the_session_closes_slowly(
     """The read is left behind, not waited for: its session's close (which SQLAlchemy
     finishes even when cancelled) carries on in the background."""
     await events.append("tg-1", "s1", "turn_started", {"text": "q"})
-    slow_session_close(monkeypatch, 0.5)
+    close = HeldClose(monkeypatch)
     monkeypatch.setattr(transcript_module, "_READ_SECONDS", 0.1)
+    reads = Running(monkeypatch, events, "recent_messages")
     t = Transcript("tg-1")
 
     started = time.monotonic()
@@ -327,7 +442,9 @@ async def test_recent_is_bounded_when_the_session_closes_slowly(
         "transcript read skipped conversation=tg-1: the last one has not finished",
     ]
 
-    await asyncio.sleep(0.6)  # the abandoned read is done: reads work again
+    await close.finish()  # the abandoned read is done: reads work again
+    await until(lambda: not transcripts._reads)
+    assert reads.calls == 1
     monkeypatch.setattr(transcript_module, "_READ_SECONDS", 3.0)
     assert [e.data["text"] for e in await t.recent("s1", 5)] == ["q"]
 
@@ -337,9 +454,9 @@ async def test_a_cancelled_read_returns_promptly_despite_a_slow_session_close(
 ) -> None:
     """/stop while a reflex reads the history."""
     await events.append("tg-1", "s1", "turn_started", {"text": "q"})
-    slow_session_close(monkeypatch, 0.5)
+    close = HeldClose(monkeypatch)
     reader = asyncio.create_task(Transcript("tg-1").recent("s1", 5))
-    await asyncio.sleep(0.05)  # inside the read
+    await close.until_entered()  # inside the read, closing its session
 
     started = time.monotonic()
     reader.cancel()
@@ -347,14 +464,15 @@ async def test_a_cancelled_read_returns_promptly_despite_a_slow_session_close(
         await reader
 
     assert time.monotonic() - started < 0.2
-    await asyncio.sleep(0.6)
+    await close.finish()
+    await until(lambda: not transcripts._reads)
 
 
 async def test_one_read_per_conversation_at_a_time(monkeypatch) -> None:
     """Concurrent reads while the first one's session closes slowly: only it runs, the
     others return [] at once, and the slot frees only when it is really done."""
     await events.append("tg-1", "s1", "turn_started", {"text": "q"})
-    slow_first_close(monkeypatch, 0.5)
+    close = HeldClose(monkeypatch)
     monkeypatch.setattr(transcript_module, "_READ_SECONDS", 0.1)
     reads = Running(monkeypatch, events, "recent_messages")
     t = Transcript("tg-1")
@@ -368,12 +486,12 @@ async def test_one_read_per_conversation_at_a_time(monkeypatch) -> None:
     assert [found for found, _ in results] == [[]] * 5
     assert sorted(seconds for _, seconds in results)[3] < 0.05  # all but the first
     assert reads.calls == 1
-    await asyncio.sleep(0.2)
+    await close.until_entered()
     assert reads.now == 1  # cancelled, still closing its session: the slot is taken
     assert await t.recent("s1", 5) == [] and reads.calls == 1
 
-    await asyncio.sleep(0.4)
-    assert reads.now == 0
+    await close.finish()
+    await until(lambda: reads.now == 0 and not transcripts._reads)
     monkeypatch.setattr(transcript_module, "_READ_SECONDS", 3.0)
     assert [e.data["text"] for e in await t.recent("s1", 5)] == ["q"]
     assert reads.most == 1
