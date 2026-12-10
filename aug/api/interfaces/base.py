@@ -56,7 +56,7 @@ from aug.core.prompts import (
 )
 from aug.core.registry import NEW_CONVERSATION_PROFILE, get_harness, harnesses
 from aug.core.run import run_registry
-from aug.storage import StorageError, conversations, locations
+from aug.storage import conversations, locations
 from aug.storage.locations import Location
 from aug.utils.logging import set_context_id, set_correlation_id
 from aug.utils.storage import file_store
@@ -329,9 +329,14 @@ class BaseInterface[ContextT](ABC):
 
         Returns False when the position was dropped as stale, so the caller can leave
         the agent out of it too — showing it coordinates that are known to be outdated
-        is worse than saying nothing.  When the database fails the position is not
-        stored, but it is not known to be stale either: a warning is logged and True
-        returned, so the user's message still reaches the agent.
+        is worse than saying nothing.  When the database fails (any error: a refused
+        connection, a timeout, a StorageError) the position is not stored, but it is
+        not known to be stale either: a warning is logged and True returned, so the
+        user's message still reaches the agent.
+
+        Like the reads that already precede it on every incoming message (the context
+        id, the agent version), it waits for the database without a limit and holds no
+        lock meanwhile: a stalled database stalls this message, as those reads would.
         """
         try:
             return await locations.record(
@@ -343,8 +348,8 @@ class BaseInterface[ContextT](ABC):
                 sent_at=_from_unix(location.sent_at),
                 live_period=location.live_period,
             )
-        except StorageError as e:
-            logger.warning("location not stored for %s in %s: %s", user_id, context_id, e)
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("location not stored for %s in %s: %r", user_id, context_id, e)
             return True
 
     async def claim_location_run(self, context_id: str) -> bool:
@@ -354,13 +359,14 @@ class BaseInterface[ContextT](ABC):
         such run, False if the update should be recorded but not woken on.  Only for
         runs the location itself triggers — injecting into a run that is already going
         is free and should not consume the throttle.  Atomic: of concurrent claims
-        exactly one wins.  When the database fails a warning is logged and False
-        returned: a missed wake is cheaper than one per update.
+        exactly one wins.  When the database fails (any error) a warning is logged and
+        False returned: a missed wake is cheaper than one per update.  Holds no lock
+        while it waits, like ``record_location``.
         """
         try:
             return await locations.claim_run(self.conversation_id(context_id), self.name)
-        except StorageError as e:
-            logger.warning("location run not claimed for %s: %s", context_id, e)
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("location run not claimed for %s: %r", context_id, e)
             return False
 
     async def stamp_location_run(self, context_id: str) -> None:
@@ -369,12 +375,14 @@ class BaseInterface[ContextT](ABC):
         The decision to run has already been made by the time this is called — a first
         share, or an update that won the race against a run finishing — so the clock
         still has to be reset, or the very next update wakes the agent again.  When the
-        database fails a warning is logged and the run goes ahead unstamped.
+        database fails (any error) a warning is logged and the run goes ahead
+        unstamped.  Called after the routing lock is released, so a slow database never
+        holds up routing for the conversation.
         """
         try:
             await locations.stamp_run(self.conversation_id(context_id), self.name)
-        except StorageError as e:
-            logger.warning("location run not stamped for %s: %s", context_id, e)
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("location run not stamped for %s: %r", context_id, e)
 
     async def location_throttle(self, context_id: str) -> int:
         """Minimum seconds between location-triggered agent runs in this conversation."""
@@ -410,6 +418,7 @@ class BaseInterface[ContextT](ABC):
         message = await _preprocess(incoming)
 
         fire_inline = False
+        stamp = False
         async with run_registry.routing_lock(incoming.context_id):
             # A message typed while a tool waits for approval answers it: no.  The
             # message itself then joins the turn.  A live-location update is not a reply.
@@ -424,12 +433,12 @@ class BaseInterface[ContextT](ABC):
             ):
                 return
 
-            # A location is about to start a run.  Stamp the throttle here, under the
-            # lock, because this is where the decision is actually taken: the caller's
-            # check happened before preprocessing, and the run it saw may since have
-            # finished.  Covers the first share too, which never passes such a check.
-            if located:
-                await self.stamp_location_run(incoming.context_id)
+            # A location is about to start a run: the decision is taken here, under
+            # the lock, since the caller's check happened before preprocessing and the
+            # run it saw may since have finished.  Covers the first share too, which
+            # never passes such a check.  The throttle is stamped once the lock is
+            # released: the database may be slow, and routing must not wait on it.
+            stamp = located
 
             # No turn in flight — buffer for the debounce window (or fire at once).
             self._debounce_buf.setdefault(incoming.context_id, []).append((incoming, message))
@@ -442,6 +451,8 @@ class BaseInterface[ContextT](ABC):
                         self._debounce_fire(incoming.context_id, context)
                     )
 
+        if stamp:
+            await self.stamp_location_run(incoming.context_id)
         if fire_inline:
             await self._debounce_fire(incoming.context_id, context)
 

@@ -63,6 +63,7 @@ from aug.core.harness.tool_bridge import ToolImage, ToolOutcome
 from aug.core.harness.tool_context import ToolContext
 from aug.core.run import AgentRun, run_registry
 from aug.core.tools.context import current_tool_context
+from aug.storage import service_state
 from aug.utils.hushed import HushedError, hushed_command
 
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -422,6 +423,35 @@ async def test_changing_the_always_loaded_tools_restarts_the_process(harness, fa
     harness.profile = replace(harness.profile, always_loaded=frozenset({"echo"}))
     await _turn(harness)
     assert len(fake_client.instances) == 2
+
+
+async def test_a_failing_login_read_neither_fails_the_turn_nor_restarts(
+    harness, fake_client, monkeypatch, caplog
+):
+    """The login is read from the database on every turn. While that read fails, the
+    last login seen stands: the warm process keeps going. A login renewed meanwhile
+    restarts it on the first turn whose read works again."""
+    fake_client.on_query = _reply("ok")
+    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": "2026-12-01T10:00:00+00:00"})
+    await _turn(harness)
+    get = service_state.get
+
+    async def refused(key: str):
+        raise ConnectionRefusedError(111, "Connect call failed")
+
+    monkeypatch.setattr(service_state, "get", refused)
+    events = await _turn(harness)
+
+    assert events[-1].error is None
+    assert len(fake_client.instances) == 1  # still warm
+    assert "claude login not read" in caplog.text
+
+    monkeypatch.setattr(service_state, "get", get)
+    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": "2026-12-10T10:00:00+00:00"})
+    await _turn(harness)
+
+    assert len(fake_client.instances) == 2
+    assert fake_client.instances[0].closed
 
 
 def test_a_profile_cannot_always_load_a_tool_it_lacks():

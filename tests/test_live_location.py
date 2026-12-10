@@ -4,6 +4,7 @@ Positions and the per-conversation throttle are stored in the database
 (``aug/storage/locations.py``); each test gets a fresh one."""
 
 import asyncio
+import contextlib
 import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -460,6 +461,55 @@ async def test_a_storage_failure_while_recording_still_lets_the_position_through
     assert await telegram_interface.claim_location_run("tg-123-0") is False
     await telegram_interface.stamp_location_run("tg-123-0")
     assert caplog.text.count("database is down") == 3
+
+
+async def test_a_refused_database_connection_degrades_like_a_storage_error(
+    telegram_interface, monkeypatch, caplog
+):
+    """What the driver raises when PostgreSQL can't be reached is not a StorageError
+    (``Database.session()`` wraps only DBAPI errors): it must degrade all the same."""
+
+    @contextlib.asynccontextmanager
+    async def refused():
+        raise ConnectionRefusedError(111, "Connect call failed")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(get_database(), "session", refused)
+    location = LocationContent(latitude=1.0, longitude=1.0)
+
+    assert await _record(telegram_interface, "7", location) is True
+    assert await telegram_interface.claim_location_run("tg-123-0") is False
+    await telegram_interface.stamp_location_run("tg-123-0")
+    assert caplog.text.count("Connect call failed") == 3
+
+
+async def test_a_cancelled_location_write_is_not_swallowed(telegram_interface, monkeypatch):
+    """Degrading covers failures, never cancellation: /stop and shutdown must get through."""
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(locations, "record", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await _record(telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0))
+
+
+@pytest.mark.asyncio
+async def test_the_throttle_is_stamped_outside_the_routing_lock(telegram_interface, monkeypatch):
+    """A slow database must not hold up routing for the conversation: the stamp waits
+    for it only once the routing lock is released."""
+    held: list[bool] = []
+    stamp_run = locations.stamp_run
+
+    async def watching(*args, **kwargs):
+        held.append(run_registry.routing_lock("tg-123-0").locked())
+        await stamp_run(*args, **kwargs)
+
+    monkeypatch.setattr(locations, "stamp_run", watching)
+    await _run_update(telegram_interface, _new_location(lat=51.5, lon=-0.12))
+
+    assert held == [False]
+    assert _recent(await _last_run())
 
 
 # ---------------------------------------------------------------------------

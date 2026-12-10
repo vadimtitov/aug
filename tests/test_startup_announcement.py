@@ -7,6 +7,7 @@ itself.  The last test boots the real app to check the two are wired together.
 
 import asyncio
 import contextlib
+import shutil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,7 +16,9 @@ from fastapi.testclient import TestClient
 
 from aug import __version__
 from aug.core.dispatch import broadcast
-from aug.storage import conversations
+from aug.core.mcp.manager import record_operation
+from aug.storage import Database, conversations, get_database, service_state, set_database
+from aug.storage import database as database_module
 
 
 def _iface(threads: list[str]) -> MagicMock:
@@ -143,16 +146,15 @@ async def _async_ctx(value):
     yield value
 
 
-def _boot(announce: bool) -> MagicMock:
+def _boot(announce: bool, database: Database | None = None) -> MagicMock:
     """Boot the real app with a fake interface registered, and return that interface.
 
     ``start_polling`` is replaced by a stub that registers the fake the way Telegram
     does, so this exercises the whole path — lifespan → background task → broadcast →
-    interface — without a bot token or a network call.
+    interface — without a bot token or a network call.  Without *database* the
+    database is mocked away, and with it the MCP reconcile; with one, the boot opens
+    it and reconciles against it for real.
     """
-    from aug.api.interfaces.telegram.interface import TelegramInterface
-    from aug.app import create_app
-
     iface = _iface(["fake-thread"])
 
     async def _register(self, app) -> None:
@@ -165,30 +167,50 @@ def _boot(announce: bool) -> MagicMock:
         BROWSER_CDP_URL=None,
     )
 
+    with contextlib.ExitStack() as mocked:
+        if database is None:
+            mocked.enter_context(
+                patch(
+                    "aug.app.open_database",
+                    new=AsyncMock(return_value=MagicMock(dispose=AsyncMock())),
+                )
+            )
+            mocked.enter_context(patch("aug.app.set_database"))
+            # Operations live in the database, which this boot mocks away.
+            mocked.enter_context(
+                patch(
+                    "aug.core.mcp.manager.MCPManager.reconcile_operations",
+                    new=AsyncMock(return_value=[]),
+                )
+            )
+        else:
+            mocked.enter_context(
+                patch("aug.app.open_database", new=AsyncMock(return_value=database))
+            )
+        _run_app(settings, _register)
+    return iface
+
+
+def _run_app(settings: MagicMock, register) -> None:
+    from aug.api.interfaces.telegram.interface import TelegramInterface
+    from aug.app import create_app
+
     with (
         patch("aug.app.get_settings", return_value=settings),
-        patch("aug.app.open_database", new=AsyncMock(return_value=MagicMock(dispose=AsyncMock()))),
         patch("aug.app._checkpointer_context", return_value=_async_ctx(MagicMock())),
         patch("aug.app.init_workspace"),
         patch("aug.app.job_runner", new=MagicMock(start=AsyncMock(), stop=AsyncMock())),
         patch("aug.app.start_scheduler", new=AsyncMock(return_value=MagicMock())),
         patch("aug.app.stop_scheduler", new=AsyncMock()),
         patch("aug.app.set_app"),
-        patch("aug.app.set_database"),
         patch("aug.app.migrate_conversations", new=AsyncMock(return_value=[])),
-        # Operations live in the database, which this boot mocks away.
-        patch(
-            "aug.core.mcp.manager.MCPManager.reconcile_operations",
-            new=AsyncMock(return_value=[]),
-        ),
         patch("aug.app.serve_gateway", new=AsyncMock()),
-        patch.object(TelegramInterface, "start_polling", new=_register),
+        patch.object(TelegramInterface, "start_polling", new=register),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),
     ):
         with TestClient(create_app()) as client:
             # The announcement runs as a background task; give it a turn to finish.
             client.portal.call(asyncio.sleep, 0.05)  # type: ignore[union-attr]
-    return iface
 
 
 def test_lifespan_announces_to_whatever_interface_registered_itself():
@@ -202,3 +224,37 @@ def test_lifespan_announces_to_whatever_interface_registered_itself():
 
 def test_lifespan_respects_the_opt_out():
     _boot(announce=False).send_proactive.assert_not_awaited()
+
+
+def test_the_boot_reconciles_mcp_operations_and_announces_their_outcome(
+    _migrated_sqlite, tmp_path, monkeypatch
+):
+    """The real reconcile against a real database: an operation a previous boot left
+    mid-restart is resolved, and its outcome (no conversation to answer in) rides on
+    the announcement."""
+    path = tmp_path / "aug.db"
+    shutil.copyfile(_migrated_sqlite, path)
+    url = f"sqlite+aiosqlite:///{path}"
+    monkeypatch.setattr(database_module, "_database", None)  # restored afterwards
+
+    async def seed() -> None:
+        set_database(Database(url))
+        try:
+            await record_operation("remove", "old-server", "restart_pending")
+        finally:
+            await get_database().dispose()
+
+    asyncio.run(seed())
+    iface = _boot(announce=True, database=Database(url))
+
+    _, message = iface.send_proactive.await_args[0]
+    assert message == f"🟢 AUG {__version__} is up.\nMCP server 'old-server' remove succeeded."
+
+    async def stored() -> list[str]:
+        set_database(Database(url))
+        try:
+            return [e.value["state"] for e in await service_state.entries("mcp_operation:")]
+        finally:
+            await get_database().dispose()
+
+    assert asyncio.run(stored()) == ["active"]

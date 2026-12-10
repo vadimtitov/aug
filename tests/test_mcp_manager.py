@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -29,7 +30,7 @@ from aug.core.mcp.manager import (
     set_manager,
     update_operation_state,
 )
-from aug.storage import service_state
+from aug.storage import StorageError, service_state
 from aug.utils.file_settings import AppSettings, McpServerConfig
 
 
@@ -791,6 +792,52 @@ async def test_reconcile_leaves_an_operation_resolved_meanwhile_alone(db, monkey
     assert (stored.state, stored.detail) == ("failed", "resolved elsewhere")
 
 
+@pytest.mark.asyncio
+async def test_a_failed_reconcile_write_resolves_nothing_and_the_next_boot_reports_all(
+    db, monkeypatch, caplog
+):
+    """The resolutions are one transaction: the second write failing takes the first
+    back too, nothing is reported (nor raised, the boot goes on), and a later
+    reconcile resolves and reports both."""
+    manager = MCPManager()
+    manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
+    await _record("op1")
+    await _record("op2", action="remove", server_name="gone")
+    update_one = service_state._update_one
+    calls = 0
+
+    async def second_fails(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise StorageError("disk I/O error")
+        return await update_one(*args, **kwargs)
+
+    monkeypatch.setattr(service_state, "_update_one", second_fails)
+
+    assert await manager.reconcile_operations() == []
+    assert calls == 2
+    assert [(await _stored(i)).state for i in ("op1", "op2")] == ["restart_pending"] * 2
+    assert "disk I/O error" in caplog.text
+
+    monkeypatch.setattr(service_state, "_update_one", update_one)
+    outcomes = await manager.reconcile_operations()
+
+    assert [o.server_name for o in outcomes] == ["postgres", "gone"]
+    assert all("succeeded" in o.summary for o in outcomes)
+    assert [(await _stored(i)).state for i in ("op1", "op2")] == ["active"] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reconcile_read_does_not_take_the_boot_down(db, monkeypatch):
+    async def refused():
+        raise ConnectionRefusedError(111, "Connect call failed")
+
+    monkeypatch.setattr(mcp_manager, "_operations", refused)
+
+    assert await MCPManager().reconcile_operations() == []
+
+
 # ---------------------------------------------------------------------------
 # record_operation / update_operation_state
 # ---------------------------------------------------------------------------
@@ -810,6 +857,33 @@ async def test_record_operation_persists_and_returns_id(db):
     assert op.state == "saved"
     assert op.interface == "telegram"
     assert op.thread_id == "tg-1"
+
+
+@pytest.mark.asyncio
+async def test_record_operation_never_replaces_an_operation_with_the_same_id(db, monkeypatch):
+    """Short ids collide sooner or later: the next id is drawn, the old record stands."""
+    await _record("aaaaaaaa", state="active", interface="telegram", thread_id="tg-1")
+    drawn = iter(["aaaaaaaa", "bbbbbbbb"])
+    monkeypatch.setattr(
+        mcp_manager.uuid, "uuid4", lambda: SimpleNamespace(hex=next(drawn) + "0" * 24)
+    )
+
+    op_id = await record_operation("remove", "sentry", "saved")
+
+    assert op_id == "bbbbbbbb"
+    old = await _stored("aaaaaaaa")
+    assert (old.server_name, old.state, old.thread_id) == ("postgres", "active", "tg-1")
+    assert (await _stored("bbbbbbbb")).server_name == "sentry"
+
+
+@pytest.mark.asyncio
+async def test_record_operation_gives_up_rather_than_replace(db, monkeypatch):
+    await _record("aaaaaaaa", state="active")
+    monkeypatch.setattr(mcp_manager.uuid, "uuid4", lambda: SimpleNamespace(hex="a" * 32))
+
+    with pytest.raises(RuntimeError, match="no free MCP operation id"):
+        await record_operation("remove", "sentry", "saved")
+    assert (await _stored("aaaaaaaa")).server_name == "postgres"
 
 
 @pytest.mark.asyncio

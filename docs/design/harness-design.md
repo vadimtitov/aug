@@ -162,7 +162,9 @@ the CLI comes inside it, so both move together.
   never reaches the agent. When the login was issued is kept in the database (`service_state`
   `claude_login`): it is
   part of the fingerprint, so each process restarts with the new token at its next
-  turn. An expired or revoked login is the `login` error kind, whose message names
+  turn. It is read on every turn; when that read fails, the last value read stands
+  (with a warning), so a database hiccup neither fails the turn nor restarts a healthy
+  process. An expired or revoked login is the `login` error kind, whose message names
   `/claude_login`.
 - **Turns.** One reader per process maps the SDK's messages onto harness events. A
   turn ends at its result followed by the CLI going idle, so a message injected late

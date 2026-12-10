@@ -223,11 +223,15 @@ only if the row still holds what it read (or inserts the row if none, `ON CONFLI
 NOTHING`); a lost race re-reads, finds the winner's stamp and loses. Of concurrent
 claims exactly one wins (the old load/save let several through).
 
-A database failure while recording a position, claiming or stamping a run is logged and
+A database failure while recording a position, claiming or stamping a run (any error:
+a `StorageError`, a refused connection, a timeout; never a cancellation) is logged and
 never costs the user's turn: an unrecorded position still reaches the agent (it is not
 known to be stale), a failed claim does not wake it (a missed wake is cheaper than one
-per update), a failed stamp lets the run go ahead. Reading or setting the throttle
-(/throttle) raises, as a file error did.
+per update), a failed stamp lets the run go ahead. None of them holds a lock while it
+waits for the database: recording and claiming come before routing, next to the reads
+every incoming message already makes (its context id, its agent version), and the stamp
+is decided under the routing lock but written once it is released. Reading or setting
+the throttle (/throttle) raises, as a file error did.
 
 ## Service state
 
@@ -247,15 +251,27 @@ docstring:
 
 Values are plain JSON in and out; the owners validate them with their own pydantic
 models. `get`, `put` (an upsert), `delete`, `entries(prefix)` (in `created_at` order,
-then key: MCP operations are reconciled in the order they were recorded) and
-`update(key, change)`, the one read-modify-write: `change` maps the current value to the
-new one (or `None` to leave it), atomically — the row locked on PostgreSQL, and written
-only if its `updated_at` is still as read, else read and changed again. Install plans
-(`get_or_build_plan`), operation state changes (`update_operation_state`) and each
-operation `reconcile_operations` resolves (only if it is still unresolved, so one
-resolved meanwhile is neither overwritten nor reported twice) go through it. Strings
-are made storable as events' are (`aug/storage/storable.py`, shared): install plans
-carry registry text.
+then key: MCP operations are reconciled in the order they were recorded),
+`update(key, change)`, the read-modify-write, and `update_many({key: change})`, several
+of them in one transaction (all land or none). `change` maps the current value to the
+new one (or `None` to leave it), atomically: the row locked on PostgreSQL, and written
+only if its `updated_at` is still as read, else read and changed again. Every write
+moves `updated_at` strictly forward, at least a microsecond past the last, whatever the
+clock says: `put` goes through `update`, so an `update` that read the row before a
+`put` never overwrites it. Install plans (`get_or_build_plan`), operation state changes
+(`update_operation_state`) and new operations (`record_operation`: written only where
+no operation has that id yet, else another id is drawn) go through `update`;
+`reconcile_operations` decides every pending operation's outcome first, then writes
+them all with one `update_many`, each only if it is still unresolved (one resolved
+meanwhile is neither overwritten nor reported twice). If that write fails, nothing is
+resolved or reported and the boot goes on: the next boot resolves and reports them.
+Strings are made storable as events' are (`aug/storage/storable.py`, shared): install
+plans carry registry text.
+
+`entries(prefix)` scans the table (`substr` on the key, then a sort), with no index for
+it: the table is deliberately small, a few dozen rows. The MCP operations history is not
+pruned, as it was not in the file; if it ever grows large, the prefix becomes a
+namespace column indexed with `created_at`.
 
 ## Migration 0004
 
@@ -274,7 +290,8 @@ microsecond apart), `mcp.install_plans` and `claude_login.issued_at`. Empty time
 
 Where the old model would have rejected an entry — and with it the whole file, which
 then broke every read of the state — only that entry is skipped, with a warning naming
-it; so is one it accepted that can't be stored (a timestamp out of range, a non-finite
+it; so is one it accepted that can't be stored (a timestamp out of range, in the file
+or once converted to UTC — `0001-01-01T00:00:00+01:00` parses but overflows — a non-finite
 coordinate) and a repeated operation id. A missing file imports nothing; a blank one
 too, with a warning; one that can't be read, or isn't valid JSON (the old loader failed
 on it, as 0002 does), fails the migration naming it. A rerun leaves every key, location

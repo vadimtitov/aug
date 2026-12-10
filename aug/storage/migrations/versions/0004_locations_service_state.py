@@ -316,7 +316,7 @@ def _parse_jobs(document: dict[str, Any], found: _Import) -> None:
             continue  # never ran
         finished = _iso(value)
         if finished is None:
-            _skip(f"{where} → {name}", "is not an ISO time")
+            _skip(f"{where} → {name}", "is not an ISO time in UTC's range")
             continue
         found.state.append((f"job:{name}", {"finished_at": finished}))
 
@@ -449,7 +449,7 @@ def _parse_login(document: dict[str, Any], found: _Import) -> None:
         return  # no login made through AUG
     issued = _iso(login.issued_at)
     if issued is None:
-        _skip("claude_login.issued_at", "is not an ISO time")
+        _skip("claude_login.issued_at", "is not an ISO time in UTC's range")
         return
     found.state.append(("claude_login", {"issued_at": issued}))
 
@@ -569,12 +569,14 @@ def _field(model: type[BaseModel], name: str, value: Any) -> Any:
 
 
 def _iso(value: str) -> str | None:
-    """``value`` as an aware UTC ISO time (a naive one taken as UTC), or ``None``."""
+    """``value`` as an aware UTC ISO time (a naive one taken as UTC), or ``None`` if it
+    is not one or has none: ``0001-01-01T00:00:00+01:00`` parses, but is before the
+    first UTC time a datetime holds (OverflowError)."""
     try:
         stamp = datetime.fromisoformat(value)
-    except ValueError:
+        stamp = stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    stamp = stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
     return stamp.isoformat()
 
 

@@ -22,15 +22,21 @@ Values are plain JSON dicts in and out, made storable on the way in
 (``aug/storage/storable.py``: NUL and lone surrogates as U+FFFD, non-finite floats as
 their names); so are keys, in every function, so a key finds its row however it was
 spelled. ``created_at`` is when the key was first written: ``entries`` lists in that
-order, then by key.
+order, then by key. ``updated_at`` is the row's version: every write (``put`` included)
+moves it strictly forward, which is what makes ``update`` atomic on SQLite.
+
+``entries`` scans the table: it is deliberately small (a few dozen rows), so the prefix
+has no index of its own. The ``mcp_operation:`` history is not pruned, as it was not in
+``state.json``.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aug.storage import schema, storable
 from aug.storage.database import StorageError, get_database
@@ -41,6 +47,10 @@ from aug.storage.timestamps import now, utc
 # between its read and its write. The retry's read happens inside the write lock the
 # failed write took (SQLite) or the row lock (PostgreSQL), so it sees the last write.
 _UPDATE_ATTEMPTS = 3
+
+# What update() calls with a key's value (None: no row) to get the new one (None:
+# leave it).
+Change = Callable[[dict[str, Any] | None], dict[str, Any] | None]
 
 
 @dataclass(frozen=True)
@@ -62,73 +72,40 @@ async def get(key: str) -> dict[str, Any] | None:
 
 async def put(key: str, value: dict[str, Any]) -> None:
     """Set ``key`` to ``value``, creating it if it has no row (an upsert; a new key's
-    ``created_at`` is now, an existing one keeps its own)."""
-    table = schema.ServiceState
-    database = get_database()
-    async with database.session() as session, session.begin():
-        stamp = await now(session)
-        statement = insert_for(database.engine.dialect.name)(table).values(
-            key=storable.text(key),
-            value=storable.json_value(value),
-            created_at=stamp,
-            updated_at=stamp,
-        )
-        statement = statement.on_conflict_do_update(
-            index_elements=[table.key],
-            set_={"value": statement.excluded.value, "updated_at": stamp},
-        )
-        await session.execute(statement)
+    ``created_at`` is now, an existing one keeps its own). Goes through ``update()``,
+    so it moves ``updated_at`` forward like every other write: an ``update()`` that
+    read the row before this write never overwrites it."""
+    await update(key, lambda _: value)
 
 
-async def update(
-    key: str, change: Callable[[dict[str, Any] | None], dict[str, Any] | None]
-) -> dict[str, Any] | None:
+async def update(key: str, change: Change) -> dict[str, Any] | None:
     """Read ``key``, and write what ``change`` makes of its value, as one atomic step:
     ``change(value)`` (``None`` when the key has no row) returns the new value, or
     ``None`` to leave the key as it is. Returns what ``change`` returned, as stored.
 
-    Concurrent updates of one key never lose one another's write: each sees the value
-    the previous one wrote. On PostgreSQL the row is locked from the read to the
-    commit; on both databases the write only lands if the row is still as read (its
+    Concurrent writes of one key never lose one another: each sees the value the
+    previous one wrote. On PostgreSQL the row is locked from the read to the commit;
+    on both databases the write only lands if the row is still as read (its
     ``updated_at``, which every write moves strictly forward), else the row is read
     again and ``change`` called again — so ``change`` may run more than once, must be
     quick, and must not await anything.
     """
-    table = schema.ServiceState
-    stored_key = storable.text(key)
+    return (await update_many({key: change}))[key]
+
+
+async def update_many(changes: Mapping[str, Change]) -> dict[str, dict[str, Any] | None]:
+    """``update()`` of every key in ``changes``, in one transaction: either all their
+    writes land or none does. Returns what each change returned, as stored, under the
+    key it was given as. Keys are taken in sorted order, so two calls that share keys
+    never wait on each other's row locks in a cycle."""
     database = get_database()
+    insert = insert_for(database.engine.dialect.name)
     async with database.session() as session, session.begin():
         stamp = await now(session)
-        for _ in range(_UPDATE_ATTEMPTS):
-            row = (
-                await session.execute(
-                    sa.select(table.value, table.updated_at)
-                    .where(table.key == stored_key)
-                    .with_for_update()
-                )
-            ).first()
-            value = change(row.value if row is not None else None)
-            if value is None:
-                return None
-            value = storable.json_value(value)
-            if row is not None:
-                written = await session.execute(
-                    sa.update(table)
-                    .where(table.key == stored_key, table.updated_at == row.updated_at)
-                    .values(value=value, updated_at=_after(row.updated_at, stamp))
-                    .returning(table.key),
-                    execution_options={"synchronize_session": False},
-                )
-            else:
-                written = await session.execute(
-                    insert_for(database.engine.dialect.name)(table)
-                    .values(key=stored_key, value=value, created_at=stamp, updated_at=stamp)
-                    .on_conflict_do_nothing(index_elements=[table.key])
-                    .returning(table.key)
-                )
-            if written.first() is not None:
-                return value
-    raise StorageError(f"service_state {key!r} kept changing under update()")
+        return {
+            key: await _update_one(session, insert, key, changes[key], stamp)
+            for key in sorted(changes)
+        }
 
 
 async def delete(key: str) -> bool:
@@ -155,6 +132,44 @@ async def entries(prefix: str) -> list[Entry]:
     async with get_database().session() as session:
         rows = await session.scalars(statement)
         return [_entry(row) for row in rows]
+
+
+async def _update_one(
+    session: AsyncSession, insert: Any, key: str, change: Change, stamp: datetime
+) -> dict[str, Any] | None:
+    """One key of ``update_many``, inside its transaction."""
+    table = schema.ServiceState
+    stored_key = storable.text(key)
+    for _ in range(_UPDATE_ATTEMPTS):
+        row = (
+            await session.execute(
+                sa.select(table.value, table.updated_at)
+                .where(table.key == stored_key)
+                .with_for_update()
+            )
+        ).first()
+        value = change(row.value if row is not None else None)
+        if value is None:
+            return None
+        value = storable.json_value(value)
+        if row is not None:
+            written = await session.execute(
+                sa.update(table)
+                .where(table.key == stored_key, table.updated_at == row.updated_at)
+                .values(value=value, updated_at=_after(row.updated_at, stamp))
+                .returning(table.key),
+                execution_options={"synchronize_session": False},
+            )
+        else:
+            written = await session.execute(
+                insert(table)
+                .values(key=stored_key, value=value, created_at=stamp, updated_at=stamp)
+                .on_conflict_do_nothing(index_elements=[table.key])
+                .returning(table.key)
+            )
+        if written.first() is not None:
+            return value
+    raise StorageError(f"service_state {key!r} kept changing under update()")
 
 
 def _after(previous: datetime, stamp: datetime) -> datetime:

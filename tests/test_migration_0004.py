@@ -276,6 +276,45 @@ async def test_legacy_consolidation_keys_become_job_times(
     assert await service_state.get("job:dream_deep") is None
 
 
+@pytest.mark.parametrize(
+    "edge",
+    [
+        "0001-01-01T00:00:00+01:00",  # before datetime.min in UTC
+        "9999-12-31T23:59:59-01:00",  # after datetime.max in UTC
+    ],
+)
+async def test_a_time_utc_cannot_hold_skips_its_entry_alone(
+    at_0003: Database, data_dir: Path, caplog: pytest.LogCaptureFixture, edge: str
+) -> None:
+    """It parses, then overflows on the way to UTC: that entry is skipped with a
+    warning, the rest imports, the file is untouched."""
+    path = data_dir / "state.json"
+    path.write_text(
+        json.dumps(
+            {
+                "jobs": {"dream_light": _LIGHT, "dream_deep": edge},
+                "claude_login": {"issued_at": edge},
+                "mcp": {"operations": [_STATE["mcp"]["operations"][0]]},
+            }
+        )
+    )
+    before = path.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        await at_0003.migrate()
+
+    assert path.read_bytes() == before
+    assert await _revision(at_0003) == database_module._head_revision()
+    assert [e.key for e in await service_state.entries("")] == [
+        "job:dream_light",
+        "mcp_operation:op2",
+    ]
+    warnings = [r.getMessage() for r in caplog.records if r.name == _LOGGER]
+    assert any("jobs → dream_deep" in w for w in warnings)
+    assert any("claude_login.issued_at" in w for w in warnings)
+    assert len(warnings) == 2
+
+
 async def test_a_file_from_before_locations_imports_its_jobs_alone(
     at_0003: Database, data_dir: Path
 ) -> None:

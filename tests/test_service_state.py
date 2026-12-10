@@ -2,6 +2,7 @@
 when TEST_POSTGRES_URL is set (each test in a fresh database at the newest migration)."""
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -123,6 +124,76 @@ async def test_concurrent_first_updates_of_a_new_key_create_it_once(store: Datab
 
     stored = await service_state.get("plan")
     assert all(result == stored for result in results)
+
+
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every write in service_state reads the same "now", as a coarse or stepped-back
+    clock would give it."""
+    fixed = datetime(2026, 12, 10, 12, tzinfo=UTC)
+
+    async def frozen(session) -> datetime:
+        await session.connection()
+        return fixed
+
+    monkeypatch.setattr(service_state, "now", frozen)
+
+
+async def test_every_write_moves_the_version_forward_even_on_a_frozen_clock(
+    store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_clock(monkeypatch)
+    await service_state.put("k", {"n": 0})
+    [first] = await service_state.entries("k")
+    await service_state.put("k", {"n": 1})
+    [second] = await service_state.entries("k")
+    await service_state.update("k", lambda v: {"n": 2})
+    [third] = await service_state.entries("k")
+
+    assert first.updated_at < second.updated_at < third.updated_at
+    assert first.created_at == third.created_at
+
+
+async def test_a_put_between_an_updates_read_and_its_write_is_not_lost(
+    store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another connection's put lands after update() read the row and before it
+    writes, on a frozen clock: the update must see it (SQLite: its write misses and it
+    reads again) or wait for it (PostgreSQL: the row lock holds the put until the
+    update commits). Either way neither write is lost: 100 + 1, or 100 last."""
+    _freeze_clock(monkeypatch)
+    await service_state.put("counter", {"n": 0})
+    url = store.engine.url.render_as_string(hide_password=False)
+    local = threading.local()  # the other thread's own Database (an engine per loop)
+    monkeypatch.setattr(service_state, "get_database", lambda: getattr(local, "database", store))
+
+    async def put_elsewhere() -> None:
+        local.database = Database(url)
+        try:
+            await service_state.put("counter", {"n": 100})
+        finally:
+            await local.database.dispose()
+
+    writer = threading.Thread(target=asyncio.run, args=(put_elsewhere(),))
+    reads = []
+
+    def increment(value: dict | None) -> dict:
+        reads.append(value)
+        if len(reads) == 1:
+            writer.start()
+            writer.join(timeout=2)  # PostgreSQL: still waiting for the row lock
+        return {"n": value["n"] + 1}
+
+    written = await service_state.update("counter", increment)
+    await asyncio.to_thread(writer.join)
+    stored = await service_state.get("counter")
+
+    if store.engine.dialect.name == "sqlite":
+        assert reads == [{"n": 0}, {"n": 100}]
+        assert written == stored == {"n": 101}
+    else:
+        assert reads == [{"n": 0}]
+        assert written == {"n": 1}
+        assert stored == {"n": 100}
 
 
 # ── what PostgreSQL can't store ──────────────────────────────────────────────

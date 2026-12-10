@@ -189,6 +189,7 @@ class ClaudeCodeHarness(Harness):
         self._opening: dict[str, asyncio.Lock] = {}
         self._early: dict[str, list[Content]] = {}  # injected before the session took it
         self._limits: dict[str, LimitUsage] = {}  # the plan's usage windows, latest seen
+        self._login = ""  # the /claude_login issue time last read; "": none (yet)
 
     # -- Harness -----------------------------------------------------------------------
 
@@ -449,7 +450,6 @@ class ClaudeCodeHarness(Harness):
         )
 
     async def _fingerprint(self, record: _Record) -> str:
-        login = await service_state.get(LOGIN_STATE_KEY)
         setup = {
             "prompt": record.prompt,
             "skills": record.skills,
@@ -461,9 +461,23 @@ class ClaudeCodeHarness(Harness):
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
             # A new login (/claude_login) restarts the process with the new token.
-            "login": (login or {}).get("issued_at", ""),
+            "login": await self._current_login(),
         }
         return hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()
+
+    async def _current_login(self) -> str:
+        """When the current /claude_login was issued ("" if never), read on every turn.
+        When the read fails, the last value read stands, with a warning: a database
+        hiccup must neither fail the turn nor restart a healthy process (as a change
+        to "" would).  A login renewed meanwhile is picked up by the first read that
+        works."""
+        try:
+            login = await service_state.get(LOGIN_STATE_KEY)
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("claude login not read, keeping the last one seen: %r", e)
+            return self._login
+        self._login = (login or {}).get("issued_at", "")
+        return self._login
 
     async def _env(self) -> dict[str, str]:
         env = {

@@ -63,6 +63,9 @@ _TRANSPORT_DEAD_EXCEPTIONS = (anyio.ClosedResourceError, anyio.BrokenResourceErr
 _OPERATION_PREFIX = "mcp_operation:"
 # Operations whose config change was made, but whose restart has not been checked.
 _UNRESOLVED = ("saved", "restart_pending")
+# Ids record_operation draws before giving up: each one taken has a chance of about
+# (operations recorded) / 2**32.
+_ID_ATTEMPTS = 5
 
 
 def _is_connection_closed(exc: BaseException) -> bool:
@@ -118,6 +121,19 @@ class McpOperationOutcome:
     summary: str
     interface: str = ""
     thread_id: str = ""
+
+
+@dataclass(frozen=True)
+class _Resolution:
+    """How an unresolved operation ended, as reconcile_operations decided it."""
+
+    succeeded: bool
+    detail: str = ""  # why it failed; "" when it succeeded
+    tool_count: int = 0  # tools the installed server serves
+
+    @property
+    def state(self) -> str:
+        return "active" if self.succeeded else "failed"
 
 
 @dataclass
@@ -178,55 +194,69 @@ class MCPManager:
         (``saved`` or ``restart_pending`` — either way the config change is
         already on disk and was attempted this boot). Returns one outcome per
         resolved operation, for the caller to deliver back to whoever requested it.
+
+        Never raises. Every outcome is decided first (from this boot's health and
+        the config), then all of them are written in one transaction, each only if
+        its operation is still unresolved: what another writer resolved stands, and
+        is not reported twice. When reading or writing fails, a warning is logged
+        and nothing is returned; the operations stay unresolved, so the next boot
+        resolves and reports them. Nothing is written on a boot with nothing to
+        resolve.
         """
-        # Each operation is resolved by one atomic update, which leaves it alone if
-        # it is no longer unresolved: what another writer resolved stands, and is not
-        # reported twice. Nothing is written on a boot with nothing to resolve.
-        pending = [op for op in await _operations() if op.state in _UNRESOLVED]
-        if not pending:
+        try:
+            pending = [op for op in await _operations() if op.state in _UNRESOLVED]
+            if not pending:
+                return []
+            configured_names = {s.name for s in load_settings().mcp_servers}
+            decided = {op.id: self._decide(op, configured_names) for op in pending}
+            resolved = await _resolve_operations(
+                {op_id: (d.state, d.detail) for op_id, d in decided.items()}
+            )
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("mcp operations not reconciled, the next boot retries: %r", e)
             return []
 
-        configured_names = {s.name for s in load_settings().mcp_servers}
-
         outcomes = []
-        for op in pending:
-            health = self.health.get(op.server_name)
-            if op.action == "remove":
-                # Both must be true: gone from config (nobody will ever
-                # reconnect it) and not an active session (nothing is
-                # actually still serving tools) — a server that's merely
-                # disabled or mid-failure but still listed in settings.json
-                # is not a completed removal.
-                still_configured = op.server_name in configured_names
-                still_active = health is not None and health.status == "active"
-                succeeded = not still_configured and not still_active
-                failure_detail = (
-                    "server is still in configuration"
-                    if still_configured
-                    else "server is still connected after restart"
-                )
-            else:
-                succeeded = health is not None and health.status == "active"
-                failure_detail = health.error if health else "server not found after restart"
-
-            resolved = await _set_operation_state(
-                op.id,
-                "active" if succeeded else "failed",
-                "" if succeeded else failure_detail,
-                only_from=_UNRESOLVED,
-            )
-            if resolved is None:
+        for op in pending:  # in the order they were recorded
+            written = resolved.get(op.id)
+            if written is None:
                 continue
-            tool_count = health.tool_count if (succeeded and health) else 0
+            decision = decided[op.id]
             outcomes.append(
                 McpOperationOutcome(
-                    server_name=resolved.server_name,
-                    summary=_operation_summary(resolved, succeeded, tool_count),
-                    interface=resolved.interface,
-                    thread_id=resolved.thread_id,
+                    server_name=written.server_name,
+                    summary=_operation_summary(written, decision.succeeded, decision.tool_count),
+                    interface=written.interface,
+                    thread_id=written.thread_id,
                 )
             )
         return outcomes
+
+    def _decide(self, op: McpOperation, configured_names: set[str]) -> _Resolution:
+        """How *op* ended, judged from this boot's health and the config."""
+        health = self.health.get(op.server_name)
+        if op.action == "remove":
+            # Both must be true: gone from config (nobody will ever
+            # reconnect it) and not an active session (nothing is
+            # actually still serving tools) — a server that's merely
+            # disabled or mid-failure but still listed in settings.json
+            # is not a completed removal.
+            still_configured = op.server_name in configured_names
+            still_active = health is not None and health.status == "active"
+            if not still_configured and not still_active:
+                return _Resolution(succeeded=True)
+            return _Resolution(
+                succeeded=False,
+                detail="server is still in configuration"
+                if still_configured
+                else "server is still connected after restart",
+            )
+        if health is not None and health.status == "active":
+            return _Resolution(succeeded=True, tool_count=health.tool_count)
+        return _Resolution(
+            succeeded=False,
+            detail=health.error if health else "server not found after restart",
+        )
 
     async def _load_one(self, cfg: McpServerConfig) -> None:
         conn = _ServerConnection(name=cfg.name)
@@ -414,19 +444,29 @@ def get_manager() -> MCPManager | None:
 async def record_operation(
     action: str, server_name: str, state: str, *, interface: str = "", thread_id: str = ""
 ) -> str:
-    """Persist a new MCP operation record. Returns its id."""
-    op_id = uuid.uuid4().hex[:8]
-    operation = McpOperation(
-        id=op_id,
-        action=action,
-        server_name=server_name,
-        state=state,
-        created_at=time.time(),
-        interface=interface,
-        thread_id=thread_id,
-    )
-    await service_state.put(_OPERATION_PREFIX + op_id, operation.model_dump())
-    return op_id
+    """Persist a new MCP operation record. Returns its id.
+
+    The id is short (8 hex digits) and operations are never pruned, so it can collide:
+    the record is only written where no operation has that id yet, else a new id is
+    drawn. An existing operation is never replaced."""
+    for _ in range(_ID_ATTEMPTS):
+        op_id = uuid.uuid4().hex[:8]
+        operation = McpOperation(
+            id=op_id,
+            action=action,
+            server_name=server_name,
+            state=state,
+            created_at=time.time(),
+            interface=interface,
+            thread_id=thread_id,
+        ).model_dump()
+        written = await service_state.update(
+            _OPERATION_PREFIX + op_id,
+            lambda current, new=operation: new if current is None else None,
+        )
+        if written is not None:
+            return op_id
+    raise RuntimeError(f"no free MCP operation id after {_ID_ATTEMPTS} attempts")
 
 
 async def update_operation_state(op_id: str, state: str, detail: str = "") -> None:
@@ -446,12 +486,34 @@ async def _operations() -> list[McpOperation]:
     return [McpOperation.model_validate(entry.value) for entry in entries]
 
 
-async def _set_operation_state(
-    op_id: str, state: str, detail: str, *, only_from: tuple[str, ...] | None = None
-) -> McpOperation | None:
-    """Set the operation's state and detail in one atomic update, if it exists (and,
-    given ``only_from``, is still in one of those states). Returns the operation as
-    written, or None if nothing was."""
+async def _set_operation_state(op_id: str, state: str, detail: str) -> None:
+    """Set the operation's state and detail in one atomic update, if it exists."""
+    await service_state.update(_OPERATION_PREFIX + op_id, _state_change(state, detail))
+
+
+async def _resolve_operations(
+    resolutions: dict[str, tuple[str, str]],
+) -> dict[str, McpOperation]:
+    """Set each operation's (state, detail) — those still unresolved only — in one
+    transaction. Returns the operations written, by id."""
+    written = await service_state.update_many(
+        {
+            _OPERATION_PREFIX + op_id: _state_change(state, detail, only_from=_UNRESOLVED)
+            for op_id, (state, detail) in resolutions.items()
+        }
+    )
+    return {
+        key.removeprefix(_OPERATION_PREFIX): McpOperation.model_validate(value)
+        for key, value in written.items()
+        if value is not None
+    }
+
+
+def _state_change(
+    state: str, detail: str, *, only_from: tuple[str, ...] | None = None
+) -> service_state.Change:
+    """The change that sets an operation's state and detail, if it exists (and, given
+    ``only_from``, is still in one of those states)."""
 
     def change(value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is None:
@@ -461,8 +523,7 @@ async def _set_operation_state(
             return None
         return op.model_copy(update={"state": state, "detail": detail}).model_dump()
 
-    written = await service_state.update(_OPERATION_PREFIX + op_id, change)
-    return McpOperation.model_validate(written) if written is not None else None
+    return change
 
 
 def _operation_summary(op: McpOperation, succeeded: bool, tool_count: int) -> str:
