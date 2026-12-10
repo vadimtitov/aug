@@ -25,13 +25,25 @@ os.environ.setdefault("OAUTH_ENCRYPTION_KEY", "A" * 43 + "=")  # 32 zero-ish byt
 
 
 # aug imports only after the env vars above are set.
+from aug.core import transcript as transcript_module
 from aug.core.harness import Address, ToolContext, TurnContext
+from aug.core.transcript import Transcripts
 from aug.storage import Database
 from aug.storage import database as database_module
 from aug.storage.database import alembic_config
 from aug.utils.storage import file_store
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
+
+
+@pytest.fixture(autouse=True)
+async def _transcripts(monkeypatch) -> AsyncIterator[None]:
+    """A transcript manager of the test's own (``transcript_module.transcripts``),
+    closed by the database fixtures before they dispose of the database, and here
+    otherwise."""
+    monkeypatch.setattr(transcript_module, "transcripts", Transcripts())
+    yield
+    await _close_transcripts(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +77,7 @@ async def db(_migrated_sqlite, tmp_path, monkeypatch) -> AsyncIterator[Database]
     database = Database(f"sqlite+aiosqlite:///{path}")
     monkeypatch.setattr(database_module, "_database", database)
     yield database
+    await _close_transcripts(monkeypatch)
     await database.dispose()
 
 
@@ -91,6 +104,7 @@ async def store(
         database = Database(f"sqlite+aiosqlite:///{path}")
         monkeypatch.setattr(database_module, "_database", database)
         yield database
+        await _close_transcripts(monkeypatch)
         await database.dispose()
         return
 
@@ -105,6 +119,7 @@ async def store(
         monkeypatch.setattr(database_module, "_database", database)
         yield database
     finally:
+        await _close_transcripts(monkeypatch)
         await database.dispose()
         await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
         await admin.close()
@@ -137,6 +152,7 @@ async def legacy_import(
         return database
 
     yield boot
+    await _close_transcripts(monkeypatch)
     for database in opened:
         await database.dispose()
 
@@ -203,6 +219,12 @@ def fake_hushed(tmp_path, monkeypatch) -> Path:
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return log
+
+
+async def _close_transcripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the test's transcript writer — soon, when the test left its database hung."""
+    monkeypatch.setattr(transcript_module, "_CLOSE_SECONDS", 0.5)
+    await transcript_module.transcripts.close()
 
 
 def _dsn(url: str) -> str:

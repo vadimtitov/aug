@@ -116,11 +116,10 @@ def api(monkeypatch):
 
 
 @pytest.fixture
-def harness(workspace, tmp_path, monkeypatch, api, fake_hushed):
+def harness(workspace, tmp_path, monkeypatch, api, fake_hushed, db):
     monkeypatch.setattr(codex_runtime, "WORKSPACE_DIR", workspace)
     monkeypatch.setattr(codex_runtime, "SKILLS_DIR", workspace / "skills")
     monkeypatch.setattr(codex_harness, "WORKSPACE_DIR", workspace)
-    monkeypatch.setattr("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts")
     monkeypatch.setenv("API_KEY", "aug-secret")  # AUG's own: must never reach Codex
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no skills of this machine's user
     workspace.mkdir(parents=True, exist_ok=True)

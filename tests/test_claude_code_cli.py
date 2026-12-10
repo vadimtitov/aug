@@ -96,10 +96,9 @@ def api(monkeypatch):
 
 
 @pytest.fixture
-def harness(workspace, tmp_path, monkeypatch, api):
+def harness(workspace, tmp_path, monkeypatch, api, db):
     monkeypatch.setattr(cc, "WORKSPACE_DIR", workspace)
     monkeypatch.setattr(cc, "SKILLS_DIR", workspace / "skills")
-    monkeypatch.setattr("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts")
     # No hushed here: the rewrite is marked instead, so the test sees it happen.
     monkeypatch.setattr(
         "aug.core.harness.claude_code.guard.hushed_command", lambda c: f"echo REWRITTEN; {c}"

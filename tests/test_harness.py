@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -21,6 +22,7 @@ from langgraph.errors import GraphRecursionError
 
 from aug.api.interfaces.base import IncomingMessage, TextContent
 from aug.api.interfaces.rest import RestApiInterface
+from aug.core import transcript
 from aug.core.agents.base_agent import BaseAgent
 from aug.core.agents.chat_agent import AugAgent
 from aug.core.harness import (
@@ -67,6 +69,8 @@ from aug.core.reflexes import ReflexOutput
 from aug.core.run import AGENT_RUN_CONFIG_KEY, AgentRun, run_registry
 from aug.core.state import AgentState, AgentStateUpdate
 from aug.core.tools.approval import requires_approval
+from aug.storage import StorageError
+from tests.fixtures.storage import slow_session_close, transcript_records
 from tests.harness_fakes import ScriptedHarness
 
 TURN = TurnContext(
@@ -84,9 +88,9 @@ async def _collect(stream: AsyncIterator) -> list:
 
 
 @pytest.fixture(autouse=True)
-def transcripts(tmp_path):
-    with patch("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts"):
-        yield tmp_path / "transcripts"
+def transcripts_in_the_database(db):
+    """Every turn's record goes to the test's own database."""
+    return db
 
 
 @pytest.fixture(autouse=True)
@@ -134,7 +138,7 @@ async def test_the_harness_turn_ended_is_passed_through_once() -> None:
     assert TextDelta(text="never") not in events
 
 
-async def test_turn_is_written_to_the_conversation_transcript(transcripts) -> None:
+async def test_turn_is_written_to_the_conversation_transcript() -> None:
     harness = ScriptedHarness(
         [
             ToolStarted(id="r1", name="note", args={"text": "x"}),
@@ -143,7 +147,7 @@ async def test_turn_is_written_to_the_conversation_transcript(transcripts) -> No
     )
     await _collect(harness.run(_msg("hello"), "tg-1-0", TURN))
 
-    records = [json.loads(line) for line in (transcripts / "tg-1.jsonl").read_text().splitlines()]
+    records = await transcript_records("tg-1")
     assert [r["event"] for r in records] == ["turn_started", "tool_started", "turn_ended"]
     assert records[0]["text"] == "hello"
     assert records[1]["tool"] == "note"
@@ -151,7 +155,7 @@ async def test_turn_is_written_to_the_conversation_transcript(transcripts) -> No
     assert {r["context_id"] for r in records} == {"tg-1-0"}
 
 
-async def test_transcript_logs_files_both_ways_without_their_bytes(transcripts, tmp_path) -> None:
+async def test_transcript_logs_files_both_ways_without_their_bytes(tmp_path) -> None:
     photo = tmp_path / "photo.jpg"
     photo.write_bytes(b"jpeg bytes")
     chart = tmp_path / "chart.png"
@@ -166,8 +170,8 @@ async def test_transcript_logs_files_both_ways_without_their_bytes(transcripts, 
 
     await _collect(ScriptedHarness([sent]).run(message, "tg-1-0", TURN))
 
-    raw = (transcripts / "tg-1.jsonl").read_text()
-    records = [json.loads(line) for line in raw.splitlines()]
+    records = await transcript_records("tg-1")
+    raw = json.dumps(records, default=str)
     [received] = records[0]["files"]
     file_sent = next(r for r in records if r["event"] == "file_sent")
     assert received == {
@@ -181,13 +185,101 @@ async def test_transcript_logs_files_both_ways_without_their_bytes(transcripts, 
     assert "jpeg bytes" not in raw and "png bytes" not in raw
 
 
-async def test_a_failing_transcript_never_fails_the_turn(transcripts) -> None:
-    transcripts.parent.mkdir(exist_ok=True)
-    transcripts.write_text("a file where the directory should be")
+async def test_a_failing_transcript_never_fails_the_turn(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def broken(*_: object) -> None:
+        raise StorageError("database is down")
 
+    monkeypatch.setattr("aug.storage.events.insert", broken)
+
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
+        assert await transcript.transcripts.flush(5)
+
+    assert events[-1] == TurnEnded()
+    assert caplog.records
+    for record in caplog.records:
+        assert record.getMessage().startswith("transcript write failed:")
+        assert "conversations=tg-1" in record.getMessage()
+
+
+async def test_a_record_that_cannot_be_stored_is_dropped_and_the_turn_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        events = await _collect(
+            ScriptedHarness(
+                [ToolStarted(id="t1", name="x", args={(1, 2): "tuple key"}), TextDelta(text="hi")]
+            ).run(_msg("x"), "c1", TURN)
+        )
+
+    assert events[-1] == TurnEnded()
+    assert [r["event"] for r in await transcript_records("tg-1")] == ["turn_started", "turn_ended"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "transcript record dropped conversation=tg-1 kind=tool_started: it cannot be stored"
+    ]
+
+
+async def test_a_hung_database_never_holds_the_turn_up(monkeypatch) -> None:
+    async def hung(*_: object) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr("aug.storage.events.insert", hung)
+
+    started = time.monotonic()
     events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
 
     assert events[-1] == TurnEnded()
+    assert time.monotonic() - started < 0.5
+
+
+async def test_a_slow_session_close_never_holds_the_turn_up(monkeypatch) -> None:
+    """SQLAlchemy finishes closing a session even when cancelled: the turn must not
+    wait for that, however long it takes."""
+    slow_session_close(monkeypatch, 2.0)
+
+    started = time.monotonic()
+    events = await _collect(
+        ScriptedHarness([ToolStarted(id="t1", name="x", args={}), TextDelta(text="hi")]).run(
+            _msg("x"), "c1", TURN
+        )
+    )
+
+    assert events[-1] == TurnEnded()
+    assert time.monotonic() - started < 0.5
+    # Written all the same, once the database lets them be.
+    assert [r["event"] for r in await transcript_records("tg-1")] == [
+        "turn_started",
+        "tool_started",
+        "turn_ended",
+    ]
+
+
+async def test_stop_during_a_hung_write_cancels_the_turn_promptly(monkeypatch) -> None:
+    writing = asyncio.Event()
+
+    async def hung(*_: object) -> None:
+        writing.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr("aug.storage.events.insert", hung)
+
+    class Thinking(ScriptedHarness):
+        async def _run(self, message, context_id, turn) -> AsyncIterator:
+            yield TextDelta(text="hi")
+            await asyncio.sleep(3600)  # still going when /stop comes
+
+    async def consume() -> None:
+        await _collect(Thinking().run(_msg("x"), "c1", TURN))
+
+    task = asyncio.create_task(consume())
+    await writing.wait()
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - started < 0.2
 
 
 def test_error_text_per_kind() -> None:

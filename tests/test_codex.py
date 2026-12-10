@@ -1129,8 +1129,7 @@ async def test_a_server_that_will_not_trust_the_guard_is_not_used(tmp_path):
 
 
 @pytest.fixture
-def harness(tmp_path, monkeypatch) -> CodexHarness:
-    monkeypatch.setattr("aug.core.transcript.TRANSCRIPTS_DIR", tmp_path / "transcripts")
+def harness(tmp_path, monkeypatch, db) -> CodexHarness:
     monkeypatch.setattr(codex_harness, "session_prompt", lambda *args, **kwargs: "the prompt")
     run_registry.clear()
     profile = CodexProfile(model="m", effort="low", tools=[])

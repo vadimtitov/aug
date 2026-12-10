@@ -22,8 +22,10 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     DateTime,
     Index,
+    Integer,
     LargeBinary,
     MetaData,
     PrimaryKeyConstraint,
@@ -80,6 +82,34 @@ class Conversation(Base):
     session: Mapped[int] = mapped_column(server_default=text("0"))
     created_at: Mapped[datetime]
     updated_at: Mapped[datetime]
+
+
+class Event(Base):
+    """AUG's append-only record of every turn (``aug/storage/events.py``): one row per
+    record — a turn started or ended, a tool started, an approval asked for or
+    answered, a file sent, a reflex run — in append order (``id``). ``data`` holds the
+    record's own fields (its text, tool, files…), as JSON.
+
+    No foreign key to ``conversations``: most conversations have no row there."""
+
+    __tablename__ = "events"
+
+    # BIGINT on PostgreSQL (a BIGSERIAL: its default is a sequence, it is not an
+    # identity column); SQLite autoincrements only an INTEGER PRIMARY KEY.
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True
+    )
+    conversation_id: Mapped[str]
+    context_id: Mapped[str]
+    kind: Mapped[str]
+    at: Mapped[datetime]
+    data: Mapped[dict[str, Any]]
+
+    __table_args__ = (
+        # A conversation's events in order, and its last ones (scanned backwards): the
+        # window recent_messages picks a session's messages from.
+        Index("events_conversation_id_id_idx", "conversation_id", "id"),
+    )
 
 
 class Reminder(Base):
