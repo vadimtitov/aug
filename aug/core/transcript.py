@@ -97,10 +97,11 @@ class Transcripts:
     that commits late cannot land after records queued behind it.
 
     ``close()`` leaves it stopped: the writer cancelled, what is still queued dropped.
-    Nothing but ``add()`` starts a writer — never a callback, so nothing is written
-    after ``close()`` returns until a record is appended again — and ``add()`` starts
-    one only once the last writer and its stuck INSERT are gone; until then it drops
-    the record, so a queued record always has a writer that will take it.
+    Nothing but ``add()`` starts a writer — never a callback, so no INSERT starts after
+    ``close()`` returns until a record is appended again (one it left behind may still
+    complete) — and ``add()`` starts one only once the last writer and its stuck INSERT
+    are gone; until then it drops the record, so a queued record always has a writer
+    that will take it.
 
     Records are numbered as they are queued; ``_written`` is the number of the last one
     the writer is done with (inserted or dropped), so "has record k been written?" is
@@ -187,24 +188,30 @@ class Transcripts:
 
     async def close(self) -> None:
         """Write what is queued (up to ``_CLOSE_SECONDS``), then stop the writer —
-        before the database is disposed; nothing is inserted after this returns.
-        Records appended meanwhile are dropped (counted).  Bounded even when the
-        database hangs: a running INSERT is cancelled and left behind, what is still
-        queued is dropped, and the writer is waited for at most ``_STOP_SECONDS``."""
+        before the database is disposed.  No new INSERT starts after this returns
+        (until a record is appended again); one already running, cancelled and left
+        behind, may still complete.  Records appended meanwhile are dropped (counted).
+        Bounded even when the database hangs: a running INSERT is cancelled and left
+        behind, what is still queued is dropped, and the writer is waited for at most
+        ``_STOP_SECONDS``.  Cancelled during the wait for the queue, it still stops the
+        writer and drops the queue, then lets the cancellation through."""
         self._bind()
         writer = self._writer
         if writer is None or writer.done():
             return
         self._closing = True
+        written = False
         try:
             written = await self._wait_written(self._queued, _CLOSE_SECONDS)
+        finally:
             self._stopped = True
             writer.cancel()
-            await asyncio.wait({writer}, timeout=_STOP_SECONDS)
-            if not written:
-                self._give_up_queue()
-        finally:
-            self._closing = False
+            try:
+                await asyncio.wait({writer}, timeout=_STOP_SECONDS)
+            finally:
+                if not written:
+                    self._give_up_queue()
+                self._closing = False
 
     def _give_up_queue(self) -> None:
         """Drop (and count) what is still queued once the writer is cancelled, and

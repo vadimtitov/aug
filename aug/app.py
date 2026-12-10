@@ -56,7 +56,7 @@ from aug.core.registry import (
 from aug.core.skill_deps import warm_all_skills
 from aug.core.transcript import transcripts
 from aug.core.workspace import init_workspace
-from aug.storage import get_database, open_database, set_database
+from aug.storage import Database, get_database, open_database, set_database
 from aug.utils.app_ref import set_app
 from aug.utils.logging import configure_logging, set_correlation_id
 from aug.utils.ratelimit import RateLimiter
@@ -238,10 +238,7 @@ async def lifespan(app: FastAPI):
             await app.state.browser_view_hub.aclose()
             await mcp_manager.aclose()
     finally:
-        # The transcript's queued records, written (within a bound) while the
-        # database is still there.
-        await transcripts.close()
-        await database.dispose()
+        await _close_storage(database)
     logger.info("AUG shutdown complete.")
 
 
@@ -296,3 +293,13 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+async def _close_storage(database: Database) -> None:
+    """Close the transcript — its queued records written (within a bound) while the
+    database is still there — then dispose the database, even if that close raises
+    or is cancelled."""
+    try:
+        await transcripts.close()
+    finally:
+        await database.dispose()

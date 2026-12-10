@@ -373,6 +373,45 @@ async def test_nothing_is_written_after_a_timed_out_close(
     assert writers.most == 1 and inserts.most == 1
 
 
+async def test_a_close_cancelled_during_its_flush_still_stops_the_writer(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The task awaiting close() is cancelled while it waits for a held INSERT: the
+    writer is still stopped and the queue dropped (counted), the cancellation goes
+    through, and once the held INSERT finishes nothing more is written."""
+    monkeypatch.setattr(transcript_module, "_BATCH", 1)
+    monkeypatch.setattr(transcript_module, "_STOP_SECONDS", SOON)
+    close = HeldClose(monkeypatch)
+    writers = Running(monkeypatch, Transcripts, "_write")
+    inserts = Running(monkeypatch, events, "insert")
+    dropped_before = transcripts.dropped
+    t = Transcript("tg-1")
+    for text in ("held", "queued 1", "queued 2"):
+        t.append("tool_started", "s1", text=text)
+    await close.until_entered()
+
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        closing = asyncio.create_task(transcripts.close())
+        await until(lambda: transcripts._closing)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+    assert [r.getMessage() for r in caplog.records] == [
+        "transcript: 3 record(s) not written by shutdown, 2 of them dropped from the queue"
+    ]
+    assert transcripts.dropped - dropped_before == 2
+    assert transcripts._stopped and not transcripts._closing
+    assert await transcripts.flush(0)
+    assert (writers.now, inserts.now) == (0, 1)
+
+    await close.finish()
+    await until(lambda: transcripts._stuck is None)
+    assert (writers.now, inserts.now) == (0, 0)
+    assert (writers.calls, inserts.calls) == (1, 1)
+    assert [r["text"] for r in await transcript_records("tg-1")] == ["held"]
+
+
 async def test_an_append_waits_for_the_insert_close_gave_up_on(monkeypatch) -> None:
     """Appended while the INSERT close gave up on still runs: dropped, no writer
     starts; appended once it has finished: written."""
