@@ -22,6 +22,7 @@ from langgraph.errors import GraphRecursionError
 
 from aug.api.interfaces.base import IncomingMessage, TextContent
 from aug.api.interfaces.rest import RestApiInterface
+from aug.core import transcript
 from aug.core.agents.base_agent import BaseAgent
 from aug.core.agents.chat_agent import AugAgent
 from aug.core.harness import (
@@ -68,7 +69,6 @@ from aug.core.reflexes import ReflexOutput
 from aug.core.run import AGENT_RUN_CONFIG_KEY, AgentRun, run_registry
 from aug.core.state import AgentState, AgentStateUpdate
 from aug.core.tools.approval import requires_approval
-from aug.core.transcript import transcripts
 from aug.storage import StorageError
 from tests.fixtures.storage import slow_session_close, transcript_records
 from tests.harness_fakes import ScriptedHarness
@@ -195,7 +195,7 @@ async def test_a_failing_transcript_never_fails_the_turn(
 
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
         events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
-        assert await transcripts.flush(5)
+        assert await transcript.transcripts.flush(5)
 
     assert events[-1] == TurnEnded()
     assert caplog.records

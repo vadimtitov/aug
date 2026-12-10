@@ -155,14 +155,18 @@ answer in 30 s is cancelled and left to finish (its records count as lost, thoug
 may still land) — until it has, the writer drops the batches it takes from the queue
 rather than start another INSERT, so a late commit never lands out of order. At
 shutdown the writer gets up to 5 s to write what is queued (records appended meanwhile
-are dropped), then up to 1 s to stop, before the engine is disposed; no new writer
-starts while the old one or its INSERT still runs. Every drop is counted and logged
-(the untried ones at most once a minute per reason). A read (`Transcript.recent`) first gives the writer up to 1 s to write the
+are dropped), then up to 1 s to stop, before the engine is disposed: no new INSERT
+starts after that until a record is appended again, though one left behind may still
+complete; no new writer starts while the old one or its INSERT still runs. Every drop
+is counted and logged (the untried ones at most once a minute per reason).
+
+A read (`Transcript.recent`) first gives the writer up to 1 s to write the
 conversation's queued records, then runs in a task of its own and is given up on at
 3 s in all — left to finish in the background — and returns no history. A
 conversation has one read at a time: while one runs (a left-behind one until its
-cleanup is done), its other reads return no history at once. (`asyncio.timeout` around the call would not bound it: SQLAlchemy
-finishes closing a session even when its task is cancelled.)
+cleanup is done), its other reads return no history at once. Tasks of their own,
+because `asyncio.timeout` around the call would not bound it: SQLAlchemy finishes
+closing a session even when its task is cancelled.
 
 Migration `0003` created it and imported every `data/transcripts/*.jsonl`, in
 file-name order and each file in line order (so `id` order is the files' order): the

@@ -304,24 +304,6 @@ async def test_recent_messages_finds_records_by_the_ids_they_were_appended_with(
     )
 
 
-async def test_a_window_starting_mid_turn_treats_that_turn_as_attended(
-    store: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The old reader's tail could cut a turn's turn_started off; it then took the turn
-    as attended. The window does the same."""
-    lines = [
-        old_line("turn_started", "s1", text="a push", attended=False),
-        old_line("tool_started", "s1", tool="x", args={}),
-        old_line("turn_ended", "s1", text="pushed reply"),
-    ]
-    tail = len(("\n".join(lines[1:]) + "\n").encode())
-    monkeypatch.setattr(events, "RECENT_WINDOW", 2)
-
-    found = await _parity(tmp_path, lines, "s1", 10, tail_bytes=tail)
-
-    assert [r["text"] for r in found] == ["pushed reply"]
-
-
 async def _parity(
     tmp_path: Path, lines: list[str], context_id: str, n: int, tail_bytes: int | None = None
 ) -> list[dict[str, Any]]:

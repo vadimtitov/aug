@@ -24,7 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aug.core.transcript import transcripts
+from aug.core import transcript
 from aug.storage import Database, get_database, schema
 from aug.storage import database as database_module
 from aug.storage.database import MIGRATIONS_DIR, migration_options
@@ -213,7 +213,7 @@ async def transcript_records(conversation_id: str) -> list[dict[str, Any]]:
     """The conversation's ``events`` rows, in order, each in the shape of the old
     transcript file's line: ``at``, ``event`` (its kind), ``context_id``, then its data.
     Once the transcript writer has written what is queued."""
-    assert await transcripts.flush(5), "the transcript writer did not catch up"
+    assert await transcript.transcripts.flush(5), "the transcript writer did not catch up"
     table = schema.Event
     async with get_database().session() as session:
         rows = await session.scalars(

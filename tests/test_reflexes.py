@@ -192,51 +192,9 @@ async def test_a_reflex_sees_the_sessions_earlier_messages_without_the_current_o
 
 
 # ---------------------------------------------------------------------------
-# Transcript.recent()  (the query itself: tests/test_events.py)
+# The history a reflex gets  (Transcript.recent: tests/test_transcript.py; the
+# query itself: tests/test_events.py)
 # ---------------------------------------------------------------------------
-
-
-async def test_recent_returns_the_sessions_last_messages_oldest_first(transcripts) -> None:
-    t = Transcript("tg-1")
-    for i in range(4):
-        t.append("turn_started", "s1", text=f"q{i}")
-        t.append("tool_started", "s1", tool="x")
-        t.append("turn_ended", "s1", text=f"a{i}")
-    t.append("turn_started", "s0", text="other session")
-    t.append("turn_ended", "s1", text="")  # a turn that said nothing
-
-    records = await t.recent("s1", 3)
-
-    assert [(r.kind, r.data["text"]) for r in records] == [
-        ("turn_ended", "a2"),
-        ("turn_started", "q3"),
-        ("turn_ended", "a3"),
-    ]
-
-
-async def test_recent_leaves_out_turns_nobody_was_there_for(transcripts) -> None:
-    t = Transcript("tg-1")
-    t.append("turn_started", "s1", text="turn off the hall light", attended=True)
-    t.append("turn_ended", "s1", text="Done.")
-    t.append("turn_started", "s1", text="Scheduled task: check the weather", attended=False)
-    t.append("turn_ended", "s1", text="Synced.")
-
-    records = await t.recent("s1", 4)
-
-    assert [r.data["text"] for r in records] == ["turn off the hall light", "Done."]
-
-
-async def test_recent_with_no_transcript_is_empty(transcripts) -> None:
-    assert await Transcript("tg-1").recent("s1", 3) == []
-
-
-async def test_recent_is_empty_when_the_database_fails(monkeypatch) -> None:
-    async def broken(*_: object) -> None:
-        raise StorageError("database is down")
-
-    monkeypatch.setattr("aug.storage.events.recent_messages", broken)
-
-    assert await Transcript("tg-1").recent("s1", 3) == []
 
 
 async def test_recent_gives_up_on_a_hung_database(monkeypatch) -> None:

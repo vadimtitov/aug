@@ -1,20 +1,8 @@
 """AUG's own append-only record of every turn, kept in the ``events`` table.
 
-Written by ``Harness.run()`` whatever the harness, so the record looks the same on
-every harness.  It is never fed back to the agent: compaction does not touch it, and
-only search, the memory jobs and reflexes (for the last few messages) read it.
-
-The record never costs a turn anything.  ``Transcript.append`` only queues a record:
-one background writer (``transcripts``) inserts the queue in order, so a slow, hung or
-down database never holds a turn or ``/stop`` up; what it cannot write is logged and
-dropped.  ``Transcript.recent`` waits a bounded time, whatever the database does, and
-gives up with ``[]``.
-
-asyncio.timeout() around a database call is not such a bound: SQLAlchemy finishes
-closing a session even when its task is cancelled (``_run_to_completion``), so the
-cancelled call returns only once the database lets it.  Hence the queue, and INSERTs
-and reads in tasks of their own that are left behind, not waited for, when they take
-too long.
+Written by ``Harness.run()`` the same way on every harness; never fed back to the agent.
+It never costs a turn anything: ``append`` only queues, ``recent`` is bounded in time.
+The writer's and the read's contract: ``docs/design/storage.md``, "Events".
 """
 
 import asyncio
@@ -60,9 +48,8 @@ class Transcript:
         self.conversation_id = conversation_id
 
     def append(self, kind: str, context_id: str, **fields: Any) -> None:
-        """Queue one record, to be written after every record queued before it.  Never
-        raises and never waits: a record that cannot be stored (or, later, written) is
-        logged and dropped, never the reason a turn fails or stalls."""
+        """Queue one record, written after every record queued before it.  Never raises
+        or waits: a record that cannot be stored (or written) is logged and dropped."""
         try:
             record = events.prepare(self.conversation_id, context_id, kind, fields)
         except Exception:
@@ -76,48 +63,45 @@ class Transcript:
         transcripts.add(record)
 
     async def recent(self, context_id: str, n: int) -> list[Event]:
-        """The last *n* messages of session *context_id*, oldest first: its
-        ``turn_started`` and ``turn_ended`` records with text, from turns someone was
-        there for (see ``events.recent_messages``).  [] when they can't be read within
-        ``_READ_SECONDS``."""
+        """``events.recent_messages`` of session ``context_id``; [] when they can't be
+        read within ``_READ_SECONDS``."""
         return await transcripts.recent(self.conversation_id, context_id, n)
 
 
 class Transcripts:
-    """Every conversation's transcript in the database, as the harness uses it: records
-    written in the background in the order they were queued, reads bounded in time.
-    One per process (``transcripts``); it starts itself on first use and stops with
-    ``close()``.
+    """Every conversation's transcript, as the harness uses it: records written in the
+    background in the order they were queued, reads bounded in time.  One per process
+    (``transcripts``); the writer starts on the first record and stops with ``close()``.
 
-    One writer (``_write``) at a time takes the queue in order and runs one INSERT at a
-    time, each in a task of its own that it waits for at most ``_WRITE_SECONDS``.  One
-    that takes longer is cancelled and left to finish (``_stuck``): its records count as
-    lost, and until it has finished the writer drops what it takes from the queue
-    rather than start another INSERT — so at most one INSERT is ever running, and one
-    that commits late cannot land after records queued behind it.
-
-    ``close()`` leaves it stopped: the writer cancelled, what is still queued dropped.
-    Nothing but ``add()`` starts a writer — never a callback, so no INSERT starts after
-    ``close()`` returns until a record is appended again (one it left behind may still
-    complete) — and ``add()`` starts one only once the last writer and its stuck INSERT
-    are gone; until then it drops the record, so a queued record always has a writer
-    that will take it.
-
-    Records are numbered as they are queued; ``_written`` is the number of the last one
-    the writer is done with (inserted or dropped), so "has record k been written?" is
-    ``_written >= k``.  Every map is keyed by the conversation id as stored
-    (``events.storable_id``), however the caller spelled it.
+    Why tasks of their own: ``asyncio.timeout()`` around a database call does not bound
+    it, since SQLAlchemy finishes closing a session even when its task is cancelled.  So
+    an INSERT or a read that takes too long is cancelled and left behind, not awaited.
+    Invariants: at most one INSERT runs at a time — while one left behind (``_stuck``)
+    still runs, the writer drops what it takes rather than start another, so a late
+    commit never lands after records queued behind it; only ``add()`` starts a writer,
+    and only once the last writer and ``_stuck`` are gone.  Records are numbered as they
+    are queued; ``_written`` is the last one the writer is done with (inserted or
+    dropped).  Every map is keyed by ``events.storable_id``, however the caller spelled
+    the id.
     """
 
     def __init__(self) -> None:
         self.dropped = 0  # records dropped without being tried, ever
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._reset()
+        self._queue: asyncio.Queue[tuple[int, NewEvent]] = asyncio.Queue(_QUEUE_SIZE)
+        self._writer: asyncio.Task[None] | None = None
+        self._stuck: asyncio.Task[None] | None = None  # a timed-out INSERT still running
+        self._closing = False
+        self._stopped = False  # close() cancelled the writer; add() clears it
+        self._queued = 0
+        self._written = 0
+        self._last_of: dict[str, int] = {}  # conversation → its last queued record
+        self._progress = asyncio.Event()  # set (and replaced) whenever _written moves
+        # conversation → its read, from before it starts until it is done
+        self._reads: dict[str, asyncio.Task[list[Event]] | None] = {}
+        self._unreported: dict[str, tuple[int, float]] = {}  # reason → (count, last warned)
 
     def add(self, record: NewEvent) -> None:
-        """Queue ``record``.  Dropped (and said so, now and then) when the queue is full
-        or ``close()`` is running."""
-        self._bind()
+        """Queue ``record``, or drop it (counted, warned now and then)."""
         if self._closing:
             self._drop(1, _CLOSING)
             return
@@ -139,16 +123,11 @@ class Transcripts:
         self._start_writer()
 
     async def recent(self, conversation_id: str, context_id: str, n: int) -> list[Event]:
-        """``events.recent_messages`` within ``_READ_SECONDS``, or [].
-
-        First gives the writer up to ``_FLUSH_SECONDS`` to write the records already
-        queued for the conversation (the previous turn's, so they are read back).  One
-        read per conversation at a time, in a task of its own: past the deadline it is
-        cancelled and left to finish in the background, and until it has (cleanup
-        included) the conversation's reads return [] at once."""
+        """``events.recent_messages`` within ``_READ_SECONDS``, or [] — after up to
+        ``_FLUSH_SECONDS`` for the conversation's queued records to be written.  One
+        read per conversation at a time; while one runs, the others return [] at once."""
         if n <= 0:
             return []
-        self._bind()
         key = events.storable_id(conversation_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _READ_SECONDS
@@ -164,38 +143,28 @@ class Transcripts:
         try:
             done, _ = await asyncio.wait({read}, timeout=max(0.0, deadline - loop.time()))
         except asyncio.CancelledError:
-            self._abandon_read(key, read)
+            read.cancel()
             raise
         if not done:
-            self._abandon_read(key, read)
+            read.cancel()
             logger.warning(
                 "transcript read failed conversation=%s: no answer within %.1fs",
                 key,
                 _READ_SECONDS,
             )
             return []
-        try:
-            return read.result()
-        except Exception:
-            logger.warning("transcript read failed conversation=%s", key, exc_info=True)
-            return []
+        return [] if read.exception() is not None else read.result()
 
     async def flush(self, seconds: float) -> bool:
-        """Wait up to ``seconds`` for every record queued so far to be written
-        (or dropped); whether they were."""
-        self._bind()
+        """Whether every record queued so far was written (or dropped) within ``seconds``."""
         return await self._wait_written(self._queued, seconds)
 
     async def close(self) -> None:
-        """Write what is queued (up to ``_CLOSE_SECONDS``), then stop the writer —
-        before the database is disposed.  No new INSERT starts after this returns
-        (until a record is appended again); one already running, cancelled and left
-        behind, may still complete.  Records appended meanwhile are dropped (counted).
-        Bounded even when the database hangs: a running INSERT is cancelled and left
-        behind, what is still queued is dropped, and the writer is waited for at most
-        ``_STOP_SECONDS``.  Cancelled during the wait for the queue, it still stops the
-        writer and drops the queue, then lets the cancellation through."""
-        self._bind()
+        """Write what is queued (up to ``_CLOSE_SECONDS``), then stop the writer (up to
+        ``_STOP_SECONDS``) — before the database is disposed.  No new INSERT starts
+        after this returns until a record is appended again; one already running, left
+        behind, may still complete.  Records appended meanwhile, and what is still
+        queued when it gives up or is cancelled, are dropped (counted)."""
         writer = self._writer
         if writer is None or writer.done():
             return
@@ -214,8 +183,8 @@ class Transcripts:
                 self._closing = False
 
     def _give_up_queue(self) -> None:
-        """Drop (and count) what is still queued once the writer is cancelled, and
-        settle it as written, so no reader waits for it: shutdown is giving up."""
+        """Drop (count) what is still queued and settle it as written, so no reader
+        waits for it."""
         unwritten = self._queued - self._written
         queued = 0
         while not self._queue.empty():
@@ -233,8 +202,7 @@ class Transcripts:
         self._progress = asyncio.Event()
 
     async def _write(self) -> None:
-        """The writer: take the queue, in order, a batch at a time, and insert each
-        batch (see the class docstring for when it is dropped instead)."""
+        """The writer: the queue in order, a batch per INSERT."""
         queue = self._queue
         while True:
             batch = [await queue.get()]
@@ -253,10 +221,8 @@ class Transcripts:
             self._progress = asyncio.Event()
 
     async def _insert(self, records: list[NewEvent]) -> None:
-        """Insert ``records`` in a task of its own, waited for at most
-        ``_WRITE_SECONDS``; past that (or when the writer is cancelled) it is cancelled
-        and left behind as ``_stuck``.  Logs what fails; never raises but
-        ``CancelledError``."""
+        """Insert ``records`` in a task of its own, waited for at most ``_WRITE_SECONDS``,
+        then left behind as ``_stuck``.  Never raises but ``CancelledError``."""
         insert = asyncio.get_running_loop().create_task(events.insert(records))
         conversations = ",".join(sorted({record.conversation_id for record in records}))
         try:
@@ -282,14 +248,10 @@ class Transcripts:
             )
 
     def _leave_stuck(self, insert: asyncio.Task[None], count: int, conversations: str) -> None:
-        """Cancel ``insert`` without waiting for it and remember it until it has
-        finished (whatever it then did), then let writing go on."""
         insert.cancel()
         self._stuck = insert
 
         def finished(task: asyncio.Task[None]) -> None:
-            if self._stuck is not task:  # the loop it ran in is gone (tests)
-                return
             self._stuck = None
             if not task.cancelled() and task.exception() is not None:
                 logger.warning(
@@ -302,8 +264,6 @@ class Transcripts:
         insert.add_done_callback(finished)
 
     def _start_writer(self) -> None:
-        """Start the writer (only ``add()`` calls this) unless one is running, or a
-        stuck INSERT, or ``close()``."""
         if (
             self._closing
             or self._stuck is not None
@@ -316,37 +276,24 @@ class Transcripts:
         )
 
     def _start_read(self, key: str, context_id: str, n: int) -> asyncio.Task[list[Event]]:
-        """Take the conversation's read slot and start its read in a task that frees
-        the slot when it is done, cleanup included."""
+        """Take the conversation's read slot and start its read; the slot is freed, and
+        what the read failed with logged, once it is done, cleanup included."""
         self._reads[key] = None
         read = asyncio.get_running_loop().create_task(events.recent_messages(key, context_id, n))
         self._reads[key] = read
 
         def finished(task: asyncio.Task[list[Event]]) -> None:
-            if self._reads.get(key) is task:
-                del self._reads[key]
+            del self._reads[key]
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning(
+                    "transcript read failed conversation=%s", key, exc_info=task.exception()
+                )
 
         read.add_done_callback(finished)
         return read
 
-    def _abandon_read(self, key: str, read: asyncio.Task[list[Event]]) -> None:
-        """Cancel ``read`` without waiting for it; it keeps the conversation's read
-        slot until it is done, and what it fails with is logged."""
-        read.cancel()
-
-        def finished(task: asyncio.Task[list[Event]]) -> None:
-            if not task.cancelled() and task.exception() is not None:
-                logger.warning(
-                    "abandoned transcript read failed conversation=%s",
-                    key,
-                    exc_info=task.exception(),
-                )
-
-        read.add_done_callback(finished)
-
     async def _wait_written(self, number: int, seconds: float) -> bool:
-        """Wait up to ``seconds`` until record ``number`` is written (or
-        dropped); whether it was."""
+        """Whether record ``number`` was written (or dropped) within ``seconds``."""
         try:
             async with asyncio.timeout(seconds):
                 while self._written < number:
@@ -356,8 +303,8 @@ class Transcripts:
         return True
 
     def _drop(self, count: int, why: str) -> None:
-        """Count ``count`` records dropped untried because ``why``; say so at most once
-        per ``_DROPPED_WARNING_SECONDS`` for each reason."""
+        """Count ``count`` records dropped untried because ``why``; warn at most once per
+        ``_DROPPED_WARNING_SECONDS`` for each reason."""
         self.dropped += count
         unreported, reported_at = self._unreported.get(why, (0, -math.inf))
         unreported += count
@@ -368,28 +315,6 @@ class Transcripts:
             )
             unreported, reported_at = 0, now
         self._unreported[why] = (unreported, reported_at)
-
-    def _bind(self) -> None:
-        """Start afresh when the running event loop is not the one the queue was made
-        in (a queue, a task and an event belong to one loop; tests run many)."""
-        loop = asyncio.get_running_loop()
-        if self._loop is not loop:
-            self._loop = loop
-            self._reset()
-
-    def _reset(self) -> None:
-        self._queue: asyncio.Queue[tuple[int, NewEvent]] = asyncio.Queue(_QUEUE_SIZE)
-        self._writer: asyncio.Task[None] | None = None
-        self._stuck: asyncio.Task[None] | None = None  # a timed-out INSERT still running
-        self._closing = False
-        self._stopped = False  # close() cancelled the writer; add() clears it
-        self._queued = 0
-        self._written = 0
-        self._last_of: dict[str, int] = {}  # conversation → its last queued record
-        self._progress = asyncio.Event()  # set (and replaced) whenever _written moves
-        # conversation → its read, from before it starts until it is done
-        self._reads: dict[str, asyncio.Task[list[Event]] | None] = {}
-        self._unreported: dict[str, tuple[int, float]] = {}  # reason → (count, last warned)
 
 
 transcripts = Transcripts()

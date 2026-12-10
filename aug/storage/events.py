@@ -63,12 +63,9 @@ class NewEvent:
 
 
 def prepare(conversation_id: str, context_id: str, kind: str, data: dict[str, Any]) -> NewEvent:
-    """The record of ``kind`` with ``data`` for session ``context_id`` of the
-    conversation, made storable and stamped with the current time: when it happened,
-    however long it then waits to be inserted. (Not ``timestamps.now``: nothing compares
-    ``at`` with the database's state, and a record queued behind a slow database must
-    keep the time it was made.) Raises what ``json.dumps`` raises for ``data`` it
-    cannot serialise (``TypeError``, ``ValueError``)."""
+    """The record, made storable and stamped with the time it was made — not
+    ``timestamps.now``: a record queued behind a slow database keeps the time it
+    happened.  Raises what ``json.dumps`` raises for ``data`` it cannot serialise."""
     return NewEvent(
         conversation_id=storable_id(conversation_id),
         context_id=_storable(context_id),
@@ -107,19 +104,12 @@ async def recent_messages(conversation_id: str, context_id: str, n: int) -> list
     """The last ``n`` messages of session ``context_id``, oldest first: its
     ``turn_started`` and ``turn_ended`` records with a non-empty ``text``, from turns
     someone was there for (``attended`` of the turn's ``turn_started``, true when
-    absent; a push's or a job's prompt is not something the user said).
+    absent; a turn that began before the window counts as attended).
 
-    Looks only at the conversation's last ``RECENT_WINDOW`` records — every session's,
-    every kind — and then picks the session's messages from them, as the old reader
-    took the transcript file's last 256 KB and then filtered it. So a long history
-    costs no more than a short one, a session the conversation has long moved on from
-    finds nothing, and a turn that began before the window counts as attended. The
-    window counts records where the old one counted bytes: about as far back for
-    records of average size; further back through big records (long replies, large
-    tool arguments), less far through small ones.
-
-    The ids are made storable as ``append`` makes them, so the ids a record was
-    appended with find it.
+    Looks only at the conversation's last ``RECENT_WINDOW`` records, every session's,
+    then filters by session — as the old reader took the conversation file's tail, so
+    a long history costs no more than a short one (see docs/design/storage.md,
+    "Events").  The ids are made storable as ``append`` makes them.
     """
     if n <= 0:
         return []
@@ -158,9 +148,8 @@ def storable_id(value: str) -> str:
 
 
 def _storable(value: Any) -> Any:
-    """``value`` (JSON-shaped: dicts, lists, strings, numbers…) with every string, keys
-    included, cleared of what PostgreSQL cannot store — NUL and lone surrogates become
-    U+FFFD — and non-finite floats as their names."""
+    """``value`` (JSON-shaped) as ``storable_id`` makes strings, keys included, with
+    non-finite floats as their names."""
     if isinstance(value, str):
         return _UNSTORABLE.sub("�", value)
     if isinstance(value, dict):

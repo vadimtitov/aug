@@ -4,40 +4,16 @@ Revision ID: 0003
 Revises: 0002
 Create Date: 2026-12-10
 
-Creates ``events`` (and its index) unless the database has them, then imports every
-``*.jsonl`` file in ``DATA_DIR/transcripts``, in file-name order, each in line order,
-so ``id`` order is the files' order — unless ``events`` already has rows, which only a
-re-run finds (``alembic_version`` cleared by hand): they hold the import already.
+Creates ``events`` unless present, then imports every ``DATA_DIR/transcripts/*.jsonl``
+in file-name order, each in line order (skipped when ``events`` already has rows: a
+re-run). One transaction, on SQLite too: a failure rolls everything back. The files
+are only read, never changed; they are removed by hand (docs/design/storage.md, Events).
+Each is streamed a line at a time; a malformed line (not UTF-8, not a JSON object with a
+parseable ``at`` and string ``event`` and ``context_id``) is skipped, with one warning
+per file; a directory or file that cannot be read fails the migration, naming it.
 
-- the file's stem → ``conversation_id``. That is the conversation id itself for every
-  id AUG makes (``tg-…``, ``rest-<uuid>``); the old writer replaced any other
-  character with ``_``, which cannot be undone, so such a file is imported under its
-  stem as it is;
-- each line's ``at`` → ``at`` (an offset-less one is taken as UTC), ``event`` →
-  ``kind``, ``context_id`` → ``context_id``, and every other field → ``data``, as the
-  line has it.
-
-PostgreSQL refuses NUL in text and JSON, and a lone UTF-16 surrogate cannot be encoded:
-both become U+FFFD in every string, keys included, as AUG's live writes do; a
-non-finite float (``NaN``…, which ``json.dumps`` writes but JSON cannot hold) becomes
-its name.
-
-Each file is streamed: read line by line (split on ``\\n`` only, what the writer ended
-each with), its rows inserted a batch at a time as the batch fills, so memory does not
-grow with a file's size. A line is skipped — the old reader skipped such lines
-silently — when it is not valid UTF-8 (a crash mid-write can leave a cut multibyte
-character on the last line; no line is imported with characters replaced), not JSON,
-not an object, or lacks a parseable ``at``, a string ``event`` or a string
-``context_id``; one warning per file gives their count and first line numbers. A
-directory or file that cannot be read (permissions, I/O error) fails the migration,
-and the boot, naming it; the transaction is rolled back, so the next boot imports
-everything once it can be read. No directory at all: nothing to import.
-
-The files are only read: never written, moved or deleted. They stay on disk until
-removed by hand once the upgrade is verified (docs/design/storage.md → Events).
-
-The whole migration is one transaction, on SQLite too (``migrations/env.py``).
-``downgrade()`` (development only) drops ``events``; it never touches the files.
+The sanitising is a frozen copy of ``aug.storage.events``': a migration must keep doing
+what it did when it shipped, whatever the live code becomes.
 """
 
 import json
