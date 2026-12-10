@@ -249,7 +249,9 @@ async def test_a_timed_out_insert_holds_back_writing_until_it_has_finished(
         ]
     assert transcript_module.transcripts.dropped == 2
     assert inserts.calls == 2 and inserts.most == 1
-    assert any("tg-1" in warning for warning in warnings(caplog))  # the one given up on
+    given_up, dropped = warnings(caplog)
+    assert "tg-1" in given_up and "1 record(s)" in given_up
+    assert transcript_module._INSERT_STUCK in dropped and "2 record(s)" in dropped
 
 
 async def test_close_writes_what_is_queued(monkeypatch) -> None:
@@ -289,30 +291,39 @@ async def test_close_is_bounded_when_the_database_hangs(
         await transcript_module.transcripts.close()
 
     assert time.monotonic() - started < 0.4
-    assert len(warnings(caplog)) == 1  # the record not written
+    [not_written] = warnings(caplog)
+    assert "by shutdown" in not_written
+    assert "1 record(s)" in not_written and "0 of them" in not_written
     release.set()  # the cancelled insert finishes before the test's loop closes
     await until(lambda: inserts.now == 0)
 
 
-async def test_records_appended_during_close_are_dropped(monkeypatch) -> None:
+async def test_records_appended_during_close_are_dropped(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
     close = HeldClose(monkeypatch)
     writers = Running(monkeypatch, Transcripts, "_write")
     t = Transcript("tg-1")
     t.append("turn_started", "s1", text="queued")
     await close.until_entered()
 
-    closing = asyncio.create_task(transcript_module.transcripts.close())
-    await until(lambda: transcript_module.transcripts._closing)
-    t.append("turn_ended", "s1", text="during close")
-    close.release.set()
-    await closing
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        closing = asyncio.create_task(transcript_module.transcripts.close())
+        await until(lambda: transcript_module.transcripts._closing)
+        t.append("turn_ended", "s1", text="during close")
+        close.release.set()
+        await closing
 
     assert transcript_module.transcripts.dropped == 1
+    [dropped] = warnings(caplog)
+    assert transcript_module._CLOSING in dropped and "1 record(s)" in dropped
     assert [r["text"] for r in await transcript_records("tg-1")] == ["queued"]
     assert writers.calls == 1
 
 
-async def test_nothing_is_written_after_a_timed_out_close(monkeypatch) -> None:
+async def test_nothing_is_written_after_a_timed_out_close(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Close gives up on an INSERT whose session's close is held, with batches queued
     behind it: they are dropped; a record appended while that INSERT still runs is
     dropped too; once it finishes nothing starts — no INSERT, no writer — until a
@@ -328,8 +339,12 @@ async def test_nothing_is_written_after_a_timed_out_close(monkeypatch) -> None:
         t.append("tool_started", "s1", text=text)
     await close.until_entered()
 
-    await transcript_module.transcripts.close()
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        await transcript_module.transcripts.close()
     assert transcript_module.transcripts.dropped == 3
+    [not_written] = warnings(caplog)
+    assert "by shutdown" in not_written
+    assert "4 record(s)" in not_written and "3 of them" in not_written
     assert await transcript_module.transcripts.flush(0)  # nobody waits for what was given up
     assert (writers.now, inserts.now) == (0, 1)  # only the INSERT left behind runs
 
@@ -348,7 +363,9 @@ async def test_nothing_is_written_after_a_timed_out_close(monkeypatch) -> None:
     assert writers.most == 1 and inserts.most == 1
 
 
-async def test_a_close_cancelled_during_its_flush_still_stops_the_writer(monkeypatch) -> None:
+async def test_a_close_cancelled_during_its_flush_still_stops_the_writer(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """The task awaiting close() is cancelled while it waits for a held INSERT: the
     writer is still stopped and the queue dropped (counted), the cancellation goes
     through, and once the held INSERT finishes nothing more is written."""
@@ -362,13 +379,17 @@ async def test_a_close_cancelled_during_its_flush_still_stops_the_writer(monkeyp
         t.append("tool_started", "s1", text=text)
     await close.until_entered()
 
-    closing = asyncio.create_task(transcript_module.transcripts.close())
-    await until(lambda: transcript_module.transcripts._closing)
-    closing.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await closing
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        closing = asyncio.create_task(transcript_module.transcripts.close())
+        await until(lambda: transcript_module.transcripts._closing)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
 
     assert transcript_module.transcripts.dropped == 2
+    [not_written] = warnings(caplog)
+    assert "by shutdown" in not_written
+    assert "3 record(s)" in not_written and "2 of them" in not_written
     assert await transcript_module.transcripts.flush(0)
     assert (writers.now, inserts.now) == (0, 1)
 
@@ -419,7 +440,9 @@ async def test_a_cancelled_read_returns_promptly_despite_a_slow_session_close(
     await until(lambda: not transcript_module.transcripts._reads)
 
 
-async def test_one_read_per_conversation_at_a_time(monkeypatch) -> None:
+async def test_one_read_per_conversation_at_a_time(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Concurrent reads while the first one's session closes slowly: only it runs and
     is given up on at the bound, the others return [] at once; the slot frees only
     when it is really done, and reads then work again."""
@@ -433,9 +456,13 @@ async def test_one_read_per_conversation_at_a_time(monkeypatch) -> None:
         started = time.monotonic()
         return await t.recent("s1", 5), time.monotonic() - started
 
-    results = await asyncio.gather(*(timed() for _ in range(5)))
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        results = await asyncio.gather(*(timed() for _ in range(5)))
 
     assert [found for found, _ in results] == [[]] * 5
+    logged = warnings(caplog)
+    assert sum("read skipped conversation=tg-1" in w for w in logged) == 4
+    assert sum("read failed conversation=tg-1: no answer within" in w for w in logged) == 1
     assert max(seconds for _, seconds in results) < 0.4  # the first: the bound
     assert sorted(seconds for _, seconds in results)[3] < 0.05  # all but the first
     assert reads.calls == 1
