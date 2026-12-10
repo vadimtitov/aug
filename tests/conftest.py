@@ -25,13 +25,24 @@ os.environ.setdefault("OAUTH_ENCRYPTION_KEY", "A" * 43 + "=")  # 32 zero-ish byt
 
 
 # aug imports only after the env vars above are set.
+from aug.core import transcript as transcript_module
 from aug.core.harness import Address, ToolContext, TurnContext
+from aug.core.transcript import transcripts
 from aug.storage import Database
 from aug.storage import database as database_module
 from aug.storage.database import alembic_config
 from aug.utils.storage import file_store
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
+
+
+@pytest.fixture(autouse=True)
+async def _transcript_writer(monkeypatch) -> AsyncIterator[None]:
+    """The transcript writer (a background task, once a record is queued) stops with
+    the test's event loop — soon, when a test left its database hung."""
+    yield
+    monkeypatch.setattr(transcript_module, "_CLOSE_SECONDS", 0.5)
+    await transcripts.close()
 
 
 @pytest.fixture(autouse=True)

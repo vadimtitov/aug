@@ -8,6 +8,7 @@ the newest revision as AUG's boot does.
 import json
 import logging
 import os
+import tracemalloc
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
@@ -31,6 +32,8 @@ from tests.fixtures.storage import schema_differences, transcript_records
 from tests.fixtures.transcripts import as_old_records, old_line, old_recent, without_at
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
+# chmod cannot keep root out.
+_needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
 _LOGGER = "aug.storage.migrations.0003"
 
 _T0 = datetime(2026, 11, 3, 8, 0, tzinfo=UTC)
@@ -45,7 +48,8 @@ def _at(minutes: int) -> datetime:
 # there for, unicode (U+2028 among it, which str.splitlines() would split on), a NUL
 # and a lone surrogate as the writer escaped them, and the lines a crash or a hand edit
 # leaves: a truncated last line, a non-object, records without a usable at, event or
-# context_id, and bytes that are not UTF-8.
+# context_id, and a line with a byte that is not UTF-8 (skipped, never imported with
+# the byte replaced).
 _TG_LINES: list[str | bytes] = [
     old_line(
         "turn_started",
@@ -87,7 +91,7 @@ _TG_LINES: list[str | bytes] = [
     b'"context_id": "tg-111-1", "text": "bad \xff byte"}',
     '{"at": "2026-11-03T08:08:00+00:00", "event": "turn_ended", "context_id": "tg-1',
 ]
-_TG_SKIPPED = [8, 11, 12, 13, 14, 17]
+_TG_SKIPPED = [8, 11, 12, 13, 14, 16, 17]
 
 
 @pytest.fixture(
@@ -192,12 +196,11 @@ async def test_imports_every_transcript_in_file_and_line_order(
         "turn_started",
         "turn_ended",
         "turn_started",
-        "turn_ended",
     ]
-    # Sanitised: the NUL and the lone surrogate; the bad byte decoded as U+FFFD.
+    # Sanitised: the NUL and the lone surrogate. The line with a bad byte is skipped.
     assert tg[6]["text"] == "Kitchen is off.\ufffd 日本"
     assert tg[9]["text"] == "lone \ufffd surrogate"
-    assert tg[10]["text"] == "bad \ufffd byte"
+    assert not any("byte" in str(r.get("text")) for r in tg)
     assert tg[2]["args"] == {"command": "ls\u2028-la"}
 
     assert [r["text"] for r in await transcript_records(f"rest-{_REST_ID}")] == ["hello", "hi"]
@@ -209,16 +212,16 @@ async def test_imports_every_transcript_in_file_and_line_order(
         ids = (await conn.execute(sa.text("SELECT conversation_id FROM events ORDER BY id"))).all()
     order = [conversation for (conversation,) in ids]
     assert order == sorted(order, key=lambda c: (f"{c}.jsonl", 0))
-    assert len(order) == 11 + 2 + 1
+    assert len(order) == 10 + 2 + 1
 
     messages = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == _LOGGER]
     assert messages == [
         (
             logging.WARNING,
-            f"Transcript {transcripts / 'tg-111.jsonl'}: skipped 6 malformed line(s):"
-            " 8, 11, 12, 13, 14, 17",
+            f"Transcript {transcripts / 'tg-111.jsonl'}: skipped 7 malformed line(s):"
+            " 8, 11, 12, 13, 14, 16, 17",
         ),
-        (logging.INFO, "Imported 14 event(s) from 4 transcript file(s)"),
+        (logging.INFO, "Imported 13 event(s) from 4 transcript file(s)"),
     ]
 
 
@@ -227,7 +230,8 @@ async def test_the_imported_history_reads_as_the_old_reader_read_the_file(
 ) -> None:
     """recent_messages on the import finds what the old reader found in the file — the
     file without the lines the import skips (the old reader also took a record with no
-    ``at``, the fixture's "no at" line), its strings sanitised as the import does."""
+    ``at``, the fixture's "no at" line, and the line with a bad byte, decoded with
+    U+FFFD), its strings sanitised as the import does."""
     await at_0002.migrate()
 
     path = tmp_path / "importable.jsonl"
@@ -291,24 +295,105 @@ async def test_many_malformed_lines_are_counted_and_the_first_few_listed(
     assert len(await transcript_records("tg-6")) == 1
 
 
+@_needs_permissions
 async def test_an_unreadable_file_fails_the_migration_naming_it(
-    at_0002: Database, transcripts: Path, monkeypatch: pytest.MonkeyPatch
+    at_0002: Database, transcripts: Path
 ) -> None:
     broken = transcripts / "tg-222.jsonl"
-    read_bytes = Path.read_bytes
+    before = _files(transcripts)
+    broken.chmod(0)
+    try:
+        with pytest.raises(MigrationError, match=f"Transcript {broken} cannot be read"):
+            await at_0002.migrate()
 
-    def failing(self: Path) -> bytes:
-        if self == broken:
-            raise PermissionError(13, "Permission denied", str(self))
-        return read_bytes(self)
+        assert await _revision(at_0002) == "0002"
+        assert "events" not in await _tables(at_0002)
+    finally:
+        broken.chmod(0o644)
 
-    monkeypatch.setattr(Path, "read_bytes", failing)
+    assert _files(transcripts) == before
+    await at_0002.migrate()
+    assert await _count(at_0002) == 13
 
-    with pytest.raises(MigrationError, match=f"Transcript {broken} cannot be read"):
+
+@_needs_permissions
+async def test_an_unreadable_directory_fails_the_migration_naming_it(
+    at_0002: Database, transcripts: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Path.glob() would have listed nothing and the import been skipped for good."""
+    before = _files(transcripts)
+    transcripts.chmod(0)
+    try:
+        with pytest.raises(
+            MigrationError, match=f"Transcript directory {transcripts} cannot be read"
+        ):
+            await at_0002.migrate()
+
+        assert await _revision(at_0002) == "0002"
+        assert "events" not in await _tables(at_0002)
+    finally:
+        transcripts.chmod(0o755)
+
+    # Fixed: the next boot imports everything.
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await at_0002.migrate()
+    assert await _revision(at_0002) == "0003"
+    assert await _count(at_0002) == 13
+    assert "Imported 13 event(s) from 4 transcript file(s)" in caplog.messages
+    assert _files(transcripts) == before
+
+
+async def test_a_line_that_is_not_utf8_is_skipped_and_reported(
+    at_0002: Database, data_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A valid record with a stray byte, and a last line a crash cut mid-character:
+    both skipped and reported, every other line imported, the file untouched."""
+    directory = data_dir / "transcripts"
+    directory.mkdir()
+    cut = old_line("turn_ended", "c", _at(3), text="日本").encode()
+    cut = cut[: cut.index("本".encode()) + 1]  # one byte of a three-byte character
+    path = directory / "tg-7.jsonl"
+    path.write_bytes(
+        old_line("turn_started", "c", _at(0), text="first").encode()
+        + b"\n"
+        + old_line("turn_ended", "c", _at(1), text="stray").encode().replace(b"stray", b"st\xfeay")
+        + b"\n"
+        + old_line("turn_started", "c", _at(2), text="third ü").encode()
+        + b"\n"
+        + cut
+    )
+    before = path.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
         await at_0002.migrate()
 
-    assert await _revision(at_0002) == "0002"
-    assert "events" not in await _tables(at_0002)
+    assert [r["text"] for r in await transcript_records("tg-7")] == ["first", "third ü"]
+    assert caplog.messages == [f"Transcript {path}: skipped 2 malformed line(s): 2, 4"]
+    assert path.read_bytes() == before
+
+
+async def test_the_import_streams_a_large_file(at_0002: Database, data_dir: Path) -> None:
+    """Memory does not grow with the file: ~20 MB of transcript, imported with a peak
+    far below the file's size (holding it whole, decoded and parsed, took several
+    times it)."""
+    directory = data_dir / "transcripts"
+    directory.mkdir()
+    padding = "x" * 2000
+    with (directory / "tg-8.jsonl").open("w", encoding="utf-8") as f:
+        for i in range(10_000):
+            f.write(old_line("tool_started", "c", _at(0), tool=f"t{i}", args={"p": padding}))
+            f.write("\n")
+    size = (directory / "tg-8.jsonl").stat().st_size
+
+    tracemalloc.start()
+    try:
+        await at_0002.migrate()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert await _count(at_0002) == 10_000
+    assert peak < size / 2, f"peak {peak} bytes importing a {size}-byte file"
 
 
 async def test_downgrade_drops_events_and_upgrade_imports_again(
@@ -363,7 +448,7 @@ async def test_a_failed_upgrade_leaves_the_database_at_0002(
 
     await at_0002.migrate()
     assert await _revision(at_0002) == "0003"
-    assert await _count(at_0002) == 14
+    assert await _count(at_0002) == 13
 
 
 async def test_a_failed_downgrade_leaves_the_database_at_0003(
@@ -395,8 +480,7 @@ def _write(path: Path, lines: list[str | bytes]) -> None:
 
 def _expected(line: str | bytes) -> dict[str, Any]:
     """What the import stores of a well-formed line, in transcript_records' shape."""
-    text = line if isinstance(line, str) else line.decode("utf-8", errors="replace")
-    record = json.loads(text)
+    record = json.loads(line)
     record["at"] = datetime.fromisoformat(record["at"])
     return _storable(record)
 

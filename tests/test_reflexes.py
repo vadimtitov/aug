@@ -199,11 +199,11 @@ async def test_a_reflex_sees_the_sessions_earlier_messages_without_the_current_o
 async def test_recent_returns_the_sessions_last_messages_oldest_first(transcripts) -> None:
     t = Transcript("tg-1")
     for i in range(4):
-        await t.append("turn_started", "s1", text=f"q{i}")
-        await t.append("tool_started", "s1", tool="x")
-        await t.append("turn_ended", "s1", text=f"a{i}")
-    await t.append("turn_started", "s0", text="other session")
-    await t.append("turn_ended", "s1", text="")  # a turn that said nothing
+        t.append("turn_started", "s1", text=f"q{i}")
+        t.append("tool_started", "s1", tool="x")
+        t.append("turn_ended", "s1", text=f"a{i}")
+    t.append("turn_started", "s0", text="other session")
+    t.append("turn_ended", "s1", text="")  # a turn that said nothing
 
     records = await t.recent("s1", 3)
 
@@ -216,10 +216,10 @@ async def test_recent_returns_the_sessions_last_messages_oldest_first(transcript
 
 async def test_recent_leaves_out_turns_nobody_was_there_for(transcripts) -> None:
     t = Transcript("tg-1")
-    await t.append("turn_started", "s1", text="turn off the hall light", attended=True)
-    await t.append("turn_ended", "s1", text="Done.")
-    await t.append("turn_started", "s1", text="Scheduled task: check the weather", attended=False)
-    await t.append("turn_ended", "s1", text="Synced.")
+    t.append("turn_started", "s1", text="turn off the hall light", attended=True)
+    t.append("turn_ended", "s1", text="Done.")
+    t.append("turn_started", "s1", text="Scheduled task: check the weather", attended=False)
+    t.append("turn_ended", "s1", text="Synced.")
 
     records = await t.recent("s1", 4)
 
@@ -244,7 +244,7 @@ async def test_recent_gives_up_on_a_hung_database(monkeypatch) -> None:
         await asyncio.sleep(3600)
 
     monkeypatch.setattr("aug.storage.events.recent_messages", hung)
-    monkeypatch.setattr("aug.core.transcript._DATABASE_SECONDS", 0.05)
+    monkeypatch.setattr("aug.core.transcript._READ_SECONDS", 0.05)
 
     started = time.monotonic()
     assert await Transcript("tg-1").recent("s1", 3) == []

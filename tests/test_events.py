@@ -187,21 +187,121 @@ async def test_recent_messages_skips_records_without_text(store: Database, tmp_p
     assert [r["text"] for r in found] == ["photo only", "last"]
 
 
-async def test_recent_messages_looks_back_a_bounded_window(
+async def test_recent_messages_looks_back_a_bounded_window_of_the_conversation(
     store: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(events, "RECENT_WINDOW", 5)
     for i in range(10):
         await events.append("tg-1", "s1", "turn_started", {"text": f"q{i}"})
         await events.append("tg-1", "s1", "tool_started", {"tool": "x"})
-    # Other sessions' records do not use up the window.
-    for _ in range(10):
-        await events.append("tg-1", "s0", "turn_started", {"text": "other"})
+    await events.append("tg-1", "s0", "turn_started", {"text": "other"})
+    await events.append("tg-2", "s1", "turn_started", {"text": "another chat"})
 
     found = await events.recent_messages("tg-1", "s1", 100)
 
-    # The last 5 records of s1: tool, q8, tool, q9, tool.
+    # The conversation's last 5 records: q8, tool, q9, tool, other (s0); another
+    # conversation's records are not in its window.
     assert [e.data["text"] for e in found] == ["q8", "q9"]
+
+
+async def test_other_sessions_records_use_up_the_window_as_in_the_old_file(
+    store: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old reader took the conversation file's tail, then filtered by session: a
+    session the conversation has moved on from far enough finds nothing."""
+    old_session = [
+        old_line("turn_started", "s1", text="old question"),
+        old_line("turn_ended", "s1", text="old answer"),
+    ]
+    newer = []
+    for i in range(3):
+        newer.append(old_line("turn_started", "s2", text=f"q{i}"))
+        newer.append(old_line("tool_started", "s2", tool="x", args={}))
+        newer.append(old_line("turn_ended", "s2", text=f"a{i}"))
+    lines = old_session + newer
+    monkeypatch.setattr(events, "RECENT_WINDOW", len(newer))
+
+    assert await _parity(tmp_path, lines, "s1", 10, tail_bytes=_tail(newer)) == []
+    found = await _parity(tmp_path, lines, "s2", 2, tail_bytes=_tail(newer))
+    assert [r["text"] for r in found] == ["q2", "a2"]
+
+
+async def test_intervening_sessions_inside_the_window_leave_the_session_its_messages(
+    store: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines = [
+        old_line("turn_started", "s1", text="cut off", attended=False),  # outside
+        old_line("turn_ended", "s1", text="first"),
+        old_line("turn_started", "s2", text="elsewhere"),
+        old_line("turn_ended", "s2", text="there"),
+        old_line("turn_started", "s1", text="back", attended=True),
+        old_line("turn_started", "s3", text="push", attended=False),
+        old_line("turn_ended", "s1", text="welcome back"),
+        old_line("turn_ended", "s3", text="pushed"),
+    ]
+    monkeypatch.setattr(events, "RECENT_WINDOW", len(lines) - 1)
+
+    found = await _parity(tmp_path, lines, "s1", 10, tail_bytes=_tail(lines[1:]))
+
+    # The window starts mid-turn: that turn counts as attended, as it did.
+    assert [r["text"] for r in found] == ["first", "back", "welcome back"]
+
+
+async def test_large_records_window_parity(
+    store: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Records of ~20 KB (long replies, big tool arguments): where the window covers
+    the same records as the old byte tail, the answer is the same — an unattended
+    turn's opener cut off included."""
+    big = "x" * 20_000
+    lines = [
+        old_line("turn_started", "s1", text="a push", attended=False),
+        old_line("tool_started", "s1", tool="write", args={"content": big}),
+        old_line("turn_ended", "s1", text="pushed " + big),
+        old_line("turn_started", "s2", text="other " + big),
+        old_line("turn_started", "s1", text="hello"),
+        old_line("tool_started", "s1", tool="write", args={"content": big}),
+        old_line("turn_ended", "s1", text="long reply " + big),
+    ]
+    for cut in (1, 2, 4):  # the window starts after the opener, mid-turn, after the turn
+        monkeypatch.setattr(events, "RECENT_WINDOW", len(lines) - cut)
+        await _clear(store)
+
+        found = await _parity(tmp_path, lines, "s1", 10, tail_bytes=_tail(lines[cut:]))
+
+        assert found[-2:] == [
+            {"event": "turn_started", "context_id": "s1", "text": "hello"},
+            {"event": "turn_ended", "context_id": "s1", "text": "long reply " + big},
+        ]
+        assert any(r["text"].startswith("pushed") for r in found) == (cut < 4)
+
+
+async def test_the_window_counts_records_not_bytes(store: Database) -> None:
+    """The accepted approximation: through records bigger than average the window
+    reaches further back than the old 256 KB tail (through smaller ones, less far)."""
+    await events.append("tg-1", "s1", "turn_started", {"text": "still found"})
+    for _ in range(20):  # ~400 KB of another session's records, far past 256 KB
+        await events.append("tg-1", "s2", "tool_started", {"args": {"content": "x" * 20_000}})
+
+    found = await events.recent_messages("tg-1", "s1", 10)
+
+    assert [e.data["text"] for e in found] == ["still found"]
+
+
+async def test_recent_messages_finds_records_by_the_ids_they_were_appended_with(
+    store: Database,
+) -> None:
+    """Ids with NUL or a lone surrogate are stored made storable; reading them back by
+    the original ids works (and PostgreSQL never sees the unstorable characters)."""
+    await events.append("tg-\x001", "ctx\ud800", "turn_started", {"text": "hi"})
+
+    [found] = await events.recent_messages("tg-\x001", "ctx\ud800", 10)
+
+    assert (found.conversation_id, found.context_id, found.data) == (
+        "tg-\ufffd1",
+        "ctx\ufffd",
+        {"text": "hi"},
+    )
 
 
 async def test_a_window_starting_mid_turn_treats_that_turn_as_attended(
@@ -238,6 +338,16 @@ async def _parity(
 
     assert found == old
     return found
+
+
+def _tail(lines: list[str]) -> int:
+    """How many bytes of the file's end ``lines`` (its last ones) take."""
+    return len("".join(line + "\n" for line in lines).encode())
+
+
+async def _clear(store: Database) -> None:
+    async with store.begin() as conn:
+        await conn.execute(sa.delete(schema.Event))
 
 
 def _parse(line: str) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 """Helpers the aug.storage tests share across SQLite and PostgreSQL."""
 
+import asyncio
 import re
 import shutil
 from pathlib import Path
@@ -21,7 +22,9 @@ from sqlalchemy import (
     inspect,
     select,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from aug.core.transcript import transcripts
 from aug.storage import Database, get_database, schema
 from aug.storage import database as database_module
 from aug.storage.database import MIGRATIONS_DIR, migration_options
@@ -193,9 +196,24 @@ async def drop_tasks_table(database: Database) -> None:
         await conn.exec_driver_sql("DROP TABLE scheduled_tasks")
 
 
+def slow_session_close(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """Every session takes ``seconds`` to close: SQLAlchemy waits for that even when
+    the task closing it is cancelled (``_run_to_completion``), as for a rollback a
+    hung database never answers."""
+    close = AsyncSession.close
+
+    async def slow_close(self: AsyncSession) -> None:
+        await asyncio.sleep(seconds)
+        await close(self)
+
+    monkeypatch.setattr(AsyncSession, "close", slow_close)
+
+
 async def transcript_records(conversation_id: str) -> list[dict[str, Any]]:
     """The conversation's ``events`` rows, in order, each in the shape of the old
-    transcript file's line: ``at``, ``event`` (its kind), ``context_id``, then its data."""
+    transcript file's line: ``at``, ``event`` (its kind), ``context_id``, then its data.
+    Once the transcript writer has written what is queued."""
+    assert await transcripts.flush(5), "the transcript writer did not catch up"
     table = schema.Event
     async with get_database().session() as session:
         rows = await session.scalars(

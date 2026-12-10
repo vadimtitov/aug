@@ -249,7 +249,7 @@ class Harness(ABC):
                 turn.reply_to.interface,
                 turn.attended,
             )
-            await transcript.append(
+            transcript.append(
                 "turn_started",
                 context_id,
                 interface=turn.reply_to.interface,
@@ -263,7 +263,7 @@ class Harness(ABC):
                 ],
             )
             if reflexed:
-                await transcript.append("reflexed", context_id, notes=[r.note for r in reflexed])
+                transcript.append("reflexed", context_id, notes=[r.note for r in reflexed])
             for r in reflexed:
                 if r.display:
                     yield StatusUpdate(text=r.display)
@@ -279,11 +279,9 @@ class Harness(ABC):
                             case ToolStarted(id=tool_id, name=name, args=args):
                                 tool_started[tool_id] = time.monotonic()
                                 logger.info("tool_start tool=%s args=%.120r", name, args)
-                                await transcript.append(
-                                    "tool_started", context_id, tool=name, args=args
-                                )
+                                transcript.append("tool_started", context_id, tool=name, args=args)
                             case ApprovalRequested(request=request):
-                                await transcript.append(
+                                transcript.append(
                                     "approval_requested",
                                     context_id,
                                     tool=request.tool_name,
@@ -292,11 +290,11 @@ class Harness(ABC):
                             case ApprovalResolved(decision=decision, parent_id=parent_id):
                                 if not decision.approved and parent_id is not None:
                                     not_granted.add(parent_id)
-                                await transcript.append(
+                                transcript.append(
                                     "approval_resolved", context_id, decision=decision.value
                                 )
                             case FileEmitted(path=path, media_type=media_type, filename=name):
-                                await transcript.append(
+                                transcript.append(
                                     "file_sent",
                                     context_id,
                                     **await file_record(path, media_type, name),
@@ -316,7 +314,7 @@ class Harness(ABC):
             ended = ended or TurnEnded()
             if ended.context is None:
                 ended = replace(ended, context=await self._safe_context(context_id))
-            await transcript.append(
+            transcript.append(
                 "turn_ended",
                 context_id,
                 text=text,

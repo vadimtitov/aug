@@ -94,8 +94,8 @@ class Event(Base):
 
     __tablename__ = "events"
 
-    # BIGINT on PostgreSQL (an identity-backed BIGSERIAL); SQLite autoincrements only an
-    # INTEGER PRIMARY KEY.
+    # BIGINT on PostgreSQL (a BIGSERIAL: its default is a sequence, it is not an
+    # identity column); SQLite autoincrements only an INTEGER PRIMARY KEY.
     id: Mapped[int] = mapped_column(
         BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True
     )
@@ -106,10 +106,9 @@ class Event(Base):
     data: Mapped[dict[str, Any]]
 
     __table_args__ = (
-        # A conversation's events in order.
+        # A conversation's events in order, and its last ones (scanned backwards): the
+        # window recent_messages picks a session's messages from.
         Index("events_conversation_id_id_idx", "conversation_id", "id"),
-        # A session's events, newest first (scanned backwards).
-        Index("events_conversation_id_context_id_id_idx", "conversation_id", "context_id", "id"),
     )
 
 

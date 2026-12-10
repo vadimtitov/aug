@@ -45,9 +45,10 @@ class Harness(ABC):
   transcript (`aug/core/transcript.py`: the conversation's rows of the `events`
   table, `aug/storage/events.py`), the same way on every harness. Files appear in it
   as path, media type, filename, size and sha256, never bytes. The transcript is a
-  record; nothing feeds it back to a model. It never costs a turn anything: a write or
-  read that fails, or that the database doesn't answer within a few seconds, is
-  logged and dropped (a read gives the reflexes no history); `/stop` still cancels.
+  record; nothing feeds it back to a model. It never costs a turn anything: a record
+  is only queued, and one background writer inserts the queue in order (what it can't
+  write is logged and dropped); the reflexes' read is given up on after a few seconds,
+  whatever the database does, and gives them no history. `/stop` never waits for it.
 
 ## Tools: `ToolContext` (`aug/core/harness/tool_context.py`)
 

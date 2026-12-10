@@ -6,7 +6,6 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -69,8 +68,9 @@ from aug.core.reflexes import ReflexOutput
 from aug.core.run import AGENT_RUN_CONFIG_KEY, AgentRun, run_registry
 from aug.core.state import AgentState, AgentStateUpdate
 from aug.core.tools.approval import requires_approval
+from aug.core.transcript import transcripts
 from aug.storage import StorageError
-from tests.fixtures.storage import transcript_records
+from tests.fixtures.storage import slow_session_close, transcript_records
 from tests.harness_fakes import ScriptedHarness
 
 TURN = TurnContext(
@@ -88,7 +88,7 @@ async def _collect(stream: AsyncIterator) -> list:
 
 
 @pytest.fixture(autouse=True)
-def transcripts(db):
+def transcripts_in_the_database(db):
     """Every turn's record goes to the test's own database."""
     return db
 
@@ -191,73 +191,95 @@ async def test_a_failing_transcript_never_fails_the_turn(
     async def broken(*_: object) -> None:
         raise StorageError("database is down")
 
-    monkeypatch.setattr("aug.storage.events.append", broken)
+    monkeypatch.setattr("aug.storage.events.insert", broken)
 
     with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
         events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
+        assert await transcripts.flush(5)
 
     assert events[-1] == TurnEnded()
+    assert caplog.records
+    for record in caplog.records:
+        assert record.getMessage().startswith("transcript write failed:")
+        assert "conversations=tg-1" in record.getMessage()
+
+
+async def test_a_record_that_cannot_be_stored_is_dropped_and_the_turn_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
+        events = await _collect(
+            ScriptedHarness(
+                [ToolStarted(id="t1", name="x", args={(1, 2): "tuple key"}), TextDelta(text="hi")]
+            ).run(_msg("x"), "c1", TURN)
+        )
+
+    assert events[-1] == TurnEnded()
+    assert [r["event"] for r in await transcript_records("tg-1")] == ["turn_started", "turn_ended"]
     assert [r.getMessage() for r in caplog.records] == [
-        "transcript write failed conversation=tg-1 kind=turn_started",
-        "transcript write failed conversation=tg-1 kind=turn_ended",
+        "transcript record dropped conversation=tg-1 kind=tool_started: it cannot be stored"
     ]
 
 
-async def test_a_hung_database_holds_each_record_up_for_a_bounded_time(monkeypatch) -> None:
+async def test_a_hung_database_never_holds_the_turn_up(monkeypatch) -> None:
     async def hung(*_: object) -> None:
         await asyncio.sleep(3600)
 
-    monkeypatch.setattr("aug.storage.events.append", hung)
-    monkeypatch.setattr("aug.core.transcript._DATABASE_SECONDS", 0.05)
+    monkeypatch.setattr("aug.storage.events.insert", hung)
 
     started = time.monotonic()
     events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
 
     assert events[-1] == TurnEnded()
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 0.5
 
 
-async def test_a_session_stuck_waiting_for_a_connection_is_given_up_on(
-    db, monkeypatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Database.session() can wait for a pooled connection without limit."""
-
-    @asynccontextmanager
-    async def stuck():
-        await asyncio.sleep(3600)
-        yield
-
-    monkeypatch.setattr(db, "session", stuck)
-    monkeypatch.setattr("aug.core.transcript._DATABASE_SECONDS", 0.05)
+async def test_a_slow_session_close_never_holds_the_turn_up(monkeypatch) -> None:
+    """SQLAlchemy finishes closing a session even when cancelled: the turn must not
+    wait for that, however long it takes."""
+    slow_session_close(monkeypatch, 2.0)
 
     started = time.monotonic()
-    with caplog.at_level(logging.WARNING, logger="aug.core.transcript"):
-        events = await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
+    events = await _collect(
+        ScriptedHarness([ToolStarted(id="t1", name="x", args={}), TextDelta(text="hi")]).run(
+            _msg("x"), "c1", TURN
+        )
+    )
 
     assert events[-1] == TurnEnded()
-    assert time.monotonic() - started < 2
-    assert len(caplog.records) == 2
-    assert all(r.exc_info and r.exc_info[0] is TimeoutError for r in caplog.records)
+    assert time.monotonic() - started < 0.5
+    # Written all the same, once the database lets them be.
+    assert [r["event"] for r in await transcript_records("tg-1")] == [
+        "turn_started",
+        "tool_started",
+        "turn_ended",
+    ]
 
 
-async def test_stop_during_a_slow_write_still_cancels_the_turn(monkeypatch) -> None:
-    """The transcript swallows its own failures, never a cancellation (/stop)."""
+async def test_stop_during_a_hung_write_cancels_the_turn_promptly(monkeypatch) -> None:
     writing = asyncio.Event()
 
-    async def slow(*_: object) -> None:
+    async def hung(*_: object) -> None:
         writing.set()
         await asyncio.sleep(3600)
 
-    monkeypatch.setattr("aug.storage.events.append", slow)
+    monkeypatch.setattr("aug.storage.events.insert", hung)
+
+    class Thinking(ScriptedHarness):
+        async def _run(self, message, context_id, turn) -> AsyncIterator:
+            yield TextDelta(text="hi")
+            await asyncio.sleep(3600)  # still going when /stop comes
 
     async def consume() -> None:
-        await _collect(ScriptedHarness([TextDelta(text="hi")]).run(_msg("x"), "c1", TURN))
+        await _collect(Thinking().run(_msg("x"), "c1", TURN))
 
     task = asyncio.create_task(consume())
     await writing.wait()
+    started = time.monotonic()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert time.monotonic() - started < 0.2
 
 
 def test_error_text_per_kind() -> None:

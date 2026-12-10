@@ -117,31 +117,54 @@ by `Harness.run()` through `aug/core/transcript.py` — one row per record:
 | `conversation_id` | `BaseInterface.conversation_id`; no foreign key (most conversations have no `conversations` row) |
 | `context_id` | the session the record belongs to |
 | `kind` | `turn_started`, `turn_ended`, `tool_started`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed` |
-| `at` | when it was written (`timestamps.now(session)`) |
+| `at` | when the record was made (appended, not inserted: see below) |
 | `data` | the record's other fields, JSON (JSONB on PostgreSQL), as `json.dumps(..., default=str)` writes them |
 
-Two indexes, each serving one read: `(conversation_id, id)` — a conversation's events
-in order — and `(conversation_id, context_id, id)` — a session's events newest first
-(a B-tree scanned backwards), what the reflexes read through `recent_messages`: the
-last *n* messages of turns someone was there for, looking only at the session's last
-`RECENT_WINDOW` (400) records, about what the old file's 256 KB tail held, so a long
-history costs no more than a short one.
+One index, `(conversation_id, id)`: a conversation's events in order, and its last
+ones (the B-tree scanned backwards). That is all the reflexes' read needs:
+`recent_messages` takes the conversation's last `RECENT_WINDOW` (400) records — every
+session's, every kind — and picks from them the session's last *n* messages of turns
+someone was there for, as the old reader took the conversation file's last 256 KB and
+then filtered it by session. So a long history costs no more than a short one, and a
+session the conversation has long moved on from finds nothing, as before. The window
+counts records where the old one counted bytes: 400 records is about what 256 KB held
+at the ~700 bytes a production record averages; through bigger records it reaches
+further back, through smaller ones less far. A turn that began before the window
+counts as attended, as one whose `turn_started` the tail cut off did.
 
 PostgreSQL refuses NUL in text and JSON and cannot encode a lone UTF-16 surrogate:
-both become U+FFFD in every string (keys too), on live writes and on import; a
-non-finite float becomes its name (`"NaN"`). A write or read is never the reason a
-turn fails or stalls: the transcript bounds each to a few seconds and logs and drops
-what fails (a cancelled turn still ends cancelled).
+both become U+FFFD in every string (keys too), on live writes and on import, and in
+the ids `recent_messages` is asked for (so the ids a record was appended with find
+it); a non-finite float becomes its name (`"NaN"`).
+
+The transcript never costs a turn anything. `Transcript.append` builds the record
+(a record that can't be serialised is logged and dropped there) and queues it; one
+background writer in `aug/core/transcript.py` inserts the queue in order, a batch per
+INSERT, so a slow, hung or down database holds up neither a turn nor `/stop`. A full
+queue (10,000 records) drops new records, with a warning at most once a minute; an
+INSERT that fails or takes over 30 s loses its records, with a warning, and the writer
+goes on. `at` is therefore stamped when the record is made, not when it is inserted.
+At shutdown the writer gets up to 5 s to write what is queued, before the engine is
+disposed. A read (`Transcript.recent`) first gives the writer up to 1 s to write the
+conversation's queued records, then runs in a task of its own and is given up on at
+3 s in all — left to finish in the background, at most one per conversation — and
+returns no history. (`asyncio.timeout` around the call would not bound it: SQLAlchemy
+finishes closing a session even when its task is cancelled.)
 
 Migration `0003` created it and imported every `data/transcripts/*.jsonl`, in
 file-name order and each file in line order (so `id` order is the files' order): the
 file stem became `conversation_id` (the id itself for every id AUG makes — `tg-…`,
 `rest-<uuid>`; the old writer replaced other characters with `_`, which can't be
 undone, so such a file is imported under its stem), each line's `at`, `event` and
-`context_id` became the columns and the rest `data`. A line that isn't a JSON object
-with a parseable `at` and string `event` and `context_id` is skipped with one warning
-per file (count and line numbers): the old reader skipped such lines silently. A file
-that can't be read fails the migration naming it.
+`context_id` became the columns and the rest `data`. Each file is streamed, line by
+line, its rows inserted a batch at a time, so memory doesn't grow with a file's size.
+A line that isn't valid UTF-8 (a crash mid-write can cut a multibyte character on the
+last line), or isn't a JSON object with a parseable `at` and string `event` and
+`context_id`, is skipped with one warning per file (count and first line numbers): the
+old reader skipped such lines silently, and no line is imported with characters
+replaced. A directory or file that can't be read (permissions, I/O error) fails the
+migration naming it; the transaction rolls back, so the boot after the fix imports
+everything.
 
 The migration only reads the files. They stay in `data/transcripts/`, which nothing
 reads or writes any more: **remove the directory by hand once the upgrade is verified**
