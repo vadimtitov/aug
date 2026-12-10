@@ -30,9 +30,12 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   (`postgres_only`). AUG runs on PostgreSQL; the schema and the data
   modules also run on SQLite (the tests use it): uuids and "now" are computed in
   Python, upserts are spelled per dialect (`dialects.insert_for`), and every datetime is bound as UTC and returned timezone-aware (SQLite
-  stores it naive). "Now" comes only from `timestamps.now(session)`, which takes the
+  stores it naive). **"Now" comes only from `timestamps.now(session)`**, which takes the
   session's connection first: a call may wait for a pooled connection without limit,
-  and a time read before that wait would let an expired claim through.
+  and a time read before that wait would let an expired claim through. One deliberate
+  exception: an event's `at` is when the record was appended, taken before it is
+  queued for the background writer, so the queue's wait doesn't shift it (nothing
+  compares `at` with the database's state; see "Events").
 - Every table in the database is AUG's except a fixed, named set of foreign ones
   (`FOREIGN_TABLES` in `database.py`: LangGraph's `checkpoints`, `checkpoint_blobs`,
   `checkpoint_writes`, `checkpoint_migrations`, and `alembic_version`), which no
@@ -135,20 +138,30 @@ counts as attended, as one whose `turn_started` the tail cut off did.
 PostgreSQL refuses NUL in text and JSON and cannot encode a lone UTF-16 surrogate:
 both become U+FFFD in every string (keys too), on live writes and on import, and in
 the ids `recent_messages` is asked for (so the ids a record was appended with find
-it); a non-finite float becomes its name (`"NaN"`).
+it); `events.storable_id` is that one key, and `aug/core/transcript.py` keys all its
+per-conversation bookkeeping by it too. A non-finite float becomes its name (`"NaN"`).
 
 The transcript never costs a turn anything. `Transcript.append` builds the record
 (a record that can't be serialised is logged and dropped there) and queues it; one
 background writer in `aug/core/transcript.py` inserts the queue in order, a batch per
-INSERT, so a slow, hung or down database holds up neither a turn nor `/stop`. A full
-queue (10,000 records) drops new records, with a warning at most once a minute; an
-INSERT that fails or takes over 30 s loses its records, with a warning, and the writer
-goes on. `at` is therefore stamped when the record is made, not when it is inserted.
-At shutdown the writer gets up to 5 s to write what is queued, before the engine is
-disposed. A read (`Transcript.recent`) first gives the writer up to 1 s to write the
+INSERT, so a slow, hung or down database holds up neither a turn nor `/stop`. `at`
+is therefore the exception to the "now from `timestamps.now(session)`" rule: it is
+taken when the record is appended, before it is queued, so the time it waits in the
+queue doesn't shift it.
+
+How the writer fails: a full queue (10,000 records) drops new records. One INSERT runs
+at a time, in a task of its own; one that fails loses its records, and one with no
+answer in 30 s is cancelled and left to finish (its records count as lost, though they
+may still land) — until it has, the writer drops the batches it takes from the queue
+rather than start another INSERT, so a late commit never lands out of order. At
+shutdown the writer gets up to 5 s to write what is queued (records appended meanwhile
+are dropped), then up to 1 s to stop, before the engine is disposed; no new writer
+starts while the old one or its INSERT still runs. Every drop is counted and logged
+(the untried ones at most once a minute per reason). A read (`Transcript.recent`) first gives the writer up to 1 s to write the
 conversation's queued records, then runs in a task of its own and is given up on at
-3 s in all — left to finish in the background, at most one per conversation — and
-returns no history. (`asyncio.timeout` around the call would not bound it: SQLAlchemy
+3 s in all — left to finish in the background — and returns no history. A
+conversation has one read at a time: while one runs (a left-behind one until its
+cleanup is done), its other reads return no history at once. (`asyncio.timeout` around the call would not bound it: SQLAlchemy
 finishes closing a session even when its task is cancelled.)
 
 Migration `0003` created it and imported every `data/transcripts/*.jsonl`, in

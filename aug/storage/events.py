@@ -70,7 +70,7 @@ def prepare(conversation_id: str, context_id: str, kind: str, data: dict[str, An
     keep the time it was made.) Raises what ``json.dumps`` raises for ``data`` it
     cannot serialise (``TypeError``, ``ValueError``)."""
     return NewEvent(
-        conversation_id=_storable(conversation_id),
+        conversation_id=storable_id(conversation_id),
         context_id=_storable(context_id),
         kind=_storable(kind),
         at=datetime.now(UTC),
@@ -126,7 +126,7 @@ async def recent_messages(conversation_id: str, context_id: str, n: int) -> list
     table = schema.Event
     window = (
         sa.select(table.id)
-        .where(table.conversation_id == _storable(conversation_id))
+        .where(table.conversation_id == storable_id(conversation_id))
         .order_by(table.id.desc())
         .limit(RECENT_WINDOW)
     )
@@ -134,7 +134,7 @@ async def recent_messages(conversation_id: str, context_id: str, n: int) -> list
         sa.select(table)
         .where(
             table.id.in_(window.scalar_subquery()),
-            table.context_id == _storable(context_id),
+            table.context_id == storable_id(context_id),
             table.kind.in_(_MESSAGE_KINDS),
         )
         .order_by(table.id)
@@ -149,6 +149,12 @@ async def recent_messages(conversation_id: str, context_id: str, n: int) -> list
         if attended and row.data.get("text"):
             found.append(_record(row))
     return found[-n:]
+
+
+def storable_id(value: str) -> str:
+    """The id ``value`` as it is stored (NUL and lone surrogates as U+FFFD): the one key
+    a conversation or a session has, whichever way it was spelled."""
+    return _UNSTORABLE.sub("\ufffd", value)
 
 
 def _storable(value: Any) -> Any:
