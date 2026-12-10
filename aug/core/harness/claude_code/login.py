@@ -2,9 +2,10 @@
 token in hushed, renewed through a short sign-in started from chat.
 
 A setup token never refreshes, so it never dies on a failed refresh, and any number of
-Claude processes can share it.  When it was issued is kept in state.json: the harness
-restarts its processes on a new login.  An expired or revoked login shows as the
-``login`` error, whose message names /claude_login.
+Claude processes can share it.  When it was issued is kept in the database
+(``service_state`` ``claude_login``): the harness restarts its processes on a new
+login.  An expired or revoked login shows as the ``login`` error, whose message names
+/claude_login.
 """
 
 import asyncio
@@ -12,10 +13,10 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from aug.core.harness.claude_code.harness import BUNDLED_CLI, TOKEN_SECRET
+from aug.core.harness.claude_code.harness import BUNDLED_CLI, LOGIN_STATE_KEY, TOKEN_SECRET
+from aug.storage import service_state
 from aug.utils.claude_setup_token import SetupToken
 from aug.utils.hushed import write_secret
-from aug.utils.state import load_state, update_state
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,10 @@ class LoginStatus:
         return self.issued_at + LOGIN_LIFETIME if self.issued_at else None
 
 
-def login_status() -> LoginStatus:
-    issued = load_state().claude_login.issued_at
+async def login_status() -> LoginStatus:
+    """The login made through AUG; ``issued_at`` None when there is none."""
+    value = await service_state.get(LOGIN_STATE_KEY)
+    issued = (value or {}).get("issued_at")
     return LoginStatus(issued_at=datetime.fromisoformat(issued) if issued else None)
 
 
@@ -55,8 +58,7 @@ class LoginAttempt:
             await self._setup.close()
         await asyncio.to_thread(write_secret, TOKEN_SECRET, token)
         issued = datetime.now(UTC)
-        async with update_state() as state:
-            state.claude_login.issued_at = issued.isoformat()
+        await service_state.put(LOGIN_STATE_KEY, {"issued_at": issued.isoformat()})
         logger.info("claude login renewed, expires %s", (issued + LOGIN_LIFETIME).date())
         return LoginStatus(issued_at=issued)
 

@@ -110,7 +110,7 @@ async def install_mcp_server(index: int) -> str:
         return f"No result #{index}. The last search had {len(snapshot)} result(s)."
 
     if any(s.name == plan.slug for s in load_settings().mcp_servers):
-        mcp_install.clear_plan(thread_id)
+        await mcp_install.clear_plan(thread_id)
         return f"'{plan.slug}' is already configured. Use remove_mcp_server to reinstall."
 
     missing = [c.target_name for c in plan.credentials if not c.bound]
@@ -129,12 +129,12 @@ async def install_mcp_server(index: int) -> str:
 
     async with update_settings() as settings:
         if any(s.name == plan.slug for s in settings.mcp_servers):
-            mcp_install.clear_plan(thread_id)
+            await mcp_install.clear_plan(thread_id)
             await update_operation_state(op_id, "failed", "server already configured")
             return f"'{plan.slug}' is already configured. Use remove_mcp_server to reinstall."
         settings.mcp_servers.append(mcp_install.plan_to_config(plan, bindings))
 
-    mcp_install.clear_plan(thread_id)
+    await mcp_install.clear_plan(thread_id)
     schedule_restart(op_id, plan.slug, interface, thread_id)
     return _pending_message(
         f"Config saved for '{plan.slug}', but it is NOT active yet — its tools only "

@@ -677,7 +677,9 @@ def seed(data_dir: Path, agent: str) -> None:
         _LEGACY_GLM_CHAT: {"agent": "v12_glm5"},
     }
     (data_dir / "settings.json").write_text(json.dumps({"conversations": conversations}, indent=2))
-    # The dreams count as run, so none starts at boot behind the scenarios' back.
+    # The dreams count as run, so none starts at boot behind the scenarios' back. The
+    # scenario database is fresh each run: migration 0004 imports this file at boot
+    # (into service_state), which also exercises that import end to end.
     ran = "2999-01-01T00:00:00+00:00"
     (data_dir / "state.json").write_text(
         json.dumps({"jobs": {"dream_light": ran, "dream_deep": ran}})

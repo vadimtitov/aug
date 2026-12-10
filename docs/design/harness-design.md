@@ -159,7 +159,8 @@ the CLI comes inside it, so both move together.
   (`aug/core/harness/claude_code/login.py`): AUG runs `setup-token` in a pseudo-terminal
   (`aug/utils/claude_setup_token.py`), sends the sign-in link as a button, and takes
   the code the sign-in page shows from the next message, which is deleted at once and
-  never reaches the agent. When the login was issued is kept in `state.json`: it is
+  never reaches the agent. When the login was issued is kept in the database (`service_state`
+  `claude_login`): it is
   part of the fingerprint, so each process restarts with the new token at its next
   turn. An expired or revoked login is the `login` error kind, whose message names
   `/claude_login`.
@@ -286,7 +287,7 @@ JOBS = [
 ```
 
 `job_runner` schedules them at startup and, in the background, runs any job whose
-scheduled time passed since its last run (`state.json` `jobs`). `/consolidate` calls
+scheduled time passed since its last run (`service_state` `job:<name>`). `/consolidate` calls
 `job_runner.run()`; one run of a job at a time. Scheduled tasks
 and reminders are not jobs: they belong to a chat and run on its profile through
 `fire_push`.

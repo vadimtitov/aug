@@ -3,7 +3,7 @@
 import asyncio
 import os
 import subprocess
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from aug.core.mcp import manager as mcp_manager
 from aug.core.mcp.manager import (
     MCPManager,
+    McpOperation,
     McpOperationOutcome,
     McpSecretError,
     McpServerHealth,
@@ -28,8 +29,8 @@ from aug.core.mcp.manager import (
     set_manager,
     update_operation_state,
 )
+from aug.storage import service_state
 from aug.utils.file_settings import AppSettings, McpServerConfig
-from aug.utils.state import AppState, McpOperation
 
 
 @pytest.fixture(autouse=True)
@@ -638,87 +639,68 @@ async def test_load_one_wraps_secret_error_as_failed_health():
 # ---------------------------------------------------------------------------
 
 
-def _state_with_pending(action: str = "install", state: str = "restart_pending") -> AppState:
-    st = AppState()
-    st.mcp.operations.append(
-        McpOperation(id="op1", action=action, server_name="postgres", state=state)
-    )
-    return st
+async def _record(op_id: str = "op1", **fields) -> None:
+    """An operation as a previous boot left it (service_state mcp_operation:<id>)."""
+    op = {"action": "install", "server_name": "postgres", "state": "restart_pending", **fields}
+    await service_state.put(f"mcp_operation:{op_id}", McpOperation(id=op_id, **op).model_dump())
 
 
-@contextmanager
-def _patch_state(state: AppState, saved: dict | None = None):
-    """reconcile_operations() peeks via the module-bound load_state (a direct
-    `from ... import` into manager.py) before taking the lock, then does
-    its real read-modify-write through update_state() — which calls
-    aug.utils.state's *own* load_state/save_state internally. Both bindings
-    need to agree for a test to see a consistent view."""
-    save_target = (
-        patch("aug.utils.state.save_state", side_effect=lambda s: saved.update(state=s))
-        if saved is not None
-        else patch("aug.utils.state.save_state")
-    )
-    with (
-        patch("aug.core.mcp.manager.load_state", return_value=state),
-        patch("aug.utils.state.load_state", return_value=state),
-        save_target,
-    ):
-        yield
+async def _stored(op_id: str = "op1") -> McpOperation:
+    return McpOperation.model_validate(await service_state.get(f"mcp_operation:{op_id}"))
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_marks_install_active_when_healthy():
+async def test_reconcile_operations_marks_install_active_when_healthy(db):
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=3)
+    await _record()
 
-    saved = {}
-    with _patch_state(_state_with_pending(), saved):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
-    assert saved["state"].mcp.operations[0].state == "active"
+    assert (await _stored()).state == "active"
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_marks_install_failed_when_unhealthy():
+async def test_reconcile_operations_marks_install_failed_when_unhealthy(db):
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth(
         "postgres", "stdio", "failed", error="connection refused"
     )
+    await _record()
 
-    saved = {}
-    with _patch_state(_state_with_pending(), saved):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert "failed" in outcomes[0].summary
     assert "connection refused" in outcomes[0].summary
-    assert saved["state"].mcp.operations[0].state == "failed"
+    stored = await _stored()
+    assert (stored.state, stored.detail) == ("failed", "connection refused")
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_recovers_operations_still_at_saved():
+async def test_reconcile_operations_recovers_operations_still_at_saved(db):
     """If AUG died before _trigger_restart ever wrote restart_pending, the
     operation is stuck at "saved" — reconcile must still pick it up, since the
     config was already written to disk and attempted this boot."""
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
+    await _record(state="saved")
 
-    with _patch_state(_state_with_pending(state="saved")):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_removal_success_is_absence_not_failure():
+async def test_reconcile_operations_removal_success_is_absence_not_failure(db):
     """A removed server correctly disappearing from health must be reported as
     success, not "server not found after restart"."""
     manager = MCPManager()  # no health entry at all — the server is gone, as intended
+    await _record(action="remove")
 
-    with _patch_state(_state_with_pending(action="remove")):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
@@ -726,18 +708,18 @@ async def test_reconcile_operations_removal_success_is_absence_not_failure():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_removal_failure_when_still_connected():
+async def test_reconcile_operations_removal_failure_when_still_connected(db):
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
+    await _record(action="remove")
 
-    with _patch_state(_state_with_pending(action="remove")):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert "failed" in outcomes[0].summary
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_removal_failure_when_still_configured_but_no_health():
+async def test_reconcile_operations_removal_failure_when_still_configured_but_no_health(db):
     """Item 6 (P2): a server that's still in settings.json — merely disabled
     or mid-failure, with no active session — must not be reported as a
     successfully completed removal just because health has no entry for it."""
@@ -745,11 +727,9 @@ async def test_reconcile_operations_removal_failure_when_still_configured_but_no
     settings = AppSettings(
         mcp_servers=[McpServerConfig(name="postgres", transport="stdio", command="npx", args=[])]
     )
+    await _record(action="remove")
 
-    with (
-        _patch_state(_state_with_pending(action="remove")),
-        patch("aug.core.mcp.manager.load_settings", return_value=settings),
-    ):
+    with patch("aug.core.mcp.manager.load_settings", return_value=settings):
         outcomes = await manager.reconcile_operations()
 
     assert "failed" in outcomes[0].summary
@@ -757,34 +737,58 @@ async def test_reconcile_operations_removal_failure_when_still_configured_but_no
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_returns_empty_when_nothing_pending():
+async def test_reconcile_operations_returns_empty_when_nothing_pending(db):
     manager = MCPManager()
-    with _patch_state(AppState()):
-        assert await manager.reconcile_operations() == []
+    await _record(state="active")
+    await _record("op2", state="failed")
+
+    assert await manager.reconcile_operations() == []
+    assert (await _stored()).state == "active"
 
 
 @pytest.mark.asyncio
-async def test_reconcile_operations_carries_interface_and_thread_id():
+async def test_reconcile_operations_carries_interface_and_thread_id(db):
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
-    st = AppState()
-    st.mcp.operations.append(
-        McpOperation(
-            id="op1",
-            action="install",
-            server_name="postgres",
-            state="restart_pending",
-            interface="telegram",
-            thread_id="tg-123",
-        )
-    )
+    await _record(interface="telegram", thread_id="tg-123")
 
-    with _patch_state(st):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert isinstance(outcomes[0], McpOperationOutcome)
     assert outcomes[0].interface == "telegram"
     assert outcomes[0].thread_id == "tg-123"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_operations_reports_in_the_order_they_were_recorded(db):
+    manager = MCPManager()
+    for name in ("zeta", "alpha", "mid"):
+        await record_operation("remove", name, "restart_pending")
+
+    outcomes = await manager.reconcile_operations()
+
+    assert [o.server_name for o in outcomes] == ["zeta", "alpha", "mid"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_leaves_an_operation_resolved_meanwhile_alone(db, monkeypatch):
+    """Resolved by another writer between reconcile's read and its update: that
+    outcome stands and is not reported a second time."""
+    manager = MCPManager()
+    manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
+    await _record()
+    read = mcp_manager._operations
+
+    async def read_then_resolve() -> list[McpOperation]:
+        found = await read()
+        await update_operation_state("op1", "failed", "resolved elsewhere")
+        return found
+
+    monkeypatch.setattr(mcp_manager, "_operations", read_then_resolve)
+
+    assert await manager.reconcile_operations() == []
+    stored = await _stored()
+    assert (stored.state, stored.detail) == ("failed", "resolved elsewhere")
 
 
 # ---------------------------------------------------------------------------
@@ -793,18 +797,13 @@ async def test_reconcile_operations_carries_interface_and_thread_id():
 
 
 @pytest.mark.asyncio
-async def test_record_operation_persists_and_returns_id():
-    saved = {}
-    with (
-        patch("aug.utils.state.load_state", return_value=AppState()),
-        patch("aug.utils.state.save_state", side_effect=lambda s: saved.update(state=s)),
-    ):
-        op_id = await record_operation(
-            "install", "postgres", "saved", interface="telegram", thread_id="tg-1"
-        )
+async def test_record_operation_persists_and_returns_id(db):
+    op_id = await record_operation(
+        "install", "postgres", "saved", interface="telegram", thread_id="tg-1"
+    )
 
     assert op_id
-    op = saved["state"].mcp.operations[0]
+    op = await _stored(op_id)
     assert op.id == op_id
     assert op.action == "install"
     assert op.server_name == "postgres"
@@ -814,19 +813,35 @@ async def test_record_operation_persists_and_returns_id():
 
 
 @pytest.mark.asyncio
-async def test_update_operation_state_updates_matching_record():
-    st = AppState()
-    st.mcp.operations.append(
-        McpOperation(id="op1", action="install", server_name="postgres", state="saved")
-    )
-    saved = {}
-    with (
-        patch("aug.utils.state.load_state", return_value=st),
-        patch("aug.utils.state.save_state", side_effect=lambda s: saved.update(state=s)),
-    ):
-        await update_operation_state("op1", "restart_pending")
+async def test_update_operation_state_updates_matching_record(db):
+    await _record(state="saved")
+    await _record("op2", state="saved")
 
-    assert saved["state"].mcp.operations[0].state == "restart_pending"
+    await update_operation_state("op1", "restart_pending")
+
+    assert (await _stored()).state == "restart_pending"
+    assert (await _stored("op2")).state == "saved"
+
+
+@pytest.mark.asyncio
+async def test_update_operation_state_of_an_unknown_operation_writes_nothing(db):
+    await update_operation_state("nope", "failed", "x")
+    assert await service_state.entries("mcp_operation:") == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_updates_of_two_operations_both_land(db):
+    """One row each: no read-modify-write of a shared list to clobber."""
+    await _record(state="saved")
+    await _record("op2", state="saved")
+
+    await asyncio.gather(
+        update_operation_state("op1", "restart_pending"),
+        update_operation_state("op2", "failed", "boom"),
+    )
+
+    assert (await _stored()).state == "restart_pending"
+    assert ((await _stored("op2")).state, (await _stored("op2")).detail) == ("failed", "boom")
 
 
 # ---------------------------------------------------------------------------

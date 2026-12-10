@@ -9,11 +9,14 @@ import pytest
 import aug.core.tools.mcp as mcp_tools
 from aug.core.mcp.manager import McpServerHealth
 from aug.core.tools.approval import ApprovalDecision
+from aug.storage import service_state
 from aug.utils.file_settings import ApprovalRule, AppSettings, McpServerConfig, ToolSettings
 from aug.utils.mcp_registry import McpRegistryServer
-from aug.utils.state import AppState
 
 _P_APPROVAL = "aug.core.tools.approval.load_settings"
+
+# Install plans are stored in the database (service_state mcp_install_plan:<thread>).
+pytestmark = pytest.mark.usefixtures("db")
 _APPROVE_ALL = AppSettings(tools=ToolSettings(approvals=[ApprovalRule(pattern=".*")]))
 
 
@@ -62,26 +65,6 @@ def _reset_state():
     mcp_tools._state.last_search = {}
     yield
     mcp_tools._state.last_search = {}
-
-
-def _patch_no_plans():
-    """Most tests don't care about install-plan persistence — this keeps
-    mcp_install.get_or_build_plan (via aug.utils.state.update_state) and
-    mcp_install.clear_plan (its own load_state/save_state binding) both
-    operating on the same in-memory state instead of touching disk."""
-    st = AppState()
-    return (
-        patch.multiple(
-            "aug.core.mcp.install",
-            load_state=MagicMock(return_value=st),
-            save_state=MagicMock(),
-        ),
-        patch.multiple(
-            "aug.utils.state",
-            load_state=MagicMock(return_value=st),
-            save_state=MagicMock(),
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +194,7 @@ async def test_list_mcp_servers_pending_restart_when_no_manager_yet():
 
 @pytest.mark.asyncio
 async def test_install_mcp_server_no_prior_search():
-    with patch(_P_APPROVAL, return_value=_APPROVE_ALL), _patch_no_plans()[0], _patch_no_plans()[1]:
+    with patch(_P_APPROVAL, return_value=_APPROVE_ALL):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
     assert "run search_mcp_servers first" in output.lower()
 
@@ -219,8 +202,7 @@ async def test_install_mcp_server_no_prior_search():
 @pytest.mark.asyncio
 async def test_install_mcp_server_invalid_index():
     mcp_tools._state.last_search[""] = [_server()]
-    load_p, save_p = _patch_no_plans()
-    with patch(_P_APPROVAL, return_value=_APPROVE_ALL), load_p, save_p:
+    with patch(_P_APPROVAL, return_value=_APPROVE_ALL):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 5})
     assert "no result #5" in output.lower()
 
@@ -233,8 +215,7 @@ async def test_install_mcp_server_already_configured():
             McpServerConfig(name="postgres-0650d2", transport="stdio", command="npx", args=[])
         ]
     )
-    load_p, save_p = _patch_no_plans()
-    with patch(_P_APPROVAL, return_value=_APPROVE_ALL), _patch_settings(settings), load_p, save_p:
+    with patch(_P_APPROVAL, return_value=_APPROVE_ALL), _patch_settings(settings):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
     assert "already configured" in output.lower()
 
@@ -246,14 +227,11 @@ async def test_install_mcp_server_missing_secrets_returns_plan_without_saving():
     ]
     settings = AppSettings(mcp_servers=[])
     save_calls = []
-    load_p, save_p = _patch_no_plans()
 
     with (
         patch(_P_APPROVAL, return_value=_APPROVE_ALL),
         _patch_settings(settings, save_calls),
         patch("aug.core.mcp.install.list_secret_names", return_value=set()),
-        load_p,
-        save_p,
     ):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 
@@ -270,10 +248,7 @@ async def test_install_mcp_server_shows_existing_secret_binding_for_approval():
     mcp_tools._state.last_search[""] = [
         _server(name="io.github.x/server-github", required_inputs=["GITHUB_TOKEN"])
     ]
-    load_p, save_p = _patch_no_plans()
     with (
-        load_p,
-        save_p,
         patch("aug.core.mcp.install.list_secret_names", return_value={"GITHUB_TOKEN"}),
     ):
         resource, operation = await mcp_tools._describe_install(1)
@@ -291,7 +266,6 @@ async def test_install_mcp_server_succeeds_when_secrets_present():
     settings = AppSettings(mcp_servers=[])
     save_calls = []
     schedule_calls = []
-    load_p, save_p = _patch_no_plans()
 
     with (
         patch(_P_APPROVAL, return_value=_APPROVE_ALL),
@@ -304,8 +278,6 @@ async def test_install_mcp_server_succeeds_when_secrets_present():
                 (op_id, name, interface, thread_id)
             ),
         ),
-        load_p,
-        save_p,
     ):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 
@@ -334,7 +306,6 @@ async def test_install_mcp_server_sanitizes_header_name_into_secret_identifier()
     ]
     settings = AppSettings(mcp_servers=[])
     save_calls = []
-    load_p, save_p = _patch_no_plans()
 
     with (
         patch(_P_APPROVAL, return_value=_APPROVE_ALL),
@@ -342,8 +313,6 @@ async def test_install_mcp_server_sanitizes_header_name_into_secret_identifier()
         patch("aug.core.mcp.install.list_secret_names", return_value={"X_API_KEY"}),
         patch("aug.core.tools.mcp.record_operation", AsyncMock(return_value="op1")),
         patch("aug.core.tools.mcp.schedule_restart"),
-        load_p,
-        save_p,
     ):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 
@@ -359,7 +328,6 @@ async def test_install_mcp_server_no_required_secrets_installs_directly():
     ]
     settings = AppSettings(mcp_servers=[])
     save_calls = []
-    load_p, save_p = _patch_no_plans()
 
     with (
         patch(_P_APPROVAL, return_value=_APPROVE_ALL),
@@ -367,8 +335,6 @@ async def test_install_mcp_server_no_required_secrets_installs_directly():
         patch("aug.core.mcp.install.list_secret_names", return_value=set()),
         patch("aug.core.tools.mcp.record_operation", AsyncMock(return_value="op1")),
         patch("aug.core.tools.mcp.schedule_restart"),
-        load_p,
-        save_p,
     ):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 
@@ -382,17 +348,8 @@ async def test_install_mcp_server_denial_clears_the_plan():
     search resolving the same index reuses the stale denied plan instead of
     the new search's result."""
     mcp_tools._state.last_search[""] = [_server(name="io.github.x/server-postgres")]
-    state = AppState()
 
-    # get_or_build_plan (via aug.utils.state.update_state) and clear_plan
-    # (mcp_install's own load_state/save_state binding) must see the same
-    # in-memory state — see _patch_settings's docstring for why both
-    # modules' bindings need patching.
     with (
-        patch("aug.core.mcp.install.load_state", return_value=state),
-        patch("aug.core.mcp.install.save_state"),
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state"),
         patch("aug.core.mcp.install.list_secret_names", return_value=set()),
         patch(_P_APPROVAL, return_value=AppSettings()),  # no saved rule -> asks the user
         patch(
@@ -405,7 +362,7 @@ async def test_install_mcp_server_denial_clears_the_plan():
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 
     assert "denied" in output.lower()
-    assert state.mcp.install_plans == {}
+    assert await service_state.entries("mcp_install_plan:") == []
 
 
 @pytest.mark.asyncio
@@ -414,7 +371,6 @@ async def test_install_mcp_server_rechecks_duplicates_inside_lock():
     lock) passes, a duplicate that another writer already saved by the time
     the lock is actually held must still be caught before saving."""
     mcp_tools._state.last_search[""] = [_server(name="io.github.x/server-simple")]
-    load_p, save_p = _patch_no_plans()
 
     # By the time update_settings() reloads under the lock, another writer
     # has already installed the same server.
@@ -430,8 +386,6 @@ async def test_install_mcp_server_rechecks_duplicates_inside_lock():
         patch("aug.core.mcp.install.list_secret_names", return_value=set()),
         patch("aug.core.tools.mcp.record_operation", AsyncMock(return_value="op1")),
         patch("aug.core.tools.mcp.update_operation_state", AsyncMock()),
-        load_p,
-        save_p,
     ):
         output = await mcp_tools.install_mcp_server.ainvoke({"index": 1})
 

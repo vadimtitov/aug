@@ -13,11 +13,11 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar, Literal
 from uuid import uuid4
@@ -56,9 +56,9 @@ from aug.core.prompts import (
 )
 from aug.core.registry import NEW_CONVERSATION_PROFILE, get_harness, harnesses
 from aug.core.run import run_registry
-from aug.storage import conversations
+from aug.storage import StorageError, conversations, locations
+from aug.storage.locations import Location
 from aug.utils.logging import set_context_id, set_correlation_id
-from aug.utils.state import ConversationLocationState, LiveLocationState, load_state, save_state
 from aug.utils.storage import file_store
 
 logger = logging.getLogger(__name__)
@@ -309,15 +309,17 @@ class BaseInterface[ContextT](ABC):
         """Select *agent* for *context_id*'s conversation, leaving other conversations alone."""
         await conversations.set_agent(self.conversation_id(context_id), self.name, agent)
 
-    def live_locations(self, context_id: str) -> dict[str, LiveLocationState]:
+    async def live_locations(self, context_id: str) -> dict[str, Location]:
         """Latest location per user for *context_id*'s conversation, keyed by user id.
 
         Includes users whose sharing period has already expired — callers decide what
-        counts as stale via ``LiveLocationState.is_live`` / ``age_seconds``.
+        counts as stale via ``Location.is_live`` / ``age``.
         """
-        return self._location_state(context_id).users
+        return await locations.users(self.conversation_id(context_id))
 
-    def record_location(self, context_id: str, user_id: str, location: LocationContent) -> bool:
+    async def record_location(
+        self, context_id: str, user_id: str, location: LocationContent
+    ) -> bool:
         """Persist *location* as *user_id*'s latest position in *context_id*'s conversation.
 
         Called for every location that arrives, whoever sent it, so several people in
@@ -327,72 +329,60 @@ class BaseInterface[ContextT](ABC):
 
         Returns False when the position was dropped as stale, so the caller can leave
         the agent out of it too — showing it coordinates that are known to be outdated
-        is worse than saying nothing.
+        is worse than saying nothing.  When the database fails the position is not
+        stored, but it is not known to be stale either: a warning is logged and True
+        returned, so the user's message still reaches the agent.
         """
-        now = time.time()
-        state = load_state()
-        conversation = state.locations.setdefault(
-            self.conversation_id(context_id), ConversationLocationState()
-        )
-        previous = conversation.users.get(user_id, LiveLocationState(user_id=user_id))
-        if location.reported_at and location.reported_at < previous.reported_at:
-            logger.debug("dropping out-of-order location for %s in %s", user_id, context_id)
-            return False
+        try:
+            return await locations.record(
+                self.conversation_id(context_id),
+                user_id,
+                location.latitude,
+                location.longitude,
+                reported_at=_from_unix(location.reported_at),
+                sent_at=_from_unix(location.sent_at),
+                live_period=location.live_period,
+            )
+        except StorageError as e:
+            logger.warning("location not stored for %s in %s: %s", user_id, context_id, e)
+            return True
 
-        conversation.users[user_id] = LiveLocationState(
-            user_id=user_id,
-            latitude=location.latitude,
-            longitude=location.longitude,
-            updated_at=now,
-            reported_at=location.reported_at or 0.0,
-            live_until=_live_until(location, previous, now),
-        )
-        save_state(state)
-        return True
-
-    def claim_location_run(self, context_id: str) -> bool:
+    async def claim_location_run(self, context_id: str) -> bool:
         """Reserve a location-triggered agent run for *context_id*'s conversation.
 
         Returns True and stamps the throttle if enough time has passed since the last
         such run, False if the update should be recorded but not woken on.  Only for
         runs the location itself triggers — injecting into a run that is already going
-        is free and should not consume the throttle.
+        is free and should not consume the throttle.  Atomic: of concurrent claims
+        exactly one wins.  When the database fails a warning is logged and False
+        returned: a missed wake is cheaper than one per update.
         """
-        now = time.time()
-        state = load_state()
-        conversation = state.locations.setdefault(
-            self.conversation_id(context_id), ConversationLocationState()
-        )
-        if now - conversation.last_run_at < conversation.throttle_seconds:
+        try:
+            return await locations.claim_run(self.conversation_id(context_id), self.name)
+        except StorageError as e:
+            logger.warning("location run not claimed for %s: %s", context_id, e)
             return False
-        conversation.last_run_at = now
-        save_state(state)
-        return True
 
-    def stamp_location_run(self, context_id: str) -> None:
+    async def stamp_location_run(self, context_id: str) -> None:
         """Record that a location is starting an agent run now, throttle or no throttle.
 
         The decision to run has already been made by the time this is called — a first
         share, or an update that won the race against a run finishing — so the clock
-        still has to be reset, or the very next update wakes the agent again.
+        still has to be reset, or the very next update wakes the agent again.  When the
+        database fails a warning is logged and the run goes ahead unstamped.
         """
-        state = load_state()
-        state.locations.setdefault(
-            self.conversation_id(context_id), ConversationLocationState()
-        ).last_run_at = time.time()
-        save_state(state)
+        try:
+            await locations.stamp_run(self.conversation_id(context_id), self.name)
+        except StorageError as e:
+            logger.warning("location run not stamped for %s: %s", context_id, e)
 
-    def location_throttle(self, context_id: str) -> int:
+    async def location_throttle(self, context_id: str) -> int:
         """Minimum seconds between location-triggered agent runs in this conversation."""
-        return self._location_state(context_id).throttle_seconds
+        return await locations.throttle(self.conversation_id(context_id))
 
-    def set_location_throttle(self, context_id: str, seconds: int) -> None:
+    async def set_location_throttle(self, context_id: str, seconds: int) -> None:
         """Set the minimum seconds between location-triggered runs in this conversation."""
-        state = load_state()
-        state.locations.setdefault(
-            self.conversation_id(context_id), ConversationLocationState()
-        ).throttle_seconds = seconds
-        save_state(state)
+        await locations.set_throttle(self.conversation_id(context_id), self.name, seconds)
 
     async def run(self, context: ContextT) -> None:
         """Receive one platform input and handle it."""
@@ -411,7 +401,7 @@ class BaseInterface[ContextT](ABC):
         located = False
         for part in incoming.parts:
             if isinstance(part, LocationContent):
-                accepted = self.record_location(
+                accepted = await self.record_location(
                     incoming.context_id, incoming.user_id or incoming.sender_id, part
                 )
                 located = located or accepted
@@ -439,7 +429,7 @@ class BaseInterface[ContextT](ABC):
             # check happened before preprocessing, and the run it saw may since have
             # finished.  Covers the first share too, which never passes such a check.
             if located:
-                self.stamp_location_run(incoming.context_id)
+                await self.stamp_location_run(incoming.context_id)
 
             # No turn in flight — buffer for the debounce window (or fire at once).
             self._debounce_buf.setdefault(incoming.context_id, []).append((incoming, message))
@@ -565,12 +555,6 @@ class BaseInterface[ContextT](ABC):
             attended=True,
         )
 
-    def _location_state(self, context_id: str) -> ConversationLocationState:
-        """Stored location state for *context_id*'s conversation, defaults if never used."""
-        return load_state().locations.get(
-            self.conversation_id(context_id), ConversationLocationState()
-        )
-
     async def stop_run(self, context_id: str) -> bool:
         """Stop the turn in flight for *context_id*.  Returns True if there was one.
 
@@ -654,21 +638,9 @@ async def _collect(stream: AsyncIterator[HarnessEvent]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _live_until(location: LocationContent, previous: LiveLocationState, now: float) -> float:
-    """Unix time the live sharing period ends, or 0.0 if this position is not live.
-
-    ``live_period`` counts from when the message was sent, not from when it reached us,
-    so the expiry is anchored to the send date.  Recomputing it for each edit of the
-    same share therefore lands on the same answer: an update cannot push the window
-    further out, and one delivered after the window closed cannot revive it.
-
-    A platform sends ``live_period`` with an active live share.  Without it the update
-    is either an edit that simply omits the field — the known expiry stands — or a
-    one-off pin, which clears whatever live status an earlier share left behind.
-    """
-    if location.live_period:
-        return (location.sent_at or now) + location.live_period
-    return previous.live_until if previous.is_live(now) else 0.0
+def _from_unix(timestamp: float | None) -> datetime | None:
+    """A platform's unix time as an aware UTC datetime; None (or 0) for none."""
+    return datetime.fromtimestamp(timestamp, UTC) if timestamp else None
 
 
 async def _preprocess(incoming: IncomingMessage) -> Message:

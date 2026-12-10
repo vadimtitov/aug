@@ -65,11 +65,11 @@ from aug.core.prompts import (
 )
 from aug.core.reflexes import Reflex
 from aug.core.workspace import session_prompt
+from aug.storage import service_state
 from aug.utils.data import CLAUDE_DIR, SKILLS_DIR, WORKSPACE_DIR
 from aug.utils.hushed import HushedError, read_secret
 from aug.utils.media import MODEL_IMAGE_TYPES
 from aug.utils.skills import load_skills
-from aug.utils.state import load_state
 
 logger = logging.getLogger(__name__)
 _cli_logger = logging.getLogger("aug.claude_cli")
@@ -84,6 +84,9 @@ _EVICT_EVERY_SECONDS = 60
 
 # The hushed secret holding the Claude login (``claude setup-token``).
 TOKEN_SECRET = "CLAUDE_CODE_OAUTH_TOKEN"
+# The service_state key recording when that login was issued: {"issued_at": iso}
+# (written by login.py; a new one restarts the processes).
+LOGIN_STATE_KEY = "claude_login"
 # The plugin name the workspace's skills load under: ``aug:<skill>``.
 PLUGIN_NAME = "aug"
 
@@ -374,7 +377,7 @@ class ClaudeCodeHarness(Harness):
             record = await self._records.load(context_id) or await self._new_record(
                 context_id, reply_to
             )
-            fingerprint = self._fingerprint(record)
+            fingerprint = await self._fingerprint(record)
             session = self._sessions.get(context_id)
             changed = session is not None and session.fingerprint != fingerprint
             if changed and session.alive and session.has_background_work:
@@ -445,7 +448,8 @@ class ClaudeCodeHarness(Harness):
             session_id=None if record.started else record.session_id,
         )
 
-    def _fingerprint(self, record: _Record) -> str:
+    async def _fingerprint(self, record: _Record) -> str:
+        login = await service_state.get(LOGIN_STATE_KEY)
         setup = {
             "prompt": record.prompt,
             "skills": record.skills,
@@ -457,7 +461,7 @@ class ClaudeCodeHarness(Harness):
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
             # A new login (/claude_login) restarts the process with the new token.
-            "login": load_state().claude_login.issued_at,
+            "login": (login or {}).get("issued_at", ""),
         }
         return hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()
 

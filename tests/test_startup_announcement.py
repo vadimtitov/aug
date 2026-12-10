@@ -176,6 +176,11 @@ def _boot(announce: bool) -> MagicMock:
         patch("aug.app.set_app"),
         patch("aug.app.set_database"),
         patch("aug.app.migrate_conversations", new=AsyncMock(return_value=[])),
+        # Operations live in the database, which this boot mocks away.
+        patch(
+            "aug.core.mcp.manager.MCPManager.reconcile_operations",
+            new=AsyncMock(return_value=[]),
+        ),
         patch("aug.app.serve_gateway", new=AsyncMock()),
         patch.object(TelegramInterface, "start_polling", new=_register),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),

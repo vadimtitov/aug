@@ -34,11 +34,15 @@ from aug.core.harness import (
     pending_approvals,
 )
 from aug.core.harness.tool_context import TOOL_CONTEXT_CONFIG_KEY
-from aug.core.mcp.manager import MCPManager, _read_hushed_secret
+from aug.core.mcp.manager import (
+    MCPManager,
+    _read_hushed_secret,
+    record_operation,
+    update_operation_state,
+)
 from aug.core.state import AgentState
 from aug.utils.file_settings import ApprovalRule, AppSettings, McpServerConfig, ToolSettings
 from aug.utils.mcp_registry import McpRegistryServer
-from aug.utils.state import AppState, McpOperation
 
 _APPROVE_ALL = AppSettings(tools=ToolSettings(approvals=[ApprovalRule(pattern=".*")]))
 _P_APPROVAL = "aug.core.tools.approval.load_settings"
@@ -210,22 +214,17 @@ def test_hushed_secret_resolves_past_descriptor_9(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_install_plan_survives_a_concurrent_search_in_another_conversation():
+async def test_install_plan_survives_a_concurrent_search_in_another_conversation(db):
     """Conversation A starts installing while conversation B searches in
     between — A resolving "#1" later must still install what A originally
     saw, never B's results."""
     cfg_a = {"configurable": {"thread_id": "conv-a"}}
     cfg_b = {"configurable": {"thread_id": "conv-b"}}
-    state = AppState()
     settings = AppSettings(mcp_servers=[])
     saved = []
 
     with (
         patch(_P_APPROVAL, return_value=_APPROVE_ALL),
-        patch("aug.core.mcp.install.load_state", return_value=state),
-        patch("aug.core.mcp.install.save_state"),
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state"),
         patch("aug.core.tools.mcp.load_settings", return_value=settings),
         patch("aug.utils.file_settings.load_settings", return_value=settings),
         patch("aug.utils.file_settings.save_settings", side_effect=lambda s: saved.append(s)),
@@ -257,7 +256,7 @@ async def test_install_plan_survives_a_concurrent_search_in_another_conversation
 
 
 @pytest.mark.asyncio
-async def test_concurrent_installs_of_different_servers_both_persist():
+async def test_concurrent_installs_of_different_servers_both_persist(db):
     """Two installs racing through the same serialized read-modify-write must
     both land — neither silently overwrites the other's save."""
     store = {"settings": AppSettings(mcp_servers=[])}
@@ -272,10 +271,6 @@ async def test_concurrent_installs_of_different_servers_both_persist():
             "aug.utils.file_settings.save_settings",
             side_effect=lambda s: store.__setitem__("settings", s),
         ),
-        patch("aug.core.mcp.install.load_state", return_value=AppState()),
-        patch("aug.core.mcp.install.save_state"),
-        patch("aug.utils.state.load_state", return_value=AppState()),
-        patch("aug.utils.state.save_state"),
         patch("aug.core.mcp.install.list_secret_names", return_value=set()),
         patch("aug.core.tools.mcp.record_operation", AsyncMock(return_value="op1")),
         patch("aug.core.tools.mcp.schedule_restart"),
@@ -319,22 +314,18 @@ async def test_slow_mcp_server_times_out_as_tool_error_not_exception(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_removed_server_reconciles_as_success():
+async def test_removed_server_reconciles_as_success(db):
+    """Recorded before a restart, resolved by the next boot's manager."""
+    op_id = await record_operation("remove", "sentry", "saved", interface="telegram")
+    await update_operation_state(op_id, "restart_pending")
     manager = MCPManager()  # nothing connected — the server is gone, as intended
-    state = AppState()
-    state.mcp.operations.append(
-        McpOperation(id="op1", action="remove", server_name="sentry", state="restart_pending")
-    )
 
-    with (
-        patch("aug.core.mcp.manager.load_state", return_value=state),
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state"),
-    ):
-        outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations()
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
+    assert outcomes[0].interface == "telegram"
+    assert await manager.reconcile_operations() == []  # resolved for good
 
 
 # ---------------------------------------------------------------------------

@@ -11,12 +11,11 @@ ended (``turn_ended``), a tool started (``tool_started``), an approval asked for
 (a ``Path`` or a ``datetime`` becomes its string, a tuple a list), then made storable:
 PostgreSQL refuses NUL in text and JSON, and a lone UTF-16 surrogate cannot be encoded,
 so both become U+FFFD in every string, keys included; a non-finite float, which JSON
-cannot hold, becomes its name (``"NaN"``, ``"Infinity"``, ``"-Infinity"``).
+cannot hold, becomes its name (``"NaN"``, ``"Infinity"``, ``"-Infinity"``): see
+``aug/storage/storable.py``.
 """
 
 import json
-import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,7 +23,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
-from aug.storage import schema
+from aug.storage import schema, storable
 from aug.storage.database import get_database
 from aug.storage.timestamps import utc
 
@@ -34,9 +33,6 @@ from aug.storage.timestamps import utc
 RECENT_WINDOW = 400
 # The records recent_messages returns.
 _MESSAGE_KINDS = ("turn_started", "turn_ended")
-
-# NUL, and any surrogate code point: in a Python str that is always a lone one.
-_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
 
 @dataclass(frozen=True)
@@ -68,10 +64,10 @@ def prepare(conversation_id: str, context_id: str, kind: str, data: dict[str, An
     happened.  Raises what ``json.dumps`` raises for ``data`` it cannot serialise."""
     return NewEvent(
         conversation_id=storable_id(conversation_id),
-        context_id=_storable(context_id),
-        kind=_storable(kind),
+        context_id=storable.text(context_id),
+        kind=storable.text(kind),
         at=datetime.now(UTC),
-        data=_storable(json.loads(json.dumps(data, ensure_ascii=False, default=str))),
+        data=storable.json_value(json.loads(json.dumps(data, ensure_ascii=False, default=str))),
     )
 
 
@@ -144,21 +140,7 @@ async def recent_messages(conversation_id: str, context_id: str, n: int) -> list
 def storable_id(value: str) -> str:
     """The id ``value`` as it is stored (NUL and lone surrogates as U+FFFD): the one key
     a conversation or a session has, whichever way it was spelled."""
-    return _UNSTORABLE.sub("\ufffd", value)
-
-
-def _storable(value: Any) -> Any:
-    """``value`` (JSON-shaped) as ``storable_id`` makes strings, keys included, with
-    non-finite floats as their names."""
-    if isinstance(value, str):
-        return _UNSTORABLE.sub("�", value)
-    if isinstance(value, dict):
-        return {_storable(key): _storable(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_storable(item) for item in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        return json.dumps(value)
-    return value
+    return storable.text(value)
 
 
 def _record(row: schema.Event) -> Event:

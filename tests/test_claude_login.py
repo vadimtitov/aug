@@ -17,8 +17,8 @@ from aug.core.harness.claude_code import harness as cc
 from aug.core.harness.claude_code import login as claude_login
 from aug.core.harness.claude_code.login import login_status, start_login
 from aug.core.harness.claude_code.session import _result_error
+from aug.storage import service_state
 from aug.utils.claude_setup_token import SetupToken, SetupTokenError, looks_like_code
-from aug.utils.state import update_state
 
 TOKEN = "sk-ant-oat01-" + "T" * 90
 CODE = "good-code-0123456789#the-state-0123456789"
@@ -50,7 +50,8 @@ else:
 
 
 @pytest.fixture(autouse=True)
-def data_dir(tmp_path, monkeypatch):
+def data_dir(tmp_path, monkeypatch, db):
+    """A data dir of the test's own, and a database where the login's date is kept."""
     monkeypatch.setattr("aug.utils.data.DATA_DIR", tmp_path)
     return tmp_path
 
@@ -136,7 +137,7 @@ async def test_a_login_stores_the_token_in_hushed_and_dates_it(stub_cli, hushed)
     status = await attempt.complete(CODE)
     assert hushed == {cc.TOKEN_SECRET: TOKEN}
     assert status.expires_at is not None
-    assert login_status().expires_at == status.expires_at
+    assert (await login_status()).expires_at == status.expires_at
 
 
 async def test_a_refused_code_stores_nothing(stub_cli, hushed):
@@ -144,7 +145,7 @@ async def test_a_refused_code_stores_nothing(stub_cli, hushed):
     with pytest.raises(SetupTokenError):
         await attempt.complete("bad#code")
     assert hushed == {}
-    assert login_status().issued_at is None
+    assert (await login_status()).issued_at is None
 
 
 async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
@@ -161,10 +162,19 @@ async def test_a_new_login_restarts_claude_processes(tmp_path, monkeypatch):
         config_dir=tmp_path / "claude",
     )
     record = cc._Record(context_id="c", session_id="s", interface="rest_api", prompt="p", skills=[])
-    before = harness._fingerprint(record)
-    async with update_state() as state:
-        state.claude_login.issued_at = datetime.now(UTC).isoformat()
-    assert harness._fingerprint(record) != before
+    before = await harness._fingerprint(record)
+    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": datetime.now(UTC).isoformat()})
+    assert await harness._fingerprint(record) != before
+
+
+async def test_the_login_date_survives_a_restart(stub_cli, hushed):
+    """It is in the database, not in the process: a fresh read finds it."""
+    status = await (await start_login()).complete(CODE)
+
+    assert await service_state.get(cc.LOGIN_STATE_KEY) == {
+        "issued_at": status.issued_at.isoformat()
+    }
+    assert (await login_status()).issued_at == status.issued_at
 
 
 # -- errors ----------------------------------------------------------------------------

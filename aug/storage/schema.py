@@ -24,6 +24,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     DateTime,
+    Double,
     Index,
     Integer,
     LargeBinary,
@@ -58,6 +59,7 @@ class Base(DeclarativeBase):
     )
     type_annotation_map = {
         str: Text(),
+        float: Double(),
         datetime: DateTime(timezone=True),
         dict[str, Any]: JSON().with_variant(JSONB(), "postgresql"),
         uuid.UUID: Uuid(),
@@ -71,8 +73,10 @@ metadata = Base.metadata
 class Conversation(Base):
     """One row per conversation (``BaseInterface.conversation_id``: ``tg-<chat>``,
     ``tg-<chat>-topic-<n>``, ``rest-<thread>``): the interface it belongs to, the agent
-    version selected for it (``NULL``: none, so it falls back), and Telegram's /clear
-    counter (``session``, part of a chat's context id)."""
+    version selected for it (``NULL``: none, so it falls back), Telegram's /clear
+    counter (``session``, part of a chat's context id), and the throttle on agent runs
+    a shared location starts (``aug/storage/locations.py``): when the last one started
+    (``NULL``: never) and the least seconds between two (``NULL``: the default)."""
 
     __tablename__ = "conversations"
 
@@ -80,6 +84,43 @@ class Conversation(Base):
     interface: Mapped[str]
     agent_version: Mapped[str | None]
     session: Mapped[int] = mapped_column(server_default=text("0"))
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
+    location_run_at: Mapped[datetime | None]
+    location_throttle_seconds: Mapped[int | None]
+
+
+class Location(Base):
+    """The latest position each user shared in each conversation
+    (``aug/storage/locations.py``): when AUG recorded it (``updated_at``), when the
+    platform says it was taken (``reported_at``, ``NULL``: unknown), and until when the
+    user shares it live (``live_until``, ``NULL``: not a live share).
+
+    No foreign key to ``conversations``: most conversations have no row there."""
+
+    __tablename__ = "locations"
+
+    conversation_id: Mapped[str]
+    user_id: Mapped[str]
+    latitude: Mapped[float]
+    longitude: Mapped[float]
+    updated_at: Mapped[datetime]
+    reported_at: Mapped[datetime | None]
+    live_until: Mapped[datetime | None]
+
+    __table_args__ = (PrimaryKeyConstraint("conversation_id", "user_id"),)
+
+
+class ServiceState(Base):
+    """Small runtime state the app writes for itself, one row per item
+    (``aug/storage/service_state.py``, whose docstring lists the keys): when each
+    background job last finished, MCP install/remove operations and install plans, the
+    Claude login. ``value`` is a JSON object the item's owner reads and writes."""
+
+    __tablename__ = "service_state"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[dict[str, Any]]
     created_at: Mapped[datetime]
     updated_at: Mapped[datetime]
 
