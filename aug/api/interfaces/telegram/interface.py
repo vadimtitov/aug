@@ -68,6 +68,7 @@ from aug.api.interfaces.telegram.codex_login import _CodexLoginMixin
 from aug.api.interfaces.telegram.ssh import _SshMixin
 from aug.api.interfaces.telegram.status import _StatusMixin
 from aug.api.interfaces.telegram.utils import (
+    chat_conversation_id,
     escape,
     get_context_id,
     get_conversation_id,
@@ -98,10 +99,9 @@ from aug.core.registry import list_agents
 from aug.core.run import run_registry
 from aug.core.tools.approval import list_approvals, revoke_approval
 from aug.core.tools.display import format_tool
-from aug.utils.file_settings import load_settings
+from aug.storage import conversations
 from aug.utils.media import guess_media_type
 from aug.utils.skills import SKILLS_DIR, load_skills
-from aug.utils.state import TelegramChatState, load_state, save_state
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +224,7 @@ _no_draft_chats: set[int] = set()
 class TelegramInterface(
     _SshMixin, _ClaudeLoginMixin, _CodexLoginMixin, _StatusMixin, BaseInterface[Update]
 ):
+    name = "telegram"
     _debounce_window = 0.1  # 100ms — collects rapid-fire forwarded messages into one run
 
     def __init__(self) -> None:
@@ -246,7 +247,7 @@ class TelegramInterface(
         if not is_allowed(user_id):
             return None
 
-        context_id = get_context_id(chat_id, topic_id=msg.message_thread_id)
+        context_id = await get_context_id(chat_id, topic_id=msg.message_thread_id)
 
         parts: list[ContentPart] = []
         if media := _media_of(msg):
@@ -274,7 +275,7 @@ class TelegramInterface(
             interface="telegram",
             sender_id=str(chat_id),
             context_id=context_id,
-            agent_version=self.get_agent_version(context_id),
+            agent_version=await self.get_agent_version(context_id),
             user_id=str(user_id),
         )
 
@@ -669,18 +670,21 @@ class TelegramInterface(
         """Resolve a logical thread ID to a concrete Telegram thread ID.
 
         ``"default"`` resolves to the current DM session for *chat_id* (if
-        provided) or for the first known positive chat_id in settings.
+        provided) or for the oldest known Telegram DM.
         ``"new"`` creates a Telegram forum topic in *chat_id* and returns its
         thread ID.  Any other value is returned unchanged.
         """
         if context_id == "default" or context_id.startswith("default:"):
             if context_id.startswith("default:"):
                 cid = int(context_id.split(":", 1)[1])
-                return get_context_id(cid, None)
+                return await get_context_id(cid, None)
             if chat_id is not None:
-                return get_context_id(chat_id, None)
-            # Legacy fallback: tasks stored before the "default:{chat_id}" encoding.
-            for conversation in load_settings().conversations:
+                return await get_context_id(chat_id, None)
+            # Legacy fallback: tasks stored before the "default:{chat_id}" encoding. The
+            # oldest Telegram DM wins (created_at, then id). Migration 0002 stamped the
+            # rows it imported in settings.json's order, so this picks the DM the old
+            # scan of settings.json picked.
+            for conversation in await conversations.list_ids(self.name):
                 cid = parse_chat_conversation(conversation)
                 if cid is not None and cid > 0:
                     logger.warning(
@@ -688,8 +692,8 @@ class TelegramInterface(
                         "tasks should store 'default:{chat_id}' for deterministic routing",
                         cid,
                     )
-                    return get_context_id(cid, None)
-            raise ValueError("No default Telegram DM chat found in settings")
+                    return await get_context_id(cid, None)
+            raise ValueError("No default Telegram DM chat found")
 
         if context_id == "new":
             if chat_id is None:
@@ -700,7 +704,7 @@ class TelegramInterface(
                 chat_id=chat_id,
                 name=topic_name or "New Topic",
             )
-            return get_context_id(chat_id, topic_id=topic.message_thread_id)
+            return await get_context_id(chat_id, topic_id=topic.message_thread_id)
 
         return context_id
 
@@ -734,7 +738,7 @@ class TelegramInterface(
         and forum chats — negative IDs — are never announced to.
         """
         chat_ids = {cid for cid in get_settings().allowed_chat_ids if cid > 0}
-        return [get_context_id(cid, None) for cid in sorted(chat_ids)]
+        return [await get_context_id(cid, None) for cid in sorted(chat_ids)]
 
     async def send_proactive_stream(
         self, context_id: str, stream: AsyncIterator[HarnessEvent]
@@ -1041,7 +1045,7 @@ class TelegramInterface(
         if not update.message:
             return
         if update.message.media_group_id:
-            context_id = get_context_id(
+            context_id = await get_context_id(
                 update.effective_chat.id,  # type: ignore[union-attr]
                 topic_id=update.message.message_thread_id,
             )
@@ -1111,7 +1115,7 @@ class TelegramInterface(
             return
 
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
-        context_id = get_context_id(chat_id, topic_id=msg.message_thread_id)
+        context_id = await get_context_id(chat_id, topic_id=msg.message_thread_id)
         if not self.record_location(
             context_id, str(update.effective_user.id), _location_content(msg)
         ):
@@ -1136,7 +1140,7 @@ class TelegramInterface(
     async def _handle_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         topic_id = update.effective_message.message_thread_id  # type: ignore[union-attr]
-        stopped = await self.stop_run(get_context_id(chat_id, topic_id))
+        stopped = await self.stop_run(await get_context_id(chat_id, topic_id))
         msg = "Stopping..." if stopped else "Nothing is running."
         await update.message.reply_text(msg)  # type: ignore[union-attr]
 
@@ -1149,16 +1153,14 @@ class TelegramInterface(
             )
             return
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
-        st = load_state()
-        st.telegram.chats.setdefault(str(chat_id), TelegramChatState()).session += 1
-        save_state(st)
+        await conversations.bump_session(chat_conversation_id(chat_id), self.name)
         await update.message.reply_text("Context cleared. Starting fresh.")  # type: ignore[union-attr]
 
     @restricted
     async def _handle_version(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         topic_id = update.effective_message.message_thread_id  # type: ignore[union-attr]
-        current = self.get_agent_version(get_context_id(chat_id, topic_id))
+        current = await self.get_agent_version(await get_context_id(chat_id, topic_id))
         current_label = current if current in list_agents() else "none selected"
         agents = [a for a in list_agents() if a != "fake"]
         buttons = [
@@ -1197,7 +1199,9 @@ class TelegramInterface(
         if agent_name not in list_agents():
             await query.edit_message_text("Unknown version.")
             return
-        self.set_agent_version(get_context_id(chat_id, msg.message_thread_id), agent_name)
+        await self.set_agent_version(
+            await get_context_id(chat_id, msg.message_thread_id), agent_name
+        )
         await query.edit_message_text(
             f"Switched to <code>{escape(agent_name)}</code>.", parse_mode="HTML"
         )
@@ -1248,7 +1252,7 @@ class TelegramInterface(
     @restricted
     async def _handle_prompt(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
-        context_id = get_context_id(chat_id, update.effective_message.message_thread_id)  # type: ignore[union-attr]
+        context_id = await get_context_id(chat_id, update.effective_message.message_thread_id)  # type: ignore[union-attr]
         prompt_text = await self.session_prompt(context_id, "telegram")
         if not prompt_text:
             await update.message.reply_text("This chat's agent has no system prompt.")  # type: ignore[union-attr]
@@ -1261,7 +1265,7 @@ class TelegramInterface(
     async def _handle_context_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         topic_id = update.message.message_thread_id  # type: ignore[union-attr]
-        context_id = get_context_id(chat_id, topic_id)
+        context_id = await get_context_id(chat_id, topic_id)
         await update.message.reply_text(  # type: ignore[union-attr]
             f"<code>{escape(context_id)}</code>",
             parse_mode="HTML",
@@ -1271,7 +1275,7 @@ class TelegramInterface(
     async def _handle_throttle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         topic_id = update.effective_message.message_thread_id  # type: ignore[union-attr]
-        context_id = get_context_id(chat_id, topic_id)
+        context_id = await get_context_id(chat_id, topic_id)
         reply = update.effective_message.reply_text  # type: ignore[union-attr]
 
         if not context.args:

@@ -89,6 +89,7 @@ class RestApiInterface(BaseInterface[_RestContext]):
     management and error handling from BaseInterface, and reflexes from the harness.
     """
 
+    name = "rest_api"
     # Clients get the context on every turn_ended event; a warning in the chat would
     # end up inside /chat/invoke's reply text.
     _warns_context = False

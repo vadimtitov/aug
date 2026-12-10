@@ -189,7 +189,7 @@ class _Chat(_StatusMixin):
         self.harness = harness
         self.after = after
 
-    def get_agent_version(self, context_id: str) -> str:
+    async def get_agent_version(self, context_id: str) -> str:
         return "v12"
 
     async def session_status(self, context_id: str) -> SessionStatus | None:

@@ -62,7 +62,8 @@ AUG's own keys go into [hushed](https://github.com/vadimtitov/hushed) at each st
 
 | Key | |
 |---|---|
-| `conversations.<id>.agent` | The agent per chat (what `/version` writes) |
 | `tools.approvals` | Saved approval rules (what `/approvals` lists) |
 | `tools.bash.blacklist` | Extra regex patterns the agent's shell commands may not match |
 | `reflexes.homeassistant.entity_label` | The Home Assistant label for devices the reflex may switch (default `aug`) |
+
+The agent per chat (what `/version` picks) is kept in the database, not here; AUG 2.0 moved the old `conversations` block there on its first start.

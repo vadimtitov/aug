@@ -11,6 +11,7 @@ from telegram.ext import filters
 
 from aug.api.interfaces import base
 from aug.api.interfaces.base import IncomingMessage, LocationContent
+from aug.api.interfaces.telegram.utils import get_context_id
 from aug.core.harness.langgraph.harness import LangGraphHarness, _render
 from aug.core.run import AgentRun, run_registry
 from aug.utils.state import AppState, ConversationLocationState, LiveLocationState
@@ -22,6 +23,9 @@ OTHER_USER = User(id=8, first_name="W", is_bot=False)
 CHAT = Chat(id=CHAT_ID, type=Chat.PRIVATE)
 SENT = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)  # when a share's original message went out
 SENT_TS = SENT.timestamp()
+
+# Context ids come from the conversations table (Telegram's session counter).
+pytestmark = pytest.mark.usefixtures("db")
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +120,6 @@ async def _handle(interface, update, state):
     with (
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
         patch.object(interface, "run", new=AsyncMock()) as run_mock,
     ):
         await interface._handle_live_location(update, MagicMock())
@@ -135,7 +138,6 @@ def test_old_state_file_without_locations_still_loads():
     with patch("aug.utils.state.read_data_file", return_value=raw):
         s = load_state()
 
-    assert s.telegram.chats["123"].session == 42
     assert s.locations == {}
 
 
@@ -149,7 +151,6 @@ def test_state_file_from_the_single_location_model_is_dropped_not_fatal():
     with patch("aug.utils.state.read_data_file", return_value=raw):
         s = load_state()
 
-    assert s.telegram.chats["123"].session == 1
     assert s.locations == {}
 
 
@@ -668,8 +669,7 @@ async def test_edited_message_without_location_is_ignored(telegram_interface):
 @pytest.mark.asyncio
 async def test_receive_message_reads_edited_location(telegram_interface):
     update = _edited_location(lat=10.0, lon=20.0, live_period=600)
-    with patch("aug.api.interfaces.telegram.utils.load_state", return_value=_state()):
-        incoming = await telegram_interface.receive_message(update)
+    incoming = await telegram_interface.receive_message(update)
 
     assert incoming is not None
     assert incoming.parts == [
@@ -720,7 +720,6 @@ async def _throttle(interface, args, state):
     with (
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
     ):
         await interface._handle_throttle(update, ctx)
     return update.effective_message.reply_text.call_args[0][0], saved
@@ -771,14 +770,17 @@ async def test_clear_preserves_live_location(telegram_interface):
     saved: list[AppState] = []
 
     with (
-        patch("aug.api.interfaces.telegram.interface.load_state", return_value=state),
-        patch("aug.api.interfaces.telegram.interface.save_state", side_effect=saved.append),
+        patch("aug.api.interfaces.base.load_state", return_value=state),
+        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
+        patch("aug.utils.state.save_state", side_effect=saved.append),
     ):
         await telegram_interface._handle_clear(update, MagicMock())
 
-    assert saved[0].telegram.chats["123"].session == 1
-    assert _stored(saved[0]).latitude == 51.5
-    assert saved[0].locations[CONVERSATION].throttle_seconds == 600
+    # The session moved to the database; the location state was not even rewritten.
+    assert await get_context_id(CHAT_ID, None) == "tg-123-1"
+    assert saved == []
+    assert _stored(state).latitude == 51.5
+    assert state.locations[CONVERSATION].throttle_seconds == 600
 
 
 # ---------------------------------------------------------------------------
@@ -798,7 +800,6 @@ async def test_initial_share_is_saved_on_the_way_through_run(telegram_interface)
     with (
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()),
     ):
@@ -823,7 +824,6 @@ async def test_active_run_receives_the_location_as_an_injection(
     with (
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state"),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
     ):
@@ -845,7 +845,6 @@ async def test_unthrottled_update_starts_a_real_run_with_the_location(telegram_i
     with (
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state"),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
     ):
@@ -874,15 +873,14 @@ async def _run_update(interface, update, state, incoming=None):
     patches = [
         patch("aug.api.interfaces.base.load_state", return_value=state),
         patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch("aug.api.interfaces.telegram.utils.load_state", return_value=state),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(interface, "_converse", new=AsyncMock()),
     ]
     if incoming is not None:
         patches.append(patch.object(interface, "receive_message", AsyncMock(return_value=incoming)))
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3]:
         if incoming is not None:
-            with patches[5]:
+            with patches[4]:
                 await interface.run(update)
         else:
             await interface.run(update)
@@ -976,8 +974,7 @@ async def test_receive_message_carries_the_send_and_edit_dates(telegram_interfac
     edited = SENT + timedelta(minutes=5)
     update = _edited_location(live_period=3600, date=SENT, edit_date=edited)
 
-    with patch("aug.api.interfaces.telegram.utils.load_state", return_value=_state()):
-        incoming = await telegram_interface.receive_message(update)
+    incoming = await telegram_interface.receive_message(update)
 
     part = incoming.parts[0]
     assert part.sent_at == SENT_TS  # anchors the expiry
@@ -986,8 +983,7 @@ async def test_receive_message_carries_the_send_and_edit_dates(telegram_interfac
 
 @pytest.mark.asyncio
 async def test_an_unedited_location_reports_at_its_send_date(telegram_interface):
-    with patch("aug.api.interfaces.telegram.utils.load_state", return_value=_state()):
-        incoming = await telegram_interface.receive_message(_new_location(date=SENT))
+    incoming = await telegram_interface.receive_message(_new_location(date=SENT))
 
     assert incoming.parts[0].reported_at == SENT_TS
 
@@ -1088,8 +1084,7 @@ async def test_a_stale_location_does_not_consume_the_throttle_in_run(telegram_in
 async def test_receive_message_names_the_sharer(telegram_interface):
     sharer = User(id=9, first_name="Vadim", last_name="K", is_bot=False)
 
-    with patch("aug.api.interfaces.telegram.utils.load_state", return_value=_state()):
-        incoming = await telegram_interface.receive_message(_new_location(user=sharer))
+    incoming = await telegram_interface.receive_message(_new_location(user=sharer))
 
     assert incoming.parts[0].sender_name == "Vadim K"
 
@@ -1124,14 +1119,12 @@ async def test_geocoded_text_falls_back_to_user_without_a_name():
 @pytest.mark.asyncio
 async def test_two_sharers_are_distinguishable_in_one_conversation(telegram_interface):
     """The whole point: in a group, the agent can tell whose position is whose."""
-    state = _state()
     texts = []
     for user in (
         User(id=7, first_name="V", is_bot=False),
         User(id=8, first_name="W", is_bot=False),
     ):
-        with patch("aug.api.interfaces.telegram.utils.load_state", return_value=state):
-            incoming = await telegram_interface.receive_message(_new_location(user=user))
+        incoming = await telegram_interface.receive_message(_new_location(user=user))
         texts.append(incoming.parts[0].sender_name)
 
     assert texts == ["V", "W"]

@@ -168,7 +168,7 @@ async def lifespan(app: FastAPI):
             app.state.browser_view_hub = BrowserViewHub(get_settings().BROWSER_CDP_URL)
 
             # Before Telegram starts polling, so no message reaches a deleted agent version.
-            migrate_conversations()
+            await migrate_conversations()
 
             # Before Telegram starts polling, so the first message already finds a harness.
             # Agents rebuilt by configure_mcp_tools() below get fresh harnesses on first use.

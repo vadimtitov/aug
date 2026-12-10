@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 from uuid import uuid4
 
 import httpx
@@ -56,7 +56,7 @@ from aug.core.prompts import (
 )
 from aug.core.registry import NEW_CONVERSATION_PROFILE, get_harness, harnesses
 from aug.core.run import run_registry
-from aug.utils.file_settings import ConversationSettings, load_settings, save_settings
+from aug.storage import conversations
 from aug.utils.logging import set_context_id, set_correlation_id
 from aug.utils.state import ConversationLocationState, LiveLocationState, load_state, save_state
 from aug.utils.storage import file_store
@@ -169,6 +169,9 @@ class BaseInterface[ContextT](ABC):
     # Subclasses may override to buffer rapid-fire messages before starting a run.
     # 0.0 = disabled (start immediately).
     _debounce_window: float = 0.0
+    # The interface's name ("telegram", "rest_api"), as in IncomingMessage.interface:
+    # what its conversations are stored under.
+    name: ClassVar[str]
     # Whether to tell the user in the chat when the context crosses a warning level.
     # An interface whose clients read the context themselves turns it off.
     _warns_context: bool = True
@@ -274,39 +277,37 @@ class BaseInterface[ContextT](ABC):
         """
         return None
 
-    def get_agent_version(self, context_id: str) -> str:
+    async def get_agent_version(self, context_id: str) -> str:
         """Return the agent version selected for *context_id*'s conversation.
 
         Falls back to the parent conversation when this one has no selection of its own,
-        and to ``NEW_CONVERSATION_PROFILE`` when neither has one.  A stored ``"default"``
-        (ConversationSettings' own value) counts as no selection.
+        and to ``NEW_CONVERSATION_PROFILE`` when neither has one.
         """
-        conversations = load_settings().conversations
         conversation = self.conversation_id(context_id)
-        for key in (conversation, self.parent_conversation_id(conversation)):
-            selected = conversations.get(key) if key is not None else None
-            if selected is not None and selected.agent != ConversationSettings().agent:
-                return selected.agent
+        parent = self.parent_conversation_id(conversation)
+        keys = [conversation] if parent is None else [conversation, parent]
+        rows = await conversations.get_many(keys)
+        for key in keys:
+            row = rows.get(key)
+            if row is not None and row.agent_version is not None:
+                return row.agent_version
         return NEW_CONVERSATION_PROFILE
 
     async def session_prompt(self, context_id: str, interface: str) -> str | None:
         """The system prompt *context_id*'s session runs with (or will start with), or
         None when its agent version is not registered."""
-        harness = _harness_for(self.get_agent_version(context_id))
+        harness = _harness_for(await self.get_agent_version(context_id))
         return await harness.session_prompt(context_id, interface) if harness else None
 
     async def session_status(self, context_id: str) -> SessionStatus | None:
         """What the selected agent's harness knows about *context_id*'s session; None
         when no agent is selected."""
-        harness = _harness_for(self.get_agent_version(context_id))
+        harness = _harness_for(await self.get_agent_version(context_id))
         return await harness.session_status(context_id) if harness is not None else None
 
-    def set_agent_version(self, context_id: str, agent: str) -> None:
+    async def set_agent_version(self, context_id: str, agent: str) -> None:
         """Select *agent* for *context_id*'s conversation, leaving other conversations alone."""
-        conversation = self.conversation_id(context_id)
-        settings = load_settings()
-        settings.conversations.setdefault(conversation, ConversationSettings()).agent = agent
-        save_settings(settings)
+        await conversations.set_agent(self.conversation_id(context_id), self.name, agent)
 
     def live_locations(self, context_id: str) -> dict[str, LiveLocationState]:
         """Latest location per user for *context_id*'s conversation, keyed by user id.

@@ -1,4 +1,4 @@
-"""aug.storage's data modules — tasks, oauth, threads — against a real database.
+"""aug.storage's data modules — tasks, oauth, conversations — against a real database.
 
 Every test runs on SQLite, and on PostgreSQL too when TEST_POSTGRES_URL is set (see
 tests/test_storage_postgres.py), each in a fresh database at the newest migration.
@@ -9,12 +9,13 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from aug.storage import Database, StorageError, oauth, schema, tasks, threads, timestamps
+from aug.storage import Database, StorageError, conversations, oauth, schema, tasks, timestamps
 from aug.storage.tasks import ScheduledTask
 from tests.fixtures.storage import duplicate_name_error
 
@@ -525,28 +526,174 @@ async def test_count_and_list_connections(store: Database) -> None:
     ]
 
 
-# ── threads ──────────────────────────────────────────────────────────────────
+# ── conversations ────────────────────────────────────────────────────────────
 
 
-async def test_thread_create_get_delete(store: Database) -> None:
-    created = await threads.create("rest-1", "v13_kimi")
+async def test_conversation_create_get_delete(store: Database) -> None:
+    created = await conversations.create("rest-1", "rest_api", "v13_kimi")
 
     assert created.created_at == created.updated_at
     assert created.created_at.tzinfo is not None
-    fetched = await threads.get("rest-1")
+    fetched = await conversations.get("rest-1")
     assert fetched is not None
-    assert fetched.thread_id == "rest-1"
-    assert fetched.agent_version == "v13_kimi"
+    assert (fetched.conversation_id, fetched.interface) == ("rest-1", "rest_api")
+    assert (fetched.agent_version, fetched.session) == ("v13_kimi", 0)
     assert fetched.created_at.utcoffset() == timedelta(0)
     assert abs(fetched.created_at - created.created_at) < timedelta(milliseconds=1)
 
-    assert await threads.delete("rest-1") is True
-    assert await threads.get("rest-1") is None
-    assert await threads.delete("rest-1") is False
+    assert await conversations.delete("rest-1") is True
+    assert await conversations.get("rest-1") is None
+    assert await conversations.delete("rest-1") is False
 
 
-async def test_thread_get_missing(store: Database) -> None:
-    assert await threads.get("nope") is None
+async def test_conversation_create_twice_raises(store: Database) -> None:
+    await conversations.create("rest-1", "rest_api", "v13_kimi")
+
+    with pytest.raises(StorageError):
+        await conversations.create("rest-1", "rest_api", "v13_glm")
+    assert (await conversations.get("rest-1")).agent_version == "v13_kimi"  # type: ignore[union-attr]
+
+
+async def test_conversation_get_missing(store: Database) -> None:
+    assert await conversations.get("nope") is None
+
+
+async def test_set_agent_creates_then_updates_keeping_the_session(
+    store: Database, clock: "_Clock"
+) -> None:
+    await conversations.set_agent("tg-1", "telegram", "v13_kimi")
+    created = await conversations.get("tg-1")
+    assert created is not None
+    assert (created.interface, created.agent_version, created.session) == (
+        "telegram",
+        "v13_kimi",
+        0,
+    )
+
+    await conversations.bump_session("tg-1", "telegram")
+    clock.advance(timedelta(minutes=5))
+    await conversations.set_agent("tg-1", "telegram", "v13_glm")
+
+    updated = await conversations.get("tg-1")
+    assert updated is not None
+    assert (updated.agent_version, updated.session) == ("v13_glm", 1)
+    assert updated.created_at == created.created_at
+    assert updated.updated_at == created.created_at + timedelta(minutes=5)
+
+    await conversations.set_agent("tg-1", "telegram", None)
+    assert (await conversations.get("tg-1")).agent_version is None  # type: ignore[union-attr]
+
+
+async def test_bump_session_counts_from_one_and_keeps_the_agent(store: Database) -> None:
+    assert await conversations.bump_session("tg-1", "telegram") == 1
+    assert await conversations.bump_session("tg-1", "telegram") == 2
+    await conversations.set_agent("tg-1", "telegram", "v13_kimi")
+    assert await conversations.bump_session("tg-1", "telegram") == 3
+
+    row = await conversations.get("tg-1")
+    assert row is not None
+    assert (row.session, row.agent_version) == (3, "v13_kimi")
+
+
+async def test_concurrent_bumps_each_count(store: Database) -> None:
+    bumps = 20
+
+    results = await asyncio.gather(
+        *(conversations.bump_session("tg-1", "telegram") for _ in range(bumps))
+    )
+
+    assert sorted(results) == list(range(1, bumps + 1))
+    assert (await conversations.get("tg-1")).session == bumps  # type: ignore[union-attr]
+
+
+async def test_get_many_returns_only_the_rows_that_exist(store: Database) -> None:
+    await conversations.set_agent("tg--100", "telegram", "v13_kimi")
+    await conversations.bump_session("tg-5", "telegram")
+
+    found = await conversations.get_many(["tg--100-topic-7", "tg--100", "tg-5", "tg--100"])
+
+    assert set(found) == {"tg--100", "tg-5"}
+    assert found["tg--100"].agent_version == "v13_kimi"
+    assert found["tg-5"].agent_version is None
+    assert await conversations.get_many([]) == {}
+
+
+async def test_list_ids_is_per_interface_oldest_first(store: Database, clock: "_Clock") -> None:
+    await conversations.set_agent("tg-9", "telegram", "v13_kimi")
+    clock.advance(timedelta(seconds=1))
+    await conversations.create("rest-a", "rest_api", "v13_kimi")
+    # Created at the same instant: by id.
+    await conversations.bump_session("tg-3", "telegram")
+    await conversations.bump_session("tg-2", "telegram")
+
+    assert await conversations.list_ids("telegram") == ["tg-9", "tg-2", "tg-3"]
+    assert await conversations.list_ids("rest_api") == ["rest-a"]
+
+
+async def test_reassign_agents_moves_only_what_target_maps(store: Database) -> None:
+    await conversations.set_agent("tg-1", "telegram", "v11_kimi")
+    await conversations.set_agent("tg-2", "telegram", "v13_kimi")
+    await conversations.bump_session("tg-3", "telegram")  # no selection: never offered
+    seen: list[str] = []
+
+    def target(agent: str) -> str | None:
+        seen.append(agent)
+        return "v13_kimi" if agent == "v11_kimi" else None
+
+    moves = await conversations.reassign_agents(target)
+
+    assert moves == [conversations.Reassignment("tg-1", old="v11_kimi", new="v13_kimi")]
+    assert sorted(seen) == ["v11_kimi", "v13_kimi"]
+    assert (await conversations.get("tg-1")).agent_version == "v13_kimi"  # type: ignore[union-attr]
+    assert (await conversations.get("tg-3")).agent_version is None  # type: ignore[union-attr]
+
+
+async def test_reassign_agents_never_overwrites_a_selection_made_meanwhile(
+    store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process selects a version between reassign_agents' read and its update:
+    the selection stands, and is not reported as a move."""
+    await conversations.set_agent("tg-1", "telegram", "v11_kimi")
+    await conversations.set_agent("tg-2", "telegram", "v11_kimi")
+    execute = AsyncSession.execute
+    interleaved = False
+
+    async def execute_then_select(self: AsyncSession, statement: Any, *args: Any, **kw: Any):
+        nonlocal interleaved
+        result = await execute(self, statement, *args, **kw)
+        if not interleaved and "agent_version IS NOT NULL" in str(statement):
+            interleaved = True  # reassign_agents has read; a /version lands now
+            await conversations.set_agent("tg-1", "telegram", "v13_glm")
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", execute_then_select)
+
+    moves = await conversations.reassign_agents(
+        lambda agent: "v13_kimi" if agent == "v11_kimi" else None
+    )
+
+    assert interleaved
+    assert moves == [conversations.Reassignment("tg-2", old="v11_kimi", new="v13_kimi")]
+    assert (await conversations.get("tg-1")).agent_version == "v13_glm"  # type: ignore[union-attr]
+    assert (await conversations.get("tg-2")).agent_version == "v13_kimi"  # type: ignore[union-attr]
+
+
+async def test_default_is_never_stored(store: Database) -> None:
+    """``"default"`` (the old "no selection") is written as None by every writer."""
+    await conversations.set_agent("tg-1", "telegram", "default")
+    assert (await conversations.get("tg-1")).agent_version is None  # type: ignore[union-attr]
+
+    await conversations.set_agent("tg-1", "telegram", "v13_kimi")
+    await conversations.set_agent("tg-1", "telegram", "default")
+    assert (await conversations.get("tg-1")).agent_version is None  # type: ignore[union-attr]
+
+    created = await conversations.create("rest-a", "rest_api", "default")
+    assert created.agent_version is None
+    assert (await conversations.get("rest-a")).agent_version is None  # type: ignore[union-attr]
+
+    await conversations.set_agent("tg-2", "telegram", "v11_kimi")
+    await conversations.reassign_agents(lambda agent: "default")
+    assert (await conversations.get("tg-2")).agent_version is None  # type: ignore[union-attr]
 
 
 async def _create_task(

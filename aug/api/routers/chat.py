@@ -50,7 +50,7 @@ async def invoke(body: ChatRequest, request: Request) -> ChatResponse:
     """Run the agent and return the full response as JSON."""
     set_context_id(body.context_id)
     interface = _get_interface(request)
-    agent = body.agent or interface.get_agent_version(body.context_id)
+    agent = body.agent or await interface.get_agent_version(body.context_id)
     _validate_agent(agent)
     _validate_attachments(body)
     logger.info("invoke thread=%s agent=%s", body.context_id, agent)
@@ -69,7 +69,7 @@ async def stream(body: ChatRequest, request: Request) -> StreamingResponse:
     """Run the agent and stream the response as Server-Sent Events."""
     set_context_id(body.context_id)
     interface = _get_interface(request)
-    agent = body.agent or interface.get_agent_version(body.context_id)
+    agent = body.agent or await interface.get_agent_version(body.context_id)
     _validate_agent(agent)
     _validate_attachments(body)
     return StreamingResponse(
@@ -92,7 +92,7 @@ async def session_status(
 ) -> SessionStatusResponse:
     """The session's model, how full its context is, the plan's usage limits and any
     background work.  *agent* defaults to the thread's selected agent."""
-    agent = agent or _get_interface(request).get_agent_version(context_id)
+    agent = agent or await _get_interface(request).get_agent_version(context_id)
     _validate_agent(agent)
     status_ = await get_harness(agent).session_status(context_id)
     return SessionStatusResponse.of(context_id, agent, status_)

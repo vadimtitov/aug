@@ -160,7 +160,7 @@ async def fire_push(
         await iface.send_proactive(actual_context_id, message)
         return
 
-    harness = get_harness(iface.get_agent_version(actual_context_id))
+    harness = get_harness(await iface.get_agent_version(actual_context_id))
     if push_type == "inject":
         if not isinstance(harness, LangGraphHarness):
             raise ValueError(f"inject pushes are not supported on {type(harness).__name__}")

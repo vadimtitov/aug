@@ -66,13 +66,18 @@ class Base(DeclarativeBase):
 metadata = Base.metadata
 
 
-class Thread(Base):
-    """REST chat threads: which agent version each REST thread runs on."""
+class Conversation(Base):
+    """One row per conversation (``BaseInterface.conversation_id``: ``tg-<chat>``,
+    ``tg-<chat>-topic-<n>``, ``rest-<thread>``): the interface it belongs to, the agent
+    version selected for it (``NULL``: none, so it falls back), and Telegram's /clear
+    counter (``session``, part of a chat's context id)."""
 
-    __tablename__ = "threads"
+    __tablename__ = "conversations"
 
-    thread_id: Mapped[str] = mapped_column(primary_key=True)
-    agent_version: Mapped[str]
+    conversation_id: Mapped[str] = mapped_column(primary_key=True)
+    interface: Mapped[str]
+    agent_version: Mapped[str | None]
+    session: Mapped[int] = mapped_column(server_default=text("0"))
     created_at: Mapped[datetime]
     updated_at: Mapped[datetime]
 

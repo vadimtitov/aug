@@ -8,7 +8,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from aug.config import get_settings
-from aug.utils.state import TelegramChatState, load_state
+from aug.storage import conversations
 
 # Matches a non-topic thread ID: tg-{chat_id}-{session}.
 _CHAT_THREAD_RE = re.compile(r"^tg-(-?\d+)-(\d+)$")
@@ -42,11 +42,22 @@ def escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def get_context_id(chat_id: int, topic_id: int | None) -> str:
+async def get_context_id(chat_id: int, topic_id: int | None) -> str:
+    """The thread a Telegram chat (or one of its forum topics) is talking in now.
+
+    A topic's thread never changes. A plain chat's ends in its session counter, which
+    /clear bumps (``conversations.bump_session``): 0 until the first /clear.
+    """
     if topic_id is not None:
         return f"tg-{chat_id}-topic-{topic_id}"
-    session = load_state().telegram.chats.get(str(chat_id), TelegramChatState()).session
+    conversation = await conversations.get(chat_conversation_id(chat_id))
+    session = conversation.session if conversation is not None else 0
     return f"tg-{chat_id}-{session}"
+
+
+def chat_conversation_id(chat_id: int) -> str:
+    """The conversation of a plain chat (a DM, or a group outside its topics)."""
+    return f"tg-{chat_id}"
 
 
 def get_conversation_id(context_id: str) -> str:

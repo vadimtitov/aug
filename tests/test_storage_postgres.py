@@ -41,6 +41,9 @@ from tests.fixtures.storage import (
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
 
+# AUG's tables that the baseline already had and no later migration changes.
+_TABLES_SINCE_0001 = sorted(set(metadata.tables) - {"conversations"})
+
 pytestmark = [
     pytest.mark.postgres,
     pytest.mark.skipif(not _SERVER_URL, reason="TEST_POSTGRES_URL not set"),
@@ -106,7 +109,14 @@ async def test_legacy_database_upgrades_without_touching_rows(database_url: str)
     conn = await asyncpg.connect(_dsn(database_url))
     try:
         assert await _snapshot(conn) == before
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
+        # 0002 moved the REST thread into conversations.
+        assert [
+            tuple(r)
+            for r in await conn.fetch(
+                "SELECT conversation_id, interface, agent_version, session FROM conversations"
+            )
+        ] == [("rest-rest-1", "rest_api", "v13_kimi", 0)]
     finally:
         await conn.close()
 
@@ -185,13 +195,19 @@ async def test_baseline_refuses_downgrade_of_a_legacy_database(database_url: str
     try:
         for statement in LEGACY_SCHEMA_STATEMENTS:
             await conn.execute(statement)
-        before = await _snapshot_with_rows(conn)
+        await _snapshot_with_rows(conn)
     finally:
         await conn.close()
 
     db = Database(database_url)
     try:
         await db.migrate()
+        conn = await asyncpg.connect(_dsn(database_url))
+        try:
+            before = await _snapshot(conn, with_conversations=True)
+        finally:
+            await conn.close()
+        # 0002's downgrade runs, 0001's refuses: the transaction undoes both.
         async with db.connect() as sa_conn:
             with pytest.raises(NotImplementedError, match="drop the database"):
                 await sa_conn.run_sync(lambda c: command.downgrade(alembic_config(c), "base"))
@@ -201,8 +217,8 @@ async def test_baseline_refuses_downgrade_of_a_legacy_database(database_url: str
 
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        assert await _snapshot(conn) == before
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await _snapshot(conn, with_conversations=True) == before
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
     finally:
         await conn.close()
 
@@ -219,7 +235,7 @@ async def test_generated_migration_applies_on_postgres(
         path = await db.make_migration("add widgets")
         await db.migrate()
 
-        assert path.name.startswith("0002_")
+        assert path.name.startswith("0003_")
         async with db.begin() as conn:
             assert await conn.run_sync(schema_differences, target) == []
             row = (
@@ -241,28 +257,31 @@ async def test_failed_migration_leaves_database_as_it_was(
     try:
         async with db.begin() as conn:
             await conn.execute(
-                text("INSERT INTO threads VALUES ('rest-1', 'v13_kimi', NOW(), NOW())")
+                text(
+                    "INSERT INTO conversations VALUES"
+                    " ('rest-1', 'rest_api', 'v13_kimi', 0, NOW(), NOW())"
+                )
             )
     finally:
         await db.dispose()
-    (versions / "0002_broken.py").write_text(_BROKEN_MIGRATION)
+    (versions / "0003_broken.py").write_text(_BROKEN_MIGRATION)
 
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        before = await _snapshot(conn)
+        before = await _snapshot(conn, with_conversations=True)
         tables_before = await _table_names(conn)
     finally:
         await conn.close()
 
-    with pytest.raises(MigrationError, match="0002 failed halfway"):
+    with pytest.raises(MigrationError, match="0003 failed halfway"):
         await open_database(database_url)
 
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        assert await _snapshot(conn) == before
+        assert await _snapshot(conn, with_conversations=True) == before
         assert await _table_names(conn) == tables_before
         assert "widgets" not in tables_before
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
     finally:
         await conn.close()
 
@@ -273,7 +292,7 @@ async def test_migration_gives_up_on_a_held_lock(
     versions = use_temp_migrations(tmp_path, monkeypatch)
     db = await open_database(database_url)
     await db.dispose()
-    (versions / "0002_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
+    (versions / "0003_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
     monkeypatch.setattr(database_module, "_MIGRATION_LOCK_TIMEOUT_MS", 1000)
 
     holder = await asyncpg.connect(_dsn(database_url))
@@ -281,7 +300,7 @@ async def test_migration_gives_up_on_a_held_lock(
         transaction = holder.transaction()
         await transaction.start()
         # Any open transaction that read the table: ALTER TABLE has to wait for it.
-        await holder.execute("LOCK TABLE threads IN ACCESS SHARE MODE")
+        await holder.execute("LOCK TABLE conversations IN ACCESS SHARE MODE")
 
         started = time.monotonic()
         with pytest.raises(MigrationError, match="lock timeout"):
@@ -293,9 +312,9 @@ async def test_migration_gives_up_on_a_held_lock(
 
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
         columns = await conn.fetch(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'threads'"
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'conversations'"
         )
         assert "note" not in {row["column_name"] for row in columns}
         # No lock or connection of the failed migration is left behind.
@@ -310,7 +329,7 @@ async def test_migration_past_its_deadline_is_rolled_back(
     versions = use_temp_migrations(tmp_path, monkeypatch)
     db = await open_database(database_url)
     await db.dispose()
-    (versions / "0002_slow.py").write_text(_SLOW_MIGRATION)
+    (versions / "0003_slow.py").write_text(_SLOW_MIGRATION)
     monkeypatch.setattr(database_module, "_MIGRATION_DEADLINE_SECONDS", 1.0)
 
     started = time.monotonic()
@@ -320,9 +339,9 @@ async def test_migration_past_its_deadline_is_rolled_back(
 
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
         columns = await conn.fetch(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'threads'"
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'conversations'"
         )
         assert "note" not in {row["column_name"] for row in columns}
         # The advisory lock is free at once: another boot could migrate now.
@@ -346,7 +365,7 @@ async def test_deadline_during_commit_does_not_claim_a_rollback(
     versions = use_temp_migrations(tmp_path, monkeypatch)
     db = await open_database(database_url)
     await db.dispose()
-    (versions / "0002_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
+    (versions / "0003_add_note.py").write_text(_ADD_COLUMN_MIGRATION)
     monkeypatch.setattr(database_module, "_MIGRATION_DEADLINE_SECONDS", 1.0)
 
     # The server commits, but its acknowledgement arrives after the deadline.
@@ -366,7 +385,7 @@ async def test_deadline_during_commit_does_not_claim_a_rollback(
     # Indeed it was not rolled back.
     conn = await asyncpg.connect(_dsn(database_url))
     try:
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0002"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0003"
     finally:
         await conn.close()
 
@@ -393,7 +412,7 @@ async def test_concurrent_boots_migrate_one_after_the_other(database_url: str) -
     conn = await asyncpg.connect(_dsn(database_url))
     try:
         assert [tuple(r) for r in await conn.fetch("SELECT version_num FROM alembic_version")] == [
-            ("0001",)
+            ("0002",)
         ]
     finally:
         await conn.close()
@@ -424,7 +443,7 @@ async def test_pending_reminders_become_scheduled_tasks_as_before(database_url: 
     finally:
         await conn.close()
 
-    # The second run (0001 again, as if never stamped) must not add a duplicate.
+    # The second run (0001 and 0002 again, as if never stamped) must not add a duplicate.
     for _ in range(2):
         db = Database(database_url)
         try:
@@ -465,12 +484,12 @@ async def test_column_change_generated_on_postgres_applies_on_sqlite(
     database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     use_temp_migrations(tmp_path, monkeypatch)
-    target = without("threads", "agent_version", nullable=True)
+    target = without("conversations", "interface", nullable=True)
     db = Database(database_url)
     try:
         await db.migrate()
         monkeypatch.setattr(database_module, "metadata", target)
-        path = await db.make_migration("agent version optional")
+        path = await db.make_migration("interface optional")
         await db.migrate()
         async with db.connect() as conn:
             assert await conn.run_sync(schema_differences, target) == []
@@ -480,25 +499,30 @@ async def test_column_change_generated_on_postgres_applies_on_sqlite(
     assert "batch_alter_table" in path.read_text()
     sqlite_db = Database(f"sqlite+aiosqlite:///{tmp_path / 'aug.db'}")
     try:
+        # A row from before the change, which SQLite's table copy must carry over.
+        async with sqlite_db.connect() as conn:
+            await conn.run_sync(lambda c: command.upgrade(alembic_config(c), "0002"))
+            await conn.commit()
         async with sqlite_db.begin() as conn:
             await conn.execute(
                 text(
-                    "CREATE TABLE threads (thread_id TEXT NOT NULL, agent_version TEXT NOT NULL,"
-                    " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,"
-                    " CONSTRAINT threads_pkey PRIMARY KEY (thread_id))"
+                    "INSERT INTO conversations VALUES"
+                    " ('t', 'telegram', 'v13_kimi', 0, '2026-01-01', '2026-01-01')"
                 )
-            )
-            await conn.execute(
-                text("INSERT INTO threads VALUES ('t', 'v13_kimi', '2026-01-01', '2026-01-01')")
             )
         await sqlite_db.migrate()
         async with sqlite_db.begin() as conn:
             assert await conn.run_sync(schema_differences, target) == []
             await conn.execute(
-                text("INSERT INTO threads VALUES ('u', NULL, '2026-01-01', '2026-01-01')")
+                text(
+                    "INSERT INTO conversations VALUES"
+                    " ('u', NULL, NULL, 0, '2026-01-01', '2026-01-01')"
+                )
             )
-            rows = (await conn.execute(text("SELECT thread_id, agent_version FROM threads"))).all()
-            assert sorted(tuple(r) for r in rows) == [("t", "v13_kimi"), ("u", None)]
+            rows = (
+                await conn.execute(text("SELECT conversation_id, interface FROM conversations"))
+            ).all()
+            assert sorted(tuple(r) for r in rows) == [("t", "telegram"), ("u", None)]
     finally:
         await sqlite_db.dispose()
 
@@ -507,18 +531,18 @@ _ADD_COLUMN_MIGRATION = """
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0002"
-down_revision = "0001"
+revision = "0003"
+down_revision = "0002"
 branch_labels = None
 depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("threads", sa.Column("note", sa.Text(), nullable=True))
+    op.add_column("conversations", sa.Column("note", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column("threads", "note")
+    op.drop_column("conversations", "note")
 """
 
 
@@ -527,19 +551,19 @@ _SLOW_MIGRATION = """
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0002"
-down_revision = "0001"
+revision = "0003"
+down_revision = "0002"
 branch_labels = None
 depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("threads", sa.Column("note", sa.Text(), nullable=True))
+    op.add_column("conversations", sa.Column("note", sa.Text(), nullable=True))
     op.execute("SELECT pg_sleep(60)")
 
 
 def downgrade() -> None:
-    op.drop_column("threads", "note")
+    op.drop_column("conversations", "note")
 """
 
 
@@ -548,8 +572,8 @@ _BROKEN_MIGRATION = """
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0002"
-down_revision = "0001"
+revision = "0003"
+down_revision = "0002"
 branch_labels = None
 depends_on = None
 
@@ -557,9 +581,9 @@ depends_on = None
 def upgrade() -> None:
     op.create_table("widgets", sa.Column("id", sa.Integer(), primary_key=True))
     op.execute("INSERT INTO widgets VALUES (1)")
-    op.execute("UPDATE threads SET agent_version = 'changed'")
+    op.execute("UPDATE conversations SET agent_version = 'changed'")
     op.execute("DELETE FROM oauth_states")
-    raise RuntimeError("0002 failed halfway")
+    raise RuntimeError("0003 failed halfway")
 
 
 def downgrade() -> None:
@@ -601,10 +625,16 @@ async def _snapshot_with_rows(conn: asyncpg.Connection) -> dict[str, list[dict[s
     return await _snapshot(conn)
 
 
-async def _snapshot(conn: asyncpg.Connection) -> dict[str, list[dict[str, Any]]]:
+async def _snapshot(
+    conn: asyncpg.Connection, *, with_conversations: bool = False
+) -> dict[str, list[dict[str, Any]]]:
+    """Every row of AUG's tables that 0001 already had: those no later migration
+    changes (``conversations`` replaced ``threads`` in 0002, so it is left out unless
+    asked for — a database at 0001 has no such table)."""
+    tables = sorted(metadata.tables) if with_conversations else _TABLES_SINCE_0001
     return {
         table: [dict(r) for r in await conn.fetch(f"SELECT * FROM {table} ORDER BY 1")]
-        for table in sorted(metadata.tables)
+        for table in tables
     }
 
 

@@ -9,7 +9,6 @@ from pydantic import ValidationError
 from aug.utils.file_settings import (
     ApprovalRule,
     AppSettings,
-    ConversationSettings,
     McpServerConfig,
     SshTarget,
     load_settings,
@@ -24,7 +23,6 @@ from aug.utils.file_settings import (
 def test_load_returns_defaults_when_file_empty():
     with patch("aug.utils.file_settings.read_data_file", return_value=""):
         s = load_settings()
-    assert s.conversations == {}
     assert s.tools.approvals == []
     assert s.tools.ssh.targets == []
     assert s.tools.bash.blacklist == []
@@ -42,60 +40,30 @@ def test_load_ignores_unknown_top_level_keys():
 
 
 # ---------------------------------------------------------------------------
-# load_settings — conversations
+# Keys that moved into the database (conversations, the legacy telegram.chats)
 # ---------------------------------------------------------------------------
 
 
-def test_load_conversation_agent():
-    raw = json.dumps({"conversations": {"tg-123": {"agent": "v2_claude"}}})
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    assert s.conversations["tg-123"].agent == "v2_claude"
-
-
-def test_load_missing_conversation_defaults_to_default_agent():
-    raw = json.dumps({"conversations": {}})
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    assert s.conversations.get("tg-999", ConversationSettings()).agent == "default"
-
-
-def test_load_conversation_ignores_unknown_fields():
-    raw = json.dumps({"conversations": {"tg-1": {"agent": "v1", "unknown": "x"}}})
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    assert s.conversations["tg-1"].agent == "v1"
-
-
-def test_load_migrates_legacy_telegram_chat_agent():
-    raw = json.dumps({"telegram": {"chats": {"123": {"agent": "v2_claude"}}}})
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    assert s.conversations["tg-123"].agent == "v2_claude"
-
-
-def test_load_migration_does_not_override_existing_conversation():
-    raw = json.dumps(
-        {
-            "telegram": {"chats": {"123": {"agent": "v2_claude"}}},
-            "conversations": {"tg-123": {"agent": "v13_kimi"}},
-        }
+def test_next_save_drops_the_keys_that_moved_into_the_database(tmp_path, monkeypatch):
+    """Migration 0002 imports ``conversations`` and the legacy ``telegram.chats`` agent
+    without writing the file; the next save leaves them out (``extra="ignore"``)."""
+    monkeypatch.setattr("aug.utils.data.DATA_DIR", tmp_path)
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "conversations": {"tg-123": {"agent": "v13_kimi"}},
+                "telegram": {"chats": {"123": {"agent": "v2_claude"}}},
+                "tools": {"bash": {"blacklist": ["rm -rf /"]}},
+            }
+        )
     )
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    assert s.conversations["tg-123"].agent == "v13_kimi"
 
+    save_settings(load_settings())
 
-def test_save_drops_legacy_telegram_section():
-    raw = json.dumps({"telegram": {"chats": {"123": {"agent": "v2_claude"}}}})
-    written: list[str] = []
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        s = load_settings()
-    with patch(
-        "aug.utils.file_settings.write_data_file", side_effect=lambda _f, d: written.append(d)
-    ):
-        save_settings(s)
-    assert "telegram" not in json.loads(written[0])
+    saved = json.loads((tmp_path / "settings.json").read_text())
+    assert "conversations" not in saved
+    assert "telegram" not in saved
+    assert saved["tools"]["bash"]["blacklist"] == ["rm -rf /"]
 
 
 # ---------------------------------------------------------------------------
@@ -222,20 +190,6 @@ def test_load_reflexes_ha_entity_label():
 # ---------------------------------------------------------------------------
 
 
-def test_save_settings_round_trips_conversations():
-    written: list[str] = []
-    s = AppSettings()
-    s.conversations["tg-42"] = ConversationSettings(agent="v3")
-
-    with patch(
-        "aug.utils.file_settings.write_data_file", side_effect=lambda _f, d: written.append(d)
-    ):
-        save_settings(s)
-
-    loaded = AppSettings.model_validate_json(written[0])
-    assert loaded.conversations["tg-42"].agent == "v3"
-
-
 def test_save_settings_round_trips_approvals():
     written: list[str] = []
     s = AppSettings()
@@ -279,16 +233,6 @@ def test_save_writes_to_settings_file():
         save_settings(s)
 
     assert filename_used == ["settings.json"]
-
-
-def test_migration_is_idempotent_without_an_intervening_save():
-    """load_settings() runs on every inbound message; repeated loads must not drift."""
-    raw = json.dumps({"telegram": {"chats": {"123": {"agent": "v2_claude"}}}})
-    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
-        first = load_settings()
-        second = load_settings()
-    assert first.model_dump() == second.model_dump()
-    assert second.conversations["tg-123"].agent == "v2_claude"
 
 
 def test_load_returns_no_mcp_servers_by_default():

@@ -24,7 +24,7 @@ from aug.app import lifespan
 from aug.storage import Database, MigrationError, get_database, open_database
 from aug.storage import database as database_module
 from aug.storage.database import FOREIGN_TABLES, alembic_config, migration_options
-from aug.storage.schema import Thread, metadata
+from aug.storage.schema import Conversation, metadata
 from tests.fixtures.storage import (
     PENDING_IDX_PREDICATE,
     index_predicates,
@@ -36,13 +36,16 @@ from tests.fixtures.storage import (
 )
 
 _AUG_TABLES = {
-    "threads",
+    "conversations",
     "reminders",
     "scheduled_tasks",
     "oauth_start_tokens",
     "oauth_states",
     "oauth_tokens",
 }
+
+# What 0001 left: today's tables, with REST threads where conversations are now.
+_BASELINE_TABLES = _AUG_TABLES - {"conversations"} | {"threads"}
 
 reminders = metadata.tables["reminders"]
 scheduled_tasks = metadata.tables["scheduled_tasks"]
@@ -81,23 +84,30 @@ async def test_upgrade_on_empty_database_matches_metadata(database: Database) ->
         assert await conn.run_sync(schema_differences) == []
         assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
         assert (await conn.execute(text("SELECT version_num FROM alembic_version"))).all() == [
-            ("0001",)
+            ("0002",)
         ]
 
 
 async def test_session_writes_and_reads_rows_through_table_classes(database: Database) -> None:
     await database.migrate()
     at = datetime(2026, 12, 9, 2, 0, tzinfo=UTC)
-    thread = Thread(thread_id="rest-1", agent_version="v13_kimi", created_at=at, updated_at=at)
+    conversation = Conversation(
+        conversation_id="rest-1",
+        interface="rest_api",
+        agent_version="v13_kimi",
+        session=0,
+        created_at=at,
+        updated_at=at,
+    )
 
     async with database.session() as session:
-        session.add(thread)
+        session.add(conversation)
         await session.commit()
     # Still readable after commit and close: expire_on_commit=False.
-    assert (thread.thread_id, thread.agent_version) == ("rest-1", "v13_kimi")
+    assert (conversation.conversation_id, conversation.agent_version) == ("rest-1", "v13_kimi")
 
     async with database.session() as session:
-        row = await session.get(Thread, "rest-1")
+        row = await session.get(Conversation, "rest-1")
     assert row is not None
     # SQLite keeps no time zone; the stored instant is the one written.
     assert (row.agent_version, row.created_at.replace(tzinfo=UTC)) == ("v13_kimi", at)
@@ -113,6 +123,9 @@ async def test_migrate_twice_is_a_no_op(database: Database) -> None:
 
 async def test_baseline_refuses_downgrade_and_keeps_its_tables(database: Database) -> None:
     await database.migrate()
+    async with database.connect() as conn:
+        await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0001"))
+        await conn.commit()
     async with database.begin() as conn:
         await conn.execute(text("INSERT INTO threads VALUES ('rest-1', 'v13_kimi', 0, 0)"))
 
@@ -122,7 +135,7 @@ async def test_baseline_refuses_downgrade_and_keeps_its_tables(database: Databas
         await conn.rollback()
 
     async with database.connect() as conn:
-        assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
+        assert set(await conn.run_sync(_table_names)) == _BASELINE_TABLES | {"alembic_version"}
         assert (await conn.execute(text("SELECT thread_id FROM threads"))).all() == [("rest-1",)]
 
 
@@ -133,9 +146,9 @@ async def test_table_removed_from_schema_is_reported(database: Database) -> None
     await database.migrate()
 
     async with database.connect() as conn:
-        differences = await conn.run_sync(schema_differences, without("threads"))
+        differences = await conn.run_sync(schema_differences, without("conversations"))
 
-    assert [(d[0], d[1].name) for d in differences] == [("remove_table", "threads")]
+    assert [(d[0], d[1].name) for d in differences] == [("remove_table", "conversations")]
 
 
 @pytest.mark.parametrize(
@@ -315,7 +328,7 @@ async def test_generated_migration_applies_on_sqlite(
     await database.migrate()
 
     assert path == versions / path.name
-    assert path.name.startswith("0002_")
+    assert path.name.startswith("0003_")
     source = path.read_text()
     assert "postgres_only('gen_random_uuid()')" in source
     assert "sa.func.now()" in source

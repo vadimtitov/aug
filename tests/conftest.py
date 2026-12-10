@@ -1,15 +1,17 @@
 """Test configuration — set required env vars before any aug module is imported."""
 
 import asyncio
+import json
 import os
 import shlex
 import shutil
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import asyncpg
 import pytest
+from alembic import command
 from sqlalchemy import make_url
 
 # These must be set at module level (before pytest collects tests) so that
@@ -26,6 +28,7 @@ os.environ.setdefault("OAUTH_ENCRYPTION_KEY", "A" * 43 + "=")  # 32 zero-ish byt
 from aug.core.harness import Address, ToolContext, TurnContext
 from aug.storage import Database
 from aug.storage import database as database_module
+from aug.storage.database import alembic_config
 from aug.utils.storage import file_store
 
 _SERVER_URL = os.environ.get("TEST_POSTGRES_URL")
@@ -105,6 +108,37 @@ async def store(
         await database.dispose()
         await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
         await admin.close()
+
+
+@pytest.fixture
+async def legacy_import(
+    tmp_path: Path, monkeypatch
+) -> AsyncIterator[Callable[..., Awaitable[Database]]]:
+    """Boot onto files from before migration 0002, through the real import:
+    ``await legacy_import(settings={...}, state={...})`` writes them into a data dir of
+    the test's own, migrates a fresh SQLite database at 0001 to the newest revision and
+    makes it the process's database. Returns it; disposed afterwards."""
+    opened: list[Database] = []
+
+    async def boot(settings: object = None, state: object = None) -> Database:
+        data_dir = tmp_path / "legacy-data"
+        data_dir.mkdir()
+        monkeypatch.setattr("aug.utils.data.DATA_DIR", data_dir)
+        for name, document in (("settings.json", settings), ("state.json", state)):
+            if document is not None:
+                (data_dir / name).write_text(json.dumps(document))
+        database = Database(f"sqlite+aiosqlite:///{tmp_path / 'legacy.db'}")
+        opened.append(database)
+        async with database.connect() as conn:
+            await conn.run_sync(lambda c: command.upgrade(alembic_config(c), "0001"))
+            await conn.commit()
+        await database.migrate()
+        monkeypatch.setattr(database_module, "_database", database)
+        return database
+
+    yield boot
+    for database in opened:
+        await database.dispose()
 
 
 @pytest.fixture

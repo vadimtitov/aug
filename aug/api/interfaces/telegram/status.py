@@ -39,8 +39,8 @@ class _StatusMixin:
         msg = update.effective_message
         if msg is None or update.effective_chat is None:
             return
-        context_id = get_context_id(update.effective_chat.id, msg.message_thread_id)
-        agent = self.get_agent_version(context_id)  # type: ignore[attr-defined]
+        context_id = await get_context_id(update.effective_chat.id, msg.message_thread_id)
+        agent = await self.get_agent_version(context_id)  # type: ignore[attr-defined]
         if agent not in list_agents():
             await msg.reply_text("No agent selected. Use /version to pick one first.")
             return
@@ -55,13 +55,13 @@ class _StatusMixin:
         msg = update.effective_message
         if msg is None or update.effective_chat is None:
             return
-        context_id = get_context_id(update.effective_chat.id, msg.message_thread_id)
+        context_id = await get_context_id(update.effective_chat.id, msg.message_thread_id)
         await msg.reply_text("🗜 Compacting conversation…")
         await msg.reply_text(await self._compact(context_id))
 
     async def _compact(self, context_id: str) -> str:
         """Compact *context_id*'s session; what to tell the user about it."""
-        agent = self.get_agent_version(context_id)  # type: ignore[attr-defined]
+        agent = await self.get_agent_version(context_id)  # type: ignore[attr-defined]
         if agent not in list_agents():
             return "No agent selected. Use /version to pick one first."
         before = await self._status_or_none(context_id)

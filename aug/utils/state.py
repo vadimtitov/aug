@@ -5,12 +5,14 @@ Not for user-facing configuration — use aug/utils/file_settings.py for that.
 
     from aug.utils.state import load_state, save_state
 
-    st = load_state()
-    session = st.telegram.chats.get(chat_id, TelegramChatState()).session
+    last_run = load_state().jobs.get("dream_light")
 
-    st = load_state()
-    st.telegram.chats[chat_id] = TelegramChatState(session=n + 1)
-    save_state(st)
+    async with update_state() as st:
+        st.jobs["dream_light"] = finished_at
+
+Unknown keys are ignored on load and dropped on the next save (``extra="ignore"``):
+Telegram's /clear counter, once ``telegram.chats`` here, now lives in the database
+(``aug/storage/conversations.py``).
 """
 
 from __future__ import annotations
@@ -72,18 +74,6 @@ class ConversationLocationState(BaseModel):
     users: dict[str, LiveLocationState] = {}
     last_run_at: float = 0.0  # unix timestamp of the last agent run triggered by a location
     throttle_seconds: int = 300  # minimum seconds between location-triggered agent runs
-
-
-class TelegramChatState(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    session: int = 0
-
-
-class TelegramState(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    chats: dict[str, TelegramChatState] = {}
 
 
 class McpOperation(BaseModel):
@@ -162,7 +152,6 @@ class ClaudeLoginState(BaseModel):
 class AppState(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    telegram: TelegramState = TelegramState()
     # When each background job (aug/core/jobs.py) last finished, as an ISO timestamp.
     jobs: dict[str, str] = {}
     # Keyed by BaseInterface.conversation_id — interface-namespaced, so this is shared
