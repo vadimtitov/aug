@@ -48,6 +48,10 @@ async def test_a_stale_position_is_dropped_and_a_fresh_one_replaces(store: Datab
     assert (await locations.users("tg-1"))["7"] == before  # nothing written
     # Another user has no stored order to violate.
     assert await locations.record("tg-1", "8", 5.0, 5.0, reported_at=_T0 - timedelta(1)) is True
+    users = await locations.users("tg-1")
+    assert users["7"] == before
+    other = users["8"]
+    assert (other.latitude, other.longitude) == (5.0, 5.0)
 
     assert await locations.record("tg-1", "7", 3.0, 3.0, reported_at=_T0 + timedelta(1)) is True
     assert (await locations.users("tg-1"))["7"].latitude == 3.0
@@ -60,6 +64,7 @@ async def test_a_stale_position_is_dropped_and_a_fresh_one_replaces(store: Datab
     # … so any timestamped one is taken after it.
     assert await locations.record("tg-1", "7", 6.0, 6.0, reported_at=_T0 - timedelta(9)) is True
     assert (await locations.users("tg-1"))["7"].latitude == 6.0
+    assert (await locations.users("tg-1"))["8"] == other  # untouched by "7"'s updates
 
 
 async def test_live_until_semantics(store: Database) -> None:
