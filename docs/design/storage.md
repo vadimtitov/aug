@@ -247,13 +247,15 @@ docstring:
 | `job:<name>` | `{"finished_at": iso}` | `aug/core/jobs.py` |
 | `mcp_operation:<id>` | an `McpOperation` | `aug/core/mcp/manager.py` |
 | `mcp_install_plan:<thread_id>` | an `McpInstallPlan` | `aug/core/mcp/install.py` |
-| `claude_login` | `{"issued_at": iso}` | `aug/core/harness/claude_code/login.py` |
+| `claude_login` | `{"issued_at": iso}` | `aug/core/harness/claude_code/login.py` (read once at startup, then kept in memory) |
 
 Values are plain JSON in and out; the owners validate them with their own pydantic
 models. `get`, `put` (an upsert), `delete`, `entries(prefix)` (in `created_at` order,
 then key: MCP operations are reconciled in the order they were recorded),
 `update(key, change)`, the read-modify-write, and `update_many({key: change})`, several
-of them in one transaction (all land or none). `change` maps the current value to the
+of them in one transaction (all land or none), rows taken in the sorted order of their
+stored keys so two batches never lock in a cycle (two keys stored as one are a
+`ValueError`). `change` maps the current value to the
 new one (or `None` to leave it), atomically: the row locked on PostgreSQL, and written
 only if its `updated_at` is still as read, else read and changed again. Every write
 moves `updated_at` strictly forward, at least a microsecond past the last, whatever the

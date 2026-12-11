@@ -217,6 +217,34 @@ async def test_unstorable_strings_and_floats_are_replaced_keys_included(store: D
     assert await service_state.delete("mcp_install_plan:t\ud800\x00") is True
 
 
+async def test_update_many_locks_in_the_order_of_the_stored_keys(
+    store: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ "k\x00" sorts before "kz", but is stored as "k\ufffd", which sorts after it:
+    rows are taken in stored order, so every batch locks them in the same order, and
+    results come back under the keys the caller gave."""
+    taken: list[str] = []
+    update_one = service_state._update_one
+
+    async def recording(session, insert, stored_key, change, stamp):
+        taken.append(stored_key)
+        return await update_one(session, insert, stored_key, change, stamp)
+
+    monkeypatch.setattr(service_state, "_update_one", recording)
+    results = await service_state.update_many({"k\x00": lambda _: {"a": 1}, "kz": lambda _: {}})
+
+    assert taken == ["kz", "k\ufffd"]
+    assert results == {"k\x00": {"a": 1}, "kz": {}}
+    assert await service_state.get("k\ufffd") == {"a": 1}
+
+
+async def test_update_many_refuses_two_keys_stored_as_one(store: Database) -> None:
+    with pytest.raises(ValueError, match="stored as one key"):
+        await service_state.update_many({"k\x00": lambda _: {}, "k\ufffd": lambda _: {}})
+
+    assert await service_state.get("k\ufffd") is None
+
+
 async def test_a_database_failure_is_a_storage_error(store: Database) -> None:
     async with store.begin() as conn:
         await conn.exec_driver_sql("DROP TABLE service_state")

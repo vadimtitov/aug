@@ -55,6 +55,7 @@ from aug.core.harness import (
     TurnStarted,
 )
 from aug.core.harness.claude_code import harness as cc
+from aug.core.harness.claude_code import login as claude_login
 from aug.core.harness.claude_code.guard import guard_tool_use
 from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
 from aug.core.harness.claude_code.tools import ToolCalls, _adapt, canonical_name, mcp_content
@@ -425,31 +426,45 @@ async def test_changing_the_always_loaded_tools_restarts_the_process(harness, fa
     assert len(fake_client.instances) == 2
 
 
-async def test_a_failing_login_read_neither_fails_the_turn_nor_restarts(
-    harness, fake_client, monkeypatch, caplog
-):
-    """The login is read from the database on every turn. While that read fails, the
-    last login seen stands: the warm process keeps going. A login renewed meanwhile
-    restarts it on the first turn whose read works again."""
+async def test_a_turn_never_touches_the_database_for_the_login(harness, fake_client, monkeypatch):
+    """The login is kept in memory (login.current_login): a turn, warm or cold,
+    reads no service_state, so a stalled database can't hold the conversation."""
     fake_client.on_query = _reply("ok")
-    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": "2026-12-01T10:00:00+00:00"})
+    reads: list[str] = []
+
+    async def stalled(*args: Any, **kwargs: Any) -> Any:
+        reads.append(str(args))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service_state, "get", stalled)
+    monkeypatch.setattr(service_state, "entries", stalled)
+    async with asyncio.timeout(10):
+        first = await _turn(harness)
+        second = await _turn(harness)
+
+    assert reads == []
+    assert first[-1].error is None and second[-1].error is None
+    assert len(fake_client.instances) == 1
+
+
+async def test_a_renewed_login_restarts_a_warm_process(harness, fake_client, monkeypatch):
+    """A completed /claude_login sets the login in memory; the warm process restarts
+    at its next turn, with the new token."""
+    fake_client.on_query = _reply("ok")
     await _turn(harness)
-    get = service_state.get
 
-    async def refused(key: str):
-        raise ConnectionRefusedError(111, "Connect call failed")
+    class Setup:
+        async def finish(self, code: str) -> str:
+            return "sk-ant-oat01-new"
 
-    monkeypatch.setattr(service_state, "get", refused)
-    events = await _turn(harness)
+        async def close(self) -> None:
+            pass
 
-    assert events[-1].error is None
-    assert len(fake_client.instances) == 1  # still warm
-    assert "claude login not read" in caplog.text
-
-    monkeypatch.setattr(service_state, "get", get)
-    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": "2026-12-10T10:00:00+00:00"})
+    monkeypatch.setattr(claude_login, "write_secret", lambda name, value: None)
+    status = await claude_login.LoginAttempt(Setup(), "https://sign.in").complete("code")
     await _turn(harness)
 
+    assert claude_login.current_login.issued_at == status.issued_at
     assert len(fake_client.instances) == 2
     assert fake_client.instances[0].closed
 

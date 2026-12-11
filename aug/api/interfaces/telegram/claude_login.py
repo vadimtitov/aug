@@ -168,7 +168,7 @@ class _ClaudeLoginMixin:
             return
         try:
             prompt = await message.reply_text(
-                _PROMPT.format(status=await _status_line()),
+                _PROMPT.format(status=_status_line()),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("Sign in to Claude", url=attempt.url)]]
                 ),
@@ -235,8 +235,8 @@ def _thread(message: Message) -> int | None:
     return message.message_thread_id if message.is_topic_message else None
 
 
-async def _status_line() -> str:
-    status = await login_status()
+def _status_line() -> str:
+    status = login_status()
     if status.expires_at is None:
         return "Sign in to Claude for AUG's Claude agents. The login lasts a year."
     return (

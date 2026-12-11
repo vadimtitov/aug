@@ -27,12 +27,12 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
 from langchain_core.tools import BaseTool
 
 from aug.core.harness.base import Harness
 from aug.core.harness.claude_code.guard import guard_hooks
+from aug.core.harness.claude_code.login import BUNDLED_CLI, TOKEN_SECRET, current_login
 from aug.core.harness.claude_code.session import ChatSession, Content
 from aug.core.harness.claude_code.tools import (
     AUG_SERVERS,
@@ -65,7 +65,6 @@ from aug.core.prompts import (
 )
 from aug.core.reflexes import Reflex
 from aug.core.workspace import session_prompt
-from aug.storage import service_state
 from aug.utils.data import CLAUDE_DIR, SKILLS_DIR, WORKSPACE_DIR
 from aug.utils.hushed import HushedError, read_secret
 from aug.utils.media import MODEL_IMAGE_TYPES
@@ -82,15 +81,9 @@ COMPACT_SECONDS = 10 * 60
 MAX_IDLE_PROCESSES = 8
 _EVICT_EVERY_SECONDS = 60
 
-# The hushed secret holding the Claude login (``claude setup-token``).
-TOKEN_SECRET = "CLAUDE_CODE_OAUTH_TOKEN"
-# The service_state key recording when that login was issued: {"issued_at": iso}
-# (written by login.py; a new one restarts the processes).
-LOGIN_STATE_KEY = "claude_login"
 # The plugin name the workspace's skills load under: ``aug:<skill>``.
 PLUGIN_NAME = "aug"
 
-BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
 _CLI_WRAPPER = Path(__file__).parent / "cli.sh"
 # What reaches the CLI's environment; everything else of AUG's is cut (cli.sh).
 _ENV_KEEP = (
@@ -189,7 +182,6 @@ class ClaudeCodeHarness(Harness):
         self._opening: dict[str, asyncio.Lock] = {}
         self._early: dict[str, list[Content]] = {}  # injected before the session took it
         self._limits: dict[str, LimitUsage] = {}  # the plan's usage windows, latest seen
-        self._login = ""  # the /claude_login issue time last read; "": none (yet)
 
     # -- Harness -----------------------------------------------------------------------
 
@@ -378,7 +370,7 @@ class ClaudeCodeHarness(Harness):
             record = await self._records.load(context_id) or await self._new_record(
                 context_id, reply_to
             )
-            fingerprint = await self._fingerprint(record)
+            fingerprint = self._fingerprint(record)
             session = self._sessions.get(context_id)
             changed = session is not None and session.fingerprint != fingerprint
             if changed and session.alive and session.has_background_work:
@@ -449,7 +441,7 @@ class ClaudeCodeHarness(Harness):
             session_id=None if record.started else record.session_id,
         )
 
-    async def _fingerprint(self, record: _Record) -> str:
+    def _fingerprint(self, record: _Record) -> str:
         setup = {
             "prompt": record.prompt,
             "skills": record.skills,
@@ -461,23 +453,10 @@ class ClaudeCodeHarness(Harness):
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
             # A new login (/claude_login) restarts the process with the new token.
-            "login": await self._current_login(),
+            # Read from memory: the database is never awaited on the turn path.
+            "login": issued.isoformat() if (issued := current_login.issued_at) else "",
         }
         return hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()
-
-    async def _current_login(self) -> str:
-        """When the current /claude_login was issued ("" if never), read on every turn.
-        When the read fails, the last value read stands, with a warning: a database
-        hiccup must neither fail the turn nor restart a healthy process (as a change
-        to "" would).  A login renewed meanwhile is picked up by the first read that
-        works."""
-        try:
-            login = await service_state.get(LOGIN_STATE_KEY)
-        except Exception as e:  # never CancelledError: a BaseException
-            logger.warning("claude login not read, keeping the last one seen: %r", e)
-            return self._login
-        self._login = (login or {}).get("issued_at", "")
-        return self._login
 
     async def _env(self) -> dict[str, str]:
         env = {

@@ -96,16 +96,21 @@ async def update(key: str, change: Change) -> dict[str, Any] | None:
 async def update_many(changes: Mapping[str, Change]) -> dict[str, dict[str, Any] | None]:
     """``update()`` of every key in ``changes``, in one transaction: either all their
     writes land or none does. Returns what each change returned, as stored, under the
-    key it was given as. Keys are taken in sorted order, so two calls that share keys
-    never wait on each other's row locks in a cycle."""
+    key it was given as. Keys are taken in the sorted order of their stored form, so
+    two calls that share rows never wait on each other's row locks in a cycle. Raises
+    ValueError when two keys are stored as the same key."""
+    stored = {storable.text(key): key for key in changes}
+    if len(stored) != len(changes):
+        raise ValueError(f"service_state keys stored as one key: {sorted(changes)!r}")
     database = get_database()
     insert = insert_for(database.engine.dialect.name)
     async with database.session() as session, session.begin():
         stamp = await now(session)
-        return {
-            key: await _update_one(session, insert, key, changes[key], stamp)
-            for key in sorted(changes)
-        }
+        results = {}
+        for stored_key in sorted(stored):
+            key = stored[stored_key]
+            results[key] = await _update_one(session, insert, stored_key, changes[key], stamp)
+        return results
 
 
 async def delete(key: str) -> bool:
@@ -135,11 +140,10 @@ async def entries(prefix: str) -> list[Entry]:
 
 
 async def _update_one(
-    session: AsyncSession, insert: Any, key: str, change: Change, stamp: datetime
+    session: AsyncSession, insert: Any, stored_key: str, change: Change, stamp: datetime
 ) -> dict[str, Any] | None:
-    """One key of ``update_many``, inside its transaction."""
+    """One key of ``update_many`` (as stored), inside its transaction."""
     table = schema.ServiceState
-    stored_key = storable.text(key)
     for _ in range(_UPDATE_ATTEMPTS):
         row = (
             await session.execute(
@@ -169,7 +173,7 @@ async def _update_one(
             )
         if written.first() is not None:
             return value
-    raise StorageError(f"service_state {key!r} kept changing under update()")
+    raise StorageError(f"service_state {stored_key!r} kept changing under update()")
 
 
 def _after(previous: datetime, stamp: datetime) -> datetime:

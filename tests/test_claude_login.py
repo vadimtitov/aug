@@ -137,7 +137,7 @@ async def test_a_login_stores_the_token_in_hushed_and_dates_it(stub_cli, hushed)
     status = await attempt.complete(CODE)
     assert hushed == {cc.TOKEN_SECRET: TOKEN}
     assert status.expires_at is not None
-    assert (await login_status()).expires_at == status.expires_at
+    assert login_status().expires_at == status.expires_at
 
 
 async def test_a_refused_code_stores_nothing(stub_cli, hushed):
@@ -145,7 +145,7 @@ async def test_a_refused_code_stores_nothing(stub_cli, hushed):
     with pytest.raises(SetupTokenError):
         await attempt.complete("bad#code")
     assert hushed == {}
-    assert (await login_status()).issued_at is None
+    assert login_status().issued_at is None
 
 
 async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
@@ -162,19 +162,35 @@ async def test_a_new_login_restarts_claude_processes(tmp_path, monkeypatch):
         config_dir=tmp_path / "claude",
     )
     record = cc._Record(context_id="c", session_id="s", interface="rest_api", prompt="p", skills=[])
-    before = await harness._fingerprint(record)
-    await service_state.put(cc.LOGIN_STATE_KEY, {"issued_at": datetime.now(UTC).isoformat()})
-    assert await harness._fingerprint(record) != before
+    before = harness._fingerprint(record)
+    monkeypatch.setattr(claude_login.current_login, "issued_at", datetime.now(UTC))
+    assert harness._fingerprint(record) != before
 
 
 async def test_the_login_date_survives_a_restart(stub_cli, hushed):
-    """It is in the database, not in the process: a fresh read finds it."""
+    """It is in the database, not only in the process: a restart's load finds it."""
     status = await (await start_login()).complete(CODE)
+    claude_login.current_login.issued_at = None  # a fresh process
 
-    assert await service_state.get(cc.LOGIN_STATE_KEY) == {
+    await claude_login.current_login.load()
+
+    assert await service_state.get(claude_login.LOGIN_STATE_KEY) == {
         "issued_at": status.issued_at.isoformat()
     }
-    assert (await login_status()).issued_at == status.issued_at
+    assert login_status().issued_at == status.issued_at
+
+
+async def test_a_failed_load_counts_as_no_login(monkeypatch, caplog):
+    claude_login.current_login.issued_at = datetime.now(UTC)
+
+    async def refused(key: str):
+        raise ConnectionRefusedError(111, "Connect call failed")
+
+    monkeypatch.setattr(service_state, "get", refused)
+    await claude_login.current_login.load()
+
+    assert login_status().issued_at is None
+    assert "claude login not read" in caplog.text
 
 
 # -- errors ----------------------------------------------------------------------------
