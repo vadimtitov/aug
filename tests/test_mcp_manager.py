@@ -748,6 +748,21 @@ async def test_reconcile_operations_returns_empty_when_nothing_pending(db):
 
 
 @pytest.mark.asyncio
+async def test_reconcile_leaves_operations_recorded_this_boot_alone(db):
+    """Reconcile runs in the background: an install a turn records meanwhile is this
+    boot's own, still in flight, and must not be judged by this boot's health."""
+    manager = MCPManager()
+    await _record("old", created_at=100.0)  # a previous boot's
+    await _record("new", state="saved", created_at=200.0)  # recorded after the boot began
+
+    outcomes = await manager.reconcile_operations(recorded_before=150.0)
+
+    assert [o.server_name for o in outcomes] == ["postgres"]
+    assert (await _stored("old")).state == "failed"
+    assert (await _stored("new")).state == "saved"
+
+
+@pytest.mark.asyncio
 async def test_reconcile_operations_carries_interface_and_thread_id(db):
     manager = MCPManager()
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)

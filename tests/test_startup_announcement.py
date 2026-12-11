@@ -8,6 +8,7 @@ itself.  The last test boots the real app to check the two are wired together.
 import asyncio
 import contextlib
 import shutil
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -146,14 +147,19 @@ async def _async_ctx(value):
     yield value
 
 
-def _boot(announce: bool, database: Database | None = None) -> MagicMock:
+def _boot(
+    announce: bool, database: Database | None = None, while_running=None, reconcile=None
+) -> MagicMock:
     """Boot the real app with a fake interface registered, and return that interface.
 
     ``start_polling`` is replaced by a stub that registers the fake the way Telegram
     does, so this exercises the whole path — lifespan → background task → broadcast →
     interface — without a bot token or a network call.  Without *database* the
     database is mocked away, and with it the MCP reconcile; with one, the boot opens
-    it and reconciles against it for real.
+    it and reconciles against it for real; *reconcile* replaces the mocked one.
+    ``while_running(client, iface)`` runs
+    once startup is complete; by default the boot waits for the announcement task
+    to finish.
     """
     iface = _iface(["fake-thread"])
 
@@ -180,20 +186,33 @@ def _boot(announce: bool, database: Database | None = None) -> MagicMock:
             mocked.enter_context(
                 patch(
                     "aug.core.mcp.manager.MCPManager.reconcile_operations",
-                    new=AsyncMock(return_value=[]),
+                    new=reconcile or AsyncMock(return_value=[]),
                 )
             )
         else:
             mocked.enter_context(
                 patch("aug.app.open_database", new=AsyncMock(return_value=database))
             )
-        _run_app(settings, _register)
+        _run_app(settings, _register, lambda client: (while_running or _wait)(client, iface))
     return iface
 
 
-def _run_app(settings: MagicMock, register) -> None:
+def _wait(client, iface) -> None:
+    """Wait for the announcement task to finish."""
+    assert client.announced.wait(10)
+
+
+def _run_app(settings: MagicMock, register, while_running) -> None:
     from aug.api.interfaces.telegram.interface import TelegramInterface
-    from aug.app import create_app
+    from aug.app import _announce_startup, create_app
+
+    announced = threading.Event()
+
+    async def _announce_and_signal(*args) -> None:
+        try:
+            await _announce_startup(*args)
+        finally:
+            announced.set()
 
     with (
         patch("aug.app.get_settings", return_value=settings),
@@ -207,10 +226,11 @@ def _run_app(settings: MagicMock, register) -> None:
         patch("aug.app.serve_gateway", new=AsyncMock()),
         patch.object(TelegramInterface, "start_polling", new=register),
         patch.object(TelegramInterface, "stop_polling", new=AsyncMock()),
+        patch("aug.app._announce_startup", new=_announce_and_signal),
     ):
-        with TestClient(create_app()) as client:
-            # The announcement runs as a background task; give it a turn to finish.
-            client.portal.call(asyncio.sleep, 0.05)  # type: ignore[union-attr]
+        with TestClient(create_app()) as client:  # returns once startup is complete
+            client.announced = announced  # type: ignore[attr-defined]
+            while_running(client)
 
 
 def test_lifespan_announces_to_whatever_interface_registered_itself():
@@ -224,6 +244,39 @@ def test_lifespan_announces_to_whatever_interface_registered_itself():
 
 def test_lifespan_respects_the_opt_out():
     _boot(announce=False).send_proactive.assert_not_awaited()
+
+
+def test_the_boot_completes_while_the_mcp_reconcile_is_stalled():
+    """Reconcile runs in the announcement task: startup completes while it hangs on
+    the database, and the announcement waits for it."""
+    reconcile_started = threading.Event()
+    boot_waited = threading.Event()
+
+    async def _stalled(self, **kwargs):
+        reconcile_started.set()
+        try:  # never set; the shutdown cancels it
+            await asyncio.wait_for(asyncio.Event().wait(), 10)
+        except TimeoutError:  # a fail-safe, so a boot that waits fails instead of hanging
+            boot_waited.set()
+        return []
+
+    def _while_running(client, iface) -> None:
+        # Entering the TestClient already proves the lifespan reached its yield.
+        assert not boot_waited.is_set()
+        assert reconcile_started.wait(10)
+        iface.send_proactive.assert_not_awaited()
+        assert not client.announced.is_set()
+
+    iface = _boot(announce=True, while_running=_while_running, reconcile=_stalled)
+
+    iface.send_proactive.assert_not_awaited()
+
+
+def test_a_failed_reconcile_still_lets_the_announcement_out():
+    iface = _boot(announce=True, reconcile=AsyncMock(side_effect=RuntimeError("database gone")))
+
+    _, message = iface.send_proactive.await_args[0]
+    assert message == f"🟢 AUG {__version__} is up."
 
 
 def test_the_boot_reconciles_mcp_operations_and_announces_their_outcome(

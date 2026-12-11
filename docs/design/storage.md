@@ -266,7 +266,10 @@ no operation has that id yet, else another id is drawn) go through `update`;
 `reconcile_operations` decides every pending operation's outcome first, then writes
 them all with one `update_many`, each only if it is still unresolved (one resolved
 meanwhile is neither overwritten nor reported twice). If that write fails, nothing is
-resolved or reported and the boot goes on: the next boot resolves and reports them.
+resolved or reported: the next boot resolves and reports them. It runs in the startup
+announcement's background task, after the MCP servers have connected, not in the boot
+itself: a statement stops at `command_timeout`, but asyncpg's wait for the server to
+confirm the cancel has no deadline, so only the announcement may wait on it.
 Strings are made storable as events' are (`aug/storage/storable.py`, shared): install
 plans carry registry text.
 

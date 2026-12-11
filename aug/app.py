@@ -16,6 +16,7 @@ import asyncio
 import logging
 import re
 import sys
+import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import uuid4
 
@@ -45,7 +46,7 @@ from aug.core.browser_view import BrowserViewHub
 from aug.core.dispatch import broadcast, deliver_unsolicited, fire_push
 from aug.core.harness.claude_code.login import current_login
 from aug.core.jobs import job_runner
-from aug.core.mcp.manager import MCPManager, McpOperationOutcome
+from aug.core.mcp.manager import MCPManager
 from aug.core.mcp.manager import set_manager as set_mcp_manager
 from aug.core.oauth.providers import PROVIDERS_FILE, ProviderRegistry
 from aug.core.registry import (
@@ -97,13 +98,26 @@ async def _checkpointer_context(dsn: str):
         yield checkpointer
 
 
-async def _announce_startup(app: FastAPI, mcp_outcomes: list[McpOperationOutcome]) -> None:
+async def _announce_startup(app: FastAPI, mcp_manager: MCPManager, booted_at: float) -> None:
     """Tell every interface with a push channel that AUG is back up, and deliver
     any MCP install/remove outcome a previous boot left mid-restart back to
     whoever requested it. Best-effort, runs as a background task. Per-conversation
     delivery isn't gated on STARTUP_ANNOUNCEMENT — that only silences reload
     spam in local dev, not an answer to something the user actually asked for.
+
+    The MCP operations are reconciled here, not in the lifespan, so the boot never
+    waits on the database for them; the lifespan starts this task only once
+    ``mcp_manager`` has finished connecting, which reconcile judges by. Only
+    operations recorded before ``booted_at`` are resolved: one a turn records
+    meanwhile is this boot's own, still in flight. A failed reconcile is logged
+    and the announcement goes out without outcomes.
     """
+    try:
+        mcp_outcomes = await mcp_manager.reconcile_operations(recorded_before=booted_at)
+    except Exception:
+        logger.warning("mcp operations not reconciled", exc_info=True)
+        mcp_outcomes = []
+
     fallback_summaries = []
     for outcome in mcp_outcomes:
         if not (outcome.interface and outcome.thread_id):
@@ -138,6 +152,8 @@ async def _announce_startup(app: FastAPI, mcp_outcomes: list[McpOperationOutcome
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage startup and shutdown of shared resources."""
+    # Every MCP operation recorded before this moment belongs to an earlier boot.
+    booted_at = time.time()
     configure_logging(debug=get_settings().DEBUG)
     logger.info("AUG %s starting up…", __version__)
     init_workspace()
@@ -197,7 +213,6 @@ async def lifespan(app: FastAPI):
                 )
             set_mcp_manager(mcp_manager)
             app.state.mcp_manager = mcp_manager
-            mcp_outcomes = await mcp_manager.reconcile_operations()
 
             set_app(app)
             await job_runner.start()
@@ -211,7 +226,9 @@ async def lifespan(app: FastAPI):
             # Loopback token gateway — lets the agent use OAuth credentials it cannot read.
             gateway_task = asyncio.create_task(serve_gateway(app.state))
 
-            announce_task = asyncio.create_task(_announce_startup(app, mcp_outcomes))
+            # Reconciles the MCP operations first. Started only here, after
+            # load_all() above has returned, so reconcile sees this boot's MCP health.
+            announce_task = asyncio.create_task(_announce_startup(app, mcp_manager, booted_at))
 
             sys.stdout.flush()
             sys.stdout.write(_BANNER)

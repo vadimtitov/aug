@@ -189,11 +189,15 @@ class MCPManager:
             *(self._close_one(conn) for conn in connections), return_exceptions=True
         )
 
-    async def reconcile_operations(self) -> list[McpOperationOutcome]:
+    async def reconcile_operations(
+        self, *, recorded_before: float | None = None
+    ) -> list[McpOperationOutcome]:
         """Resolve any install/remove operation a previous boot left unresolved
         (``saved`` or ``restart_pending`` — either way the config change is
         already on disk and was attempted this boot). Returns one outcome per
         resolved operation, for the caller to deliver back to whoever requested it.
+        Given ``recorded_before`` (a ``time.time()``), only operations recorded
+        before it are resolved, so one this boot records meanwhile is left alone.
 
         Never raises. Every outcome is decided first (from this boot's health and
         the config), then all of them are written in one transaction, each only if
@@ -202,9 +206,20 @@ class MCPManager:
         and nothing is returned; the operations stay unresolved, so the next boot
         resolves and reports them. Nothing is written on a boot with nothing to
         resolve.
+
+        Nothing bounds how long it takes: each statement stops at the pool's
+        ``command_timeout``, but asyncpg then waits for the server to confirm the
+        cancel, with no deadline, before the session can close. So it runs in the
+        startup announcement's background task, where a stall delays only the
+        announcement, never the boot.
         """
         try:
-            pending = [op for op in await _operations() if op.state in _UNRESOLVED]
+            pending = [
+                op
+                for op in await _operations()
+                if op.state in _UNRESOLVED
+                and (recorded_before is None or op.created_at < recorded_before)
+            ]
             if not pending:
                 return []
             configured_names = {s.name for s in load_settings().mcp_servers}
