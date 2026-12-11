@@ -320,12 +320,12 @@ async def test_removed_server_reconciles_as_success(db):
     await update_operation_state(op_id, "restart_pending")
     manager = MCPManager()  # nothing connected — the server is gone, as intended
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
     assert outcomes[0].interface == "telegram"
-    assert await manager.reconcile_operations() == []  # resolved for good
+    assert await manager.reconcile_operations(manager.boot_snapshot()) == []  # resolved for good
 
 
 # ---------------------------------------------------------------------------

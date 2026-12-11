@@ -16,7 +16,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -124,6 +124,17 @@ class McpOperationOutcome:
 
 
 @dataclass(frozen=True)
+class McpBootSnapshot:
+    """What ``reconcile_operations`` judges a previous boot's operations by: the
+    servers configured when ``load_all()`` read the config, and their health when it
+    returned. Frozen, so a config change made while reconcile waits on the database
+    never decides an earlier operation's outcome."""
+
+    configured_names: frozenset[str]
+    health: Mapping[str, McpServerHealth]
+
+
+@dataclass(frozen=True)
 class _Resolution:
     """How an unresolved operation ended, as reconcile_operations decided it."""
 
@@ -156,13 +167,16 @@ class MCPManager:
         self.health: dict[str, McpServerHealth] = {}
         self._tool_names: set[str] = set()
         self._connections: dict[str, _ServerConnection] = {}
+        self._configured_names: frozenset[str] = frozenset()
 
     async def load_all(self, *, base_tool_names: set[str] | None = None) -> None:
         """Connect to every enabled server in settings.json, bounded by an overall
         deadline. ``base_tool_names`` seeds collision detection against the
         agent's non-MCP tools."""
         self._tool_names = set(base_tool_names or set())
-        servers = [s for s in load_settings().mcp_servers if s.enabled]
+        configured = load_settings().mcp_servers
+        self._configured_names = frozenset(s.name for s in configured)
+        servers = [s for s in configured if s.enabled]
         if not servers:
             return
 
@@ -189,29 +203,30 @@ class MCPManager:
             *(self._close_one(conn) for conn in connections), return_exceptions=True
         )
 
+    def boot_snapshot(self) -> McpBootSnapshot:
+        """The config ``load_all()`` read and the health it left, frozen now: take it
+        right after ``load_all()`` returns, for ``reconcile_operations``."""
+        return McpBootSnapshot(self._configured_names, dict(self.health))
+
     async def reconcile_operations(
-        self, *, recorded_before: float | None = None
+        self, boot: McpBootSnapshot, *, recorded_before: float | None = None
     ) -> list[McpOperationOutcome]:
         """Resolve any install/remove operation a previous boot left unresolved
-        (``saved`` or ``restart_pending`` — either way the config change is
-        already on disk and was attempted this boot). Returns one outcome per
-        resolved operation, for the caller to deliver back to whoever requested it.
-        Given ``recorded_before`` (a ``time.time()``), only operations recorded
-        before it are resolved, so one this boot records meanwhile is left alone.
+        (``saved`` or ``restart_pending``: its config change was attempted this boot),
+        judged by ``boot``, and return one outcome per resolved operation for the
+        caller to deliver. Given ``recorded_before`` (a ``time.time()``), only
+        operations recorded before it are resolved: later ones are this boot's own.
 
-        Never raises. Every outcome is decided first (from this boot's health and
-        the config), then all of them are written in one transaction, each only if
-        its operation is still unresolved: what another writer resolved stands, and
-        is not reported twice. When reading or writing fails, a warning is logged
-        and nothing is returned; the operations stay unresolved, so the next boot
-        resolves and reports them. Nothing is written on a boot with nothing to
-        resolve.
+        Never raises. Every outcome is decided first, then all are written in one
+        transaction, each only if its operation is still unresolved: what another
+        writer resolved stands and is not reported twice. When reading or writing
+        fails, a warning is logged, nothing is returned, and the next boot retries.
+        An outcome whose announcement is cut short by a shutdown is not re-announced,
+        as before.
 
-        Nothing bounds how long it takes: each statement stops at the pool's
-        ``command_timeout``, but asyncpg then waits for the server to confirm the
-        cancel, with no deadline, before the session can close. So it runs in the
-        startup announcement's background task, where a stall delays only the
-        announcement, never the boot.
+        Nothing bounds how long it takes (asyncpg waits, with no deadline, for the
+        server to confirm a timed-out statement's cancel), so it runs in the startup
+        announcement's background task, where a stall delays only the announcement.
         """
         try:
             pending = [
@@ -222,8 +237,7 @@ class MCPManager:
             ]
             if not pending:
                 return []
-            configured_names = {s.name for s in load_settings().mcp_servers}
-            decided = {op.id: self._decide(op, configured_names) for op in pending}
+            decided = {op.id: _decide(op, boot) for op in pending}
             resolved = await _resolve_operations(
                 {op_id: (d.state, d.detail) for op_id, d in decided.items()}
             )
@@ -246,32 +260,6 @@ class MCPManager:
                 )
             )
         return outcomes
-
-    def _decide(self, op: McpOperation, configured_names: set[str]) -> _Resolution:
-        """How *op* ended, judged from this boot's health and the config."""
-        health = self.health.get(op.server_name)
-        if op.action == "remove":
-            # Both must be true: gone from config (nobody will ever
-            # reconnect it) and not an active session (nothing is
-            # actually still serving tools) — a server that's merely
-            # disabled or mid-failure but still listed in settings.json
-            # is not a completed removal.
-            still_configured = op.server_name in configured_names
-            still_active = health is not None and health.status == "active"
-            if not still_configured and not still_active:
-                return _Resolution(succeeded=True)
-            return _Resolution(
-                succeeded=False,
-                detail="server is still in configuration"
-                if still_configured
-                else "server is still connected after restart",
-            )
-        if health is not None and health.status == "active":
-            return _Resolution(succeeded=True, tool_count=health.tool_count)
-        return _Resolution(
-            succeeded=False,
-            detail=health.error if health else "server not found after restart",
-        )
 
     async def _load_one(self, cfg: McpServerConfig) -> None:
         conn = _ServerConnection(name=cfg.name)
@@ -487,7 +475,7 @@ async def record_operation(
 async def update_operation_state(op_id: str, state: str, detail: str = "") -> None:
     """Set operation *op_id*'s state and detail (nothing, if there is no such
     operation). One atomic update of that operation alone."""
-    await _set_operation_state(op_id, state, detail)
+    await service_state.update(_OPERATION_PREFIX + op_id, _state_change(state, detail))
 
 
 # ---------------------------------------------------------------------------
@@ -501,9 +489,31 @@ async def _operations() -> list[McpOperation]:
     return [McpOperation.model_validate(entry.value) for entry in entries]
 
 
-async def _set_operation_state(op_id: str, state: str, detail: str) -> None:
-    """Set the operation's state and detail in one atomic update, if it exists."""
-    await service_state.update(_OPERATION_PREFIX + op_id, _state_change(state, detail))
+def _decide(op: McpOperation, boot: McpBootSnapshot) -> _Resolution:
+    """How *op* ended, judged by this boot's snapshot."""
+    health = boot.health.get(op.server_name)
+    if op.action == "remove":
+        # Both must be true: gone from config (nobody will ever
+        # reconnect it) and not an active session (nothing is
+        # actually still serving tools) — a server that's merely
+        # disabled or mid-failure but still listed in settings.json
+        # is not a completed removal.
+        still_configured = op.server_name in boot.configured_names
+        still_active = health is not None and health.status == "active"
+        if not still_configured and not still_active:
+            return _Resolution(succeeded=True)
+        return _Resolution(
+            succeeded=False,
+            detail="server is still in configuration"
+            if still_configured
+            else "server is still connected after restart",
+        )
+    if health is not None and health.status == "active":
+        return _Resolution(succeeded=True, tool_count=health.tool_count)
+    return _Resolution(
+        succeeded=False,
+        detail=health.error if health else "server not found after restart",
+    )
 
 
 async def _resolve_operations(

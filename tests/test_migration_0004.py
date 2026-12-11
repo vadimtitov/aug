@@ -244,8 +244,7 @@ async def test_imports_every_area_of_state_json(
         r.getMessage() for r in caplog.records if r.name == _LOGGER and r.levelno == logging.INFO
     ]
     assert summary == (
-        "Imported 6 service state item(s) (2 job, 2 mcp_operation, 1 mcp_install_plan,"
-        " 1 claude_login), 3 location(s) and 2 location throttle(s)"
+        "Imported 6 service state item(s), 3 location(s) and 2 location throttle(s)"
         f" from {state_file}"
     )
     async with at_0003.connect() as conn:
@@ -257,7 +256,7 @@ async def test_the_imported_state_works_as_before(at_0003: Database, state_file:
     operation, the throttle holds, the plan resolves without a search."""
     await at_0003.migrate()
 
-    outcomes = await MCPManager().reconcile_operations()
+    outcomes = await MCPManager().reconcile_operations(MCPManager().boot_snapshot())
     assert [(o.server_name, o.thread_id) for o in outcomes] == [("postgres", "tg-111-0")]
     assert await locations.claim_run("tg-111", "telegram") is True  # _T + 5 is long past
     assert await locations.claim_run("tg-111", "telegram") is False

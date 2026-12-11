@@ -252,7 +252,7 @@ def test_the_boot_completes_while_the_mcp_reconcile_is_stalled():
     reconcile_started = threading.Event()
     boot_waited = threading.Event()
 
-    async def _stalled(self, **kwargs):
+    async def _stalled(self, boot, **kwargs):
         reconcile_started.set()
         try:  # never set; the shutdown cancels it
             await asyncio.wait_for(asyncio.Event().wait(), 10)

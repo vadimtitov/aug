@@ -5,49 +5,19 @@ Revision ID: 0004
 Revises: 0003
 Create Date: 2026-12-10
 
-Adds ``conversations.location_run_at`` and ``conversations.location_throttle_seconds``,
-creates ``locations`` and ``service_state`` (each only where missing), then imports
-``DATA_DIR/state.json``:
+Adds the two location throttle columns to ``conversations``, creates ``locations`` and
+``service_state`` (each only where missing), then imports ``DATA_DIR/state.json``: job
+times, locations and throttles, MCP operations (in list order; a repeated id skipped)
+and install plans, the Claude login.
 
-- ``jobs.<name>`` (ISO time a background job last finished) → ``service_state``
-  ``job:<name>`` = ``{"finished_at": iso}``; a file without ``jobs`` gets them from the
-  legacy ``consolidation.last_light_run`` / ``last_deep_run`` (``dream_light`` /
-  ``dream_deep``), as the old state model did;
-- ``locations.<conversation>.users.<user>`` → a ``locations`` row; its unix-time floats
-  become UTC datetimes, ``reported_at`` and ``live_until`` 0 (unknown / not live)
-  ``NULL``;
-- ``locations.<conversation>.last_run_at`` / ``throttle_seconds`` → that conversation's
-  ``conversations`` row (``location_run_at``; 0 → ``NULL``; ``location_throttle_seconds``,
-  the default 300 → ``NULL``), merged into a row that exists, else a new row whose
-  interface comes from the id's prefix as in 0002 (only when there is something to
-  store);
-- ``mcp.operations`` → ``mcp_operation:<id>``, in list order (``created_at`` a
-  microsecond apart, which ``service_state.entries`` lists by); a later duplicate id is
-  skipped with a warning;
-- ``mcp.install_plans.<thread_id>`` → ``mcp_install_plan:<thread_id>``;
-- ``claude_login.issued_at`` → ``claude_login`` = ``{"issued_at": iso}``.
-
-Each part is read as the old state model read it — its pydantic models, copied below
-(lax, JSON input, unknown keys ignored), applied one entry at a time. Where the old
-model would have rejected a value, and with it the whole file (every read of the state
-then failed), only that entry is skipped, with a warning naming it: the rest of the
-file is still worth keeping. An entry that model accepted but that cannot be stored
-(a timestamp out of range, a non-finite coordinate) is skipped with a warning too.
-Empty job and login times meant "never" and import as nothing. Every string is made
-storable first, as ``aug.storage.storable`` makes it (a frozen copy, as in 0003): NUL
-and lone surrogates (which the old writer could write, though its loader then refused
-the whole file) become U+FFFD, non-finite floats their names.
-
-A missing file imports nothing; so does a blank one (the old loader read it as empty),
-with a warning. A file that cannot be read, or is not valid JSON (the old loader
-failed on it, as 0002 did), fails the migration naming it.
-
-Rerun-safe: a key, a location or a throttle column the database already holds is left
-as it is. One transaction, on SQLite too: a failure rolls everything back. The file is
-only read, never changed; it is removed by hand (docs/design/storage.md).
-
-``downgrade()`` (development only) drops both tables and both columns; it never
-touches the file.
+Contract: each part is read as the old state model read it (its pydantic models,
+copied below), one entry at a time; an entry it would have rejected, or that cannot be
+stored, is skipped with a warning naming it. Strings are made storable first (a frozen
+copy of ``aug.storage.storable``). A missing or blank file imports nothing; an
+unreadable or invalid one fails the migration. Rerun-safe: what the database already
+holds is left as it is. One transaction, on SQLite too. The file is only read, never
+changed (removed by hand: docs/design/storage.md). ``downgrade()`` (development only)
+drops the tables and columns.
 """
 
 import json
@@ -182,9 +152,6 @@ class _ClaudeLogin(BaseModel):
     issued_at: str = ""
 
 
-_JOB_TIMES = pydantic.TypeAdapter(dict[str, str])
-
-
 @dataclass
 class _Import:
     """What the file holds, ready to insert."""
@@ -246,16 +213,11 @@ def upgrade() -> None:
     _parse_login(document, found)
 
     now = datetime.now(UTC)
-    keys = _insert_state(connection, found.state, now)
-    places = _insert_locations(connection, found.locations)
-    throttles = _merge_throttles(connection, found.throttles, now)
     logger.info(
-        "Imported %d service state item(s) (%s), %d location(s) and %d location"
-        " throttle(s) from %s",
-        len(keys),
-        _kinds(keys),
-        places,
-        throttles,
+        "Imported %d service state item(s), %d location(s) and %d location throttle(s) from %s",
+        _insert_state(connection, found.state, now),
+        _insert_locations(connection, found.locations),
+        _merge_throttles(connection, found.throttles, now),
         _path(),
     )
 
@@ -309,7 +271,7 @@ def _parse_jobs(document: dict[str, Any], found: _Import) -> None:
         _skip(where, "is not an object")
         return
     for name, value in jobs.items():
-        if not _valid(_JOB_TIMES, {name: value}):
+        if not isinstance(value, str):
             _skip(f"{where} → {name}", "is not an ISO time")
             continue
         if not value:
@@ -459,9 +421,9 @@ def _parse_login(document: dict[str, Any], found: _Import) -> None:
 
 def _insert_state(
     connection: sa.Connection, items: list[tuple[str, dict[str, Any]]], now: datetime
-) -> list[str]:
+) -> int:
     """Insert every item whose key has no row yet, stamped a microsecond apart in the
-    file's order. Returns the keys inserted."""
+    file's order. Returns how many."""
     present = set(connection.scalars(sa.select(_service_state.c.key)))
     rows = []
     for key, value in items:
@@ -475,7 +437,7 @@ def _insert_state(
         )
     if rows:
         connection.execute(_service_state.insert(), rows)
-    return [row["key"] for row in rows]
+    return len(rows)
 
 
 def _insert_locations(connection: sa.Connection, rows: list[dict[str, Any]]) -> int:
@@ -552,14 +514,6 @@ def _skip(where: str, why: str) -> None:
     logger.warning("%s: %s %s — skipped", _path(), where, why)
 
 
-def _valid(adapter: pydantic.TypeAdapter[Any], value: Any) -> bool:
-    try:
-        adapter.validate_json(json.dumps(value))
-    except (pydantic.ValidationError, ValueError):
-        return False
-    return True
-
-
 def _field(model: type[BaseModel], name: str, value: Any) -> Any:
     """``value`` as ``model``'s field ``name`` reads it, or ``None`` if it rejects it."""
     try:
@@ -586,15 +540,6 @@ def _from_unix(value: float) -> datetime | None:
         return datetime.fromtimestamp(value, UTC)
     except (ValueError, OverflowError, OSError):
         return None
-
-
-def _kinds(keys: list[str]) -> str:
-    """``2 job, 1 mcp_operation …``: the imported keys counted by kind."""
-    counts: dict[str, int] = {}
-    for key in keys:
-        kind = key.split(":", 1)[0]
-        counts[kind] = counts.get(kind, 0) + 1
-    return ", ".join(f"{count} {kind}" for kind, count in counts.items()) or "none"
 
 
 def _interface_of(conversation_id: str) -> str:

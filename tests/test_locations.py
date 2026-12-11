@@ -42,15 +42,24 @@ async def test_users_are_kept_apart_per_conversation(store: Database) -> None:
 
 async def test_a_stale_position_is_dropped_and_a_fresh_one_replaces(store: Database) -> None:
     await locations.record("tg-1", "7", 2.0, 2.0, reported_at=_T0)
+    before = (await locations.users("tg-1"))["7"]
 
     assert await locations.record("tg-1", "7", 1.0, 1.0, reported_at=_T0 - timedelta(1)) is False
-    assert (await locations.users("tg-1"))["7"].latitude == 2.0
+    assert (await locations.users("tg-1"))["7"] == before  # nothing written
+    # Another user has no stored order to violate.
+    assert await locations.record("tg-1", "8", 5.0, 5.0, reported_at=_T0 - timedelta(1)) is True
 
     assert await locations.record("tg-1", "7", 3.0, 3.0, reported_at=_T0 + timedelta(1)) is True
     assert (await locations.users("tg-1"))["7"].latitude == 3.0
-    # Untimestamped: always taken, and it clears the stored timestamp.
+    # The same timestamp again is taken.
+    assert await locations.record("tg-1", "7", 3.5, 3.5, reported_at=_T0 + timedelta(1)) is True
+    assert (await locations.users("tg-1"))["7"].latitude == 3.5
+    # Untimestamped: always taken, and it clears the stored timestamp …
     assert await locations.record("tg-1", "7", 4.0, 4.0) is True
     assert (await locations.users("tg-1"))["7"].reported_at is None
+    # … so any timestamped one is taken after it.
+    assert await locations.record("tg-1", "7", 6.0, 6.0, reported_at=_T0 - timedelta(9)) is True
+    assert (await locations.users("tg-1"))["7"].latitude == 6.0
 
 
 async def test_live_until_semantics(store: Database) -> None:

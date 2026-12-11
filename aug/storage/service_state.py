@@ -72,9 +72,7 @@ async def get(key: str) -> dict[str, Any] | None:
 
 async def put(key: str, value: dict[str, Any]) -> None:
     """Set ``key`` to ``value``, creating it if it has no row (an upsert; a new key's
-    ``created_at`` is now, an existing one keeps its own). Goes through ``update()``,
-    so it moves ``updated_at`` forward like every other write: an ``update()`` that
-    read the row before this write never overwrites it."""
+    ``created_at`` is now, an existing one keeps its own), through ``update()``."""
     await update(key, lambda _: value)
 
 

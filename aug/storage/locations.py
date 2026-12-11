@@ -17,12 +17,11 @@ its first write creates, as ``conversations.bump_session`` does.
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 import sqlalchemy as sa
 
 from aug.storage import schema, storable
-from aug.storage.database import StorageError, get_database
+from aug.storage.database import get_database
 from aug.storage.dialects import insert_for
 from aug.storage.timestamps import now, utc, utc_or_none
 
@@ -30,11 +29,9 @@ from aug.storage.timestamps import now, utc, utc_or_none
 # set_throttle chose otherwise.
 DEFAULT_THROTTLE_SECONDS = 300
 
-# How often record() / claim_run() read again after another writer changed the row
-# between their read and their write. One retry sees the other's write.
+# How often claim_run() reads again after another writer changed the row between its
+# read and its write. One retry sees the other's write.
 _ATTEMPTS = 3
-# What a row's updated_at moves forward by at least, so a write always changes it.
-_TICK = timedelta(microseconds=1)
 
 
 @dataclass(frozen=True)
@@ -84,55 +81,41 @@ async def record(
     ``live_period`` the update is either a live edit that omits it — a running expiry
     stands — or a one-off pin, which ends an expired one.
 
-    One atomic step: the stored row is read (locked, on PostgreSQL) and replaced only
-    if it is still as read; else it is read and judged again.
+    One conditional upsert: the database judges the row it actually updates.
     """
     table = schema.Location
-    key = (storable.text(conversation_id), storable.text(user_id))
-    where = sa.and_(table.conversation_id == key[0], table.user_id == key[1])
     database = get_database()
     async with database.session() as session, session.begin():
         stamp = await now(session)
-        for _ in range(_ATTEMPTS):
-            previous = (
-                await session.execute(
-                    sa.select(table.updated_at, table.reported_at, table.live_until)
-                    .where(where)
-                    .with_for_update()
-                )
-            ).first()
-            if previous is not None:
-                stored_reported = utc_or_none(previous.reported_at)
-                if reported_at and stored_reported and utc(reported_at) < stored_reported:
-                    return False
-            values = {
+        expiry = utc(sent_at or stamp) + timedelta(seconds=live_period) if live_period else None
+        running = sa.case((table.live_until > stamp, table.live_until), else_=None)
+        reported = utc_or_none(reported_at)
+        fresh = (
+            None
+            if reported is None
+            else sa.or_(table.reported_at.is_(None), table.reported_at <= reported)
+        )
+        insert = insert_for(database.engine.dialect.name)(table).values(
+            conversation_id=storable.text(conversation_id),
+            user_id=storable.text(user_id),
+            latitude=latitude,
+            longitude=longitude,
+            updated_at=stamp,
+            reported_at=reported,
+            live_until=expiry,
+        )
+        statement = insert.on_conflict_do_update(
+            index_elements=[table.conversation_id, table.user_id],
+            set_={
                 "latitude": latitude,
                 "longitude": longitude,
-                "reported_at": utc_or_none(reported_at),
-                "live_until": _live_until(previous, stamp, sent_at, live_period),
-            }
-            if previous is not None:
-                # Only if the row is still as read: updated_at moves strictly forward.
-                written = await session.execute(
-                    sa.update(table)
-                    .where(where, table.updated_at == previous.updated_at)
-                    .values(
-                        **values,
-                        updated_at=max(stamp, utc(previous.updated_at) + _TICK),
-                    )
-                    .returning(table.user_id),
-                    execution_options={"synchronize_session": False},
-                )
-            else:
-                written = await session.execute(
-                    insert_for(database.engine.dialect.name)(table)
-                    .values(conversation_id=key[0], user_id=key[1], updated_at=stamp, **values)
-                    .on_conflict_do_nothing(index_elements=[table.conversation_id, table.user_id])
-                    .returning(table.user_id)
-                )
-            if written.first() is not None:
-                return True
-    raise StorageError(f"location of {user_id!r} in {conversation_id!r} kept changing")
+                "updated_at": stamp,
+                "reported_at": reported,
+                "live_until": running if expiry is None else expiry,
+            },
+            where=fresh,
+        ).returning(table.user_id)
+        return (await session.execute(statement)).first() is not None
 
 
 async def users(conversation_id: str) -> dict[str, Location]:
@@ -252,20 +235,6 @@ async def _upsert(conversation_id: str, interface: str, column: str, value: obje
             set_={column: value, "updated_at": stamp},
         )
         await session.execute(statement)
-
-
-def _live_until(
-    previous: sa.Row[Any] | None,
-    stamp: datetime,
-    sent_at: datetime | None,
-    live_period: float | None,
-) -> datetime | None:
-    """When the live share ends, or ``None`` if this position is not live (see
-    ``record``)."""
-    if live_period:
-        return utc(sent_at or stamp) + timedelta(seconds=live_period)
-    running = utc_or_none(previous.live_until) if previous is not None else None
-    return running if running is not None and running > stamp else None
 
 
 def _record(row: schema.Location) -> Location:

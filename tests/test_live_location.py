@@ -245,169 +245,30 @@ async def _record(interface, user_id, location, context_id="tg-123-0") -> bool:
     return await interface.record_location(context_id, user_id, location)
 
 
-async def test_record_location_creates_the_conversation_entry(telegram_interface):
-    await _record(telegram_interface, "7", LocationContent(latitude=51.5, longitude=-0.12))
-
-    live = await _stored()
-    assert (live.latitude, live.longitude, live.user_id) == (51.5, -0.12, "7")
-    assert _recent(live.updated_at)
-
-
-async def test_two_users_are_tracked_independently(telegram_interface):
-    await _record(telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0))
-    await _record(telegram_interface, "8", LocationContent(latitude=2.0, longitude=2.0))
-
-    users = await _users()
-    assert {uid: (loc.latitude, loc.longitude) for uid, loc in users.items()} == {
-        "7": (1.0, 1.0),
-        "8": (2.0, 2.0),
-    }
-
-
-async def test_record_location_overwrites_the_same_user(telegram_interface):
-    await _seed({"7": {"latitude": 1.0, "longitude": 1.0}})
-    await _record(telegram_interface, "7", LocationContent(latitude=9.0, longitude=9.0))
-
-    users = await _users()
-    assert len(users) == 1
-    assert (users["7"].latitude, users["7"].longitude) == (9.0, 9.0)
-
-
-async def test_live_period_sets_expiry(telegram_interface):
-    await _record(
-        telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0, live_period=3600)
-    )
-
-    live = await _stored()
-    assert _period(live) == pytest.approx(3600)
-    assert live.is_live()
-
-
-async def test_expiry_is_anchored_to_the_send_date_not_to_receipt(telegram_interface):
-    """live_period counts from when the message was sent, however late it reaches us."""
-    await _record(
+async def test_record_location_round_trips_with_platform_times_converted(telegram_interface):
+    """The wrapper stores what the storage layer stores (its rules are tested in
+    test_locations.py), with the platform's unix times converted: live_period counts
+    from the send date, however late the message reaches us."""
+    accepted = await _record(
         telegram_interface,
         "7",
-        LocationContent(latitude=1.0, longitude=1.0, live_period=3600, sent_at=SENT_TS),
-    )
-
-    assert (await _stored()).live_until == SENT + timedelta(seconds=3600)
-
-
-async def test_repeated_updates_do_not_extend_the_share(telegram_interface):
-    """Every edit restates the same period against the same send date — no creep."""
-    sent = time.time() - 1800  # half an hour into a one-hour share
-    for offset in (0, 60, 120):
-        await _record(
-            telegram_interface,
-            "7",
-            LocationContent(
-                latitude=1.0,
-                longitude=1.0,
-                live_period=3600,
-                sent_at=sent,
-                reported_at=sent + 1800 + offset,
-            ),
-        )
-
-    assert (await _stored()).live_until == _at(sent) + timedelta(seconds=3600)
-
-
-async def test_a_share_delivered_after_it_expired_is_not_revived(telegram_interface):
-    await _record(
-        telegram_interface,
-        "7",
-        LocationContent(latitude=1.0, longitude=1.0, live_period=600, sent_at=time.time() - 3600),
-    )
-
-    assert not (await _stored()).is_live()
-
-
-async def test_missing_live_period_keeps_a_running_expiry(telegram_interface):
-    """A live edit that does not restate the period must not cut the share short."""
-    live_until = time.time() + 3600
-    await _seed({"7": {"live_until": live_until}})
-    await _record(telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0))
-
-    assert (await _stored()).live_until == _at(live_until)
-
-
-async def test_a_static_pin_clears_a_finished_share(telegram_interface):
-    """An expired live_until must not linger and make a one-off pin look live."""
-    await _seed({"7": {"live_until": time.time() - 60}})
-    await _record(telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0))
-
-    assert (await _stored()).live_until is None
-
-
-# ---------------------------------------------------------------------------
-# Out-of-order delivery
-# ---------------------------------------------------------------------------
-
-
-async def test_a_late_update_does_not_replace_a_newer_position(telegram_interface):
-    now = time.time()
-    await _record(
-        telegram_interface, "7", LocationContent(latitude=2.0, longitude=2.0, reported_at=now)
-    )
-    before = await _stored()
-    accepted = await _record(
-        telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0, reported_at=now - 60)
-    )
-
-    assert accepted is False
-    assert await _stored() == before  # nothing written — the stored position is the newer one
-
-
-async def test_a_newer_update_replaces_the_stored_position(telegram_interface):
-    now = time.time()
-    await _seed({"7": {"latitude": 1.0, "reported_at": now - 60}})
-    await _record(
-        telegram_interface, "7", LocationContent(latitude=2.0, longitude=2.0, reported_at=now)
-    )
-
-    live = await _stored()
-    assert (live.latitude, live.reported_at) == (2.0, _at(now))
-
-
-async def test_a_late_update_for_one_user_leaves_the_others_alone(telegram_interface):
-    now = time.time()
-    await _seed({"7": {"latitude": 2.0, "reported_at": now}})
-    await _record(
-        telegram_interface, "8", LocationContent(latitude=5.0, longitude=5.0, reported_at=now - 60)
-    )
-
-    users = await _users()
-    assert users["7"].latitude == 2.0
-    assert users["8"].latitude == 5.0  # a different user has no stored order to violate
-
-
-async def test_updates_without_timestamps_are_always_accepted(telegram_interface):
-    """An interface that supplies no platform time keeps the old last-write-wins rule."""
-    await _seed({"7": {"latitude": 1.0, "reported_at": time.time()}})
-    await _record(telegram_interface, "7", LocationContent(latitude=9.0, longitude=9.0))
-
-    live = await _stored()
-    assert (live.latitude, live.reported_at) == (9.0, None)
-
-
-async def test_a_timestamped_update_after_an_untimestamped_one_is_accepted(telegram_interface):
-    await _seed({"7": {"latitude": 1.0}})
-    accepted = await _record(
-        telegram_interface, "7", LocationContent(latitude=3.0, longitude=3.0, reported_at=1.0)
+        LocationContent(
+            latitude=51.5,
+            longitude=-0.12,
+            live_period=3600,
+            sent_at=SENT_TS,
+            reported_at=SENT_TS + 60,
+        ),
     )
 
     assert accepted is True
-    assert (await _stored()).latitude == 3.0
-
-
-async def test_live_locations_reads_back_what_was_recorded(telegram_interface):
-    await _record(telegram_interface, "7", LocationContent(latitude=51.5, longitude=-0.12))
-
-    locations_read = await telegram_interface.live_locations("tg-123-0")
-
-    assert list(locations_read) == ["7"]
-    assert (locations_read["7"].latitude, locations_read["7"].longitude) == (51.5, -0.12)
+    [(user, live)] = (await telegram_interface.live_locations("tg-123-0")).items()
+    assert (user, live.latitude, live.longitude) == ("7", 51.5, -0.12)
+    assert live.reported_at == SENT + timedelta(seconds=60)
+    assert live.live_until == SENT + timedelta(seconds=3600)
+    assert _recent(live.updated_at)
+    stale = LocationContent(latitude=1.0, longitude=1.0, reported_at=SENT_TS)
+    assert await _record(telegram_interface, "7", stale) is False
 
 
 async def test_location_state_survives_a_new_session(telegram_interface):
@@ -1014,20 +875,6 @@ async def test_successive_edits_of_one_share_expire_at_the_same_moment(telegram_
 # ---------------------------------------------------------------------------
 # A stale position is kept away from the agent, not just out of storage
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_record_location_reports_whether_it_accepted_the_position(telegram_interface):
-    now = time.time()
-
-    fresh = await telegram_interface.record_location(
-        "tg-123-0", "7", LocationContent(latitude=1.0, longitude=1.0, reported_at=now)
-    )
-    stale = await telegram_interface.record_location(
-        "tg-123-0", "7", LocationContent(latitude=2.0, longitude=2.0, reported_at=now - 60)
-    )
-
-    assert (fresh, stale) == (True, False)
 
 
 @pytest.mark.asyncio

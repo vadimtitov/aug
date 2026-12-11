@@ -46,7 +46,7 @@ from aug.core.browser_view import BrowserViewHub
 from aug.core.dispatch import broadcast, deliver_unsolicited, fire_push
 from aug.core.harness.claude_code.login import current_login
 from aug.core.jobs import job_runner
-from aug.core.mcp.manager import MCPManager
+from aug.core.mcp.manager import McpBootSnapshot, MCPManager
 from aug.core.mcp.manager import set_manager as set_mcp_manager
 from aug.core.oauth.providers import PROVIDERS_FILE, ProviderRegistry
 from aug.core.registry import (
@@ -98,7 +98,9 @@ async def _checkpointer_context(dsn: str):
         yield checkpointer
 
 
-async def _announce_startup(app: FastAPI, mcp_manager: MCPManager, booted_at: float) -> None:
+async def _announce_startup(
+    app: FastAPI, mcp_manager: MCPManager, boot: McpBootSnapshot, booted_at: float
+) -> None:
     """Tell every interface with a push channel that AUG is back up, and deliver
     any MCP install/remove outcome a previous boot left mid-restart back to
     whoever requested it. Best-effort, runs as a background task. Per-conversation
@@ -106,14 +108,14 @@ async def _announce_startup(app: FastAPI, mcp_manager: MCPManager, booted_at: fl
     spam in local dev, not an answer to something the user actually asked for.
 
     The MCP operations are reconciled here, not in the lifespan, so the boot never
-    waits on the database for them; the lifespan starts this task only once
-    ``mcp_manager`` has finished connecting, which reconcile judges by. Only
-    operations recorded before ``booted_at`` are resolved: one a turn records
-    meanwhile is this boot's own, still in flight. A failed reconcile is logged
-    and the announcement goes out without outcomes.
+    waits on the database for them. They are judged by ``boot``, the snapshot the
+    lifespan took once ``mcp_manager`` had finished connecting, and only those
+    recorded before ``booted_at``: one a turn records meanwhile is this boot's own,
+    still in flight. A failed reconcile is logged and the announcement goes out
+    without outcomes.
     """
     try:
-        mcp_outcomes = await mcp_manager.reconcile_operations(recorded_before=booted_at)
+        mcp_outcomes = await mcp_manager.reconcile_operations(boot, recorded_before=booted_at)
     except Exception:
         logger.warning("mcp operations not reconciled", exc_info=True)
         mcp_outcomes = []
@@ -205,6 +207,7 @@ async def lifespan(app: FastAPI):
             # deadline; a server that never comes up just isn't in the tool list.
             mcp_manager = MCPManager()
             await mcp_manager.load_all(base_tool_names=base_tool_names())
+            boot = mcp_manager.boot_snapshot()  # what reconcile judges by; no database
             configure_mcp_tools(mcp_manager.tools)
             harness_stack = AsyncExitStack()
             for harness in harnesses():
@@ -226,9 +229,10 @@ async def lifespan(app: FastAPI):
             # Loopback token gateway — lets the agent use OAuth credentials it cannot read.
             gateway_task = asyncio.create_task(serve_gateway(app.state))
 
-            # Reconciles the MCP operations first. Started only here, after
-            # load_all() above has returned, so reconcile sees this boot's MCP health.
-            announce_task = asyncio.create_task(_announce_startup(app, mcp_manager, booted_at))
+            # Reconciles the MCP operations first, judged by the boot snapshot above.
+            announce_task = asyncio.create_task(
+                _announce_startup(app, mcp_manager, boot, booted_at)
+            )
 
             sys.stdout.flush()
             sys.stdout.write(_BANNER)

@@ -656,7 +656,7 @@ async def test_reconcile_operations_marks_install_active_when_healthy(db):
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=3)
     await _record()
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
@@ -671,7 +671,7 @@ async def test_reconcile_operations_marks_install_failed_when_unhealthy(db):
     )
     await _record()
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert "failed" in outcomes[0].summary
     assert "connection refused" in outcomes[0].summary
@@ -688,7 +688,7 @@ async def test_reconcile_operations_recovers_operations_still_at_saved(db):
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
     await _record(state="saved")
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
@@ -701,7 +701,7 @@ async def test_reconcile_operations_removal_success_is_absence_not_failure(db):
     manager = MCPManager()  # no health entry at all — the server is gone, as intended
     await _record(action="remove")
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert len(outcomes) == 1
     assert "succeeded" in outcomes[0].summary
@@ -714,7 +714,7 @@ async def test_reconcile_operations_removal_failure_when_still_connected(db):
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
     await _record(action="remove")
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert "failed" in outcomes[0].summary
 
@@ -726,15 +726,51 @@ async def test_reconcile_operations_removal_failure_when_still_configured_but_no
     successfully completed removal just because health has no entry for it."""
     manager = MCPManager()  # no health entry — the old check alone would call this "removed"
     settings = AppSettings(
-        mcp_servers=[McpServerConfig(name="postgres", transport="stdio", command="npx", args=[])]
+        mcp_servers=[
+            McpServerConfig(
+                name="postgres", transport="stdio", command="npx", args=[], enabled=False
+            )
+        ]
     )
     await _record(action="remove")
 
     with patch("aug.core.mcp.manager.load_settings", return_value=settings):
-        outcomes = await manager.reconcile_operations()
+        await manager.load_all()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert "failed" in outcomes[0].summary
     assert "still in configuration" in outcomes[0].summary
+
+
+@pytest.mark.asyncio
+async def test_reconcile_judges_by_the_boot_snapshot_not_a_config_change_meanwhile(db, monkeypatch):
+    """A server removed before this boot is reinstalled under the same name while
+    reconcile's read stalls: the earlier removal still succeeded, as the boot found it."""
+    manager = MCPManager()
+    with patch("aug.core.mcp.manager.load_settings", return_value=AppSettings()):
+        await manager.load_all()  # "postgres" is gone from the config this boot read
+    boot = manager.boot_snapshot()
+    await _record(action="remove", created_at=100.0)
+    read = mcp_manager._operations
+    reinstalled = AppSettings(
+        mcp_servers=[McpServerConfig(name="postgres", transport="stdio", command="npx", args=[])]
+    )
+
+    async def stalled_read() -> list[McpOperation]:
+        found = await read()
+        # Meanwhile a turn reinstalls it: in the config, connected and serving tools.
+        monkeypatch.setattr(mcp_manager, "load_settings", lambda: reinstalled)
+        manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=2)
+        await asyncio.sleep(0)
+        return found
+
+    monkeypatch.setattr(mcp_manager, "_operations", stalled_read)
+
+    outcomes = await manager.reconcile_operations(boot, recorded_before=150.0)
+
+    assert len(outcomes) == 1
+    assert "succeeded" in outcomes[0].summary
+    assert (await _stored()).state == "active"
 
 
 @pytest.mark.asyncio
@@ -743,7 +779,7 @@ async def test_reconcile_operations_returns_empty_when_nothing_pending(db):
     await _record(state="active")
     await _record("op2", state="failed")
 
-    assert await manager.reconcile_operations() == []
+    assert await manager.reconcile_operations(manager.boot_snapshot()) == []
     assert (await _stored()).state == "active"
 
 
@@ -755,7 +791,7 @@ async def test_reconcile_leaves_operations_recorded_this_boot_alone(db):
     await _record("old", created_at=100.0)  # a previous boot's
     await _record("new", state="saved", created_at=200.0)  # recorded after the boot began
 
-    outcomes = await manager.reconcile_operations(recorded_before=150.0)
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot(), recorded_before=150.0)
 
     assert [o.server_name for o in outcomes] == ["postgres"]
     assert (await _stored("old")).state == "failed"
@@ -768,7 +804,7 @@ async def test_reconcile_operations_carries_interface_and_thread_id(db):
     manager.health["postgres"] = McpServerHealth("postgres", "stdio", "active", tool_count=1)
     await _record(interface="telegram", thread_id="tg-123")
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert isinstance(outcomes[0], McpOperationOutcome)
     assert outcomes[0].interface == "telegram"
@@ -781,7 +817,7 @@ async def test_reconcile_operations_reports_in_the_order_they_were_recorded(db):
     for name in ("zeta", "alpha", "mid"):
         await record_operation("remove", name, "restart_pending")
 
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert [o.server_name for o in outcomes] == ["zeta", "alpha", "mid"]
 
@@ -802,7 +838,7 @@ async def test_reconcile_leaves_an_operation_resolved_meanwhile_alone(db, monkey
 
     monkeypatch.setattr(mcp_manager, "_operations", read_then_resolve)
 
-    assert await manager.reconcile_operations() == []
+    assert await manager.reconcile_operations(manager.boot_snapshot()) == []
     stored = await _stored()
     assert (stored.state, stored.detail) == ("failed", "resolved elsewhere")
 
@@ -830,13 +866,13 @@ async def test_a_failed_reconcile_write_resolves_nothing_and_the_next_boot_repor
 
     monkeypatch.setattr(service_state, "_update_one", second_fails)
 
-    assert await manager.reconcile_operations() == []
+    assert await manager.reconcile_operations(manager.boot_snapshot()) == []
     assert calls == 2
     assert [(await _stored(i)).state for i in ("op1", "op2")] == ["restart_pending"] * 2
     assert "disk I/O error" in caplog.text
 
     monkeypatch.setattr(service_state, "_update_one", update_one)
-    outcomes = await manager.reconcile_operations()
+    outcomes = await manager.reconcile_operations(manager.boot_snapshot())
 
     assert [o.server_name for o in outcomes] == ["postgres", "gone"]
     assert all("succeeded" in o.summary for o in outcomes)
@@ -850,7 +886,7 @@ async def test_a_failed_reconcile_read_does_not_take_the_boot_down(db, monkeypat
 
     monkeypatch.setattr(mcp_manager, "_operations", refused)
 
-    assert await MCPManager().reconcile_operations() == []
+    assert await MCPManager().reconcile_operations(MCPManager().boot_snapshot()) == []
 
 
 # ---------------------------------------------------------------------------

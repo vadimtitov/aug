@@ -206,13 +206,13 @@ live update):
 | `reported_at` | when the platform says it was taken; `NULL`: unknown |
 | `live_until` | when the live share ends; `NULL`: not a live share |
 
-`record` is one atomic step: it reads the stored row (locked, on PostgreSQL), drops a
-position the platform timestamped before the stored one (returns `False`, so the agent
-isn't told either), works out `live_until` (a `live_period` counts from the share's send
-date, so edits never extend it; an edit without one keeps a running expiry; a pin ends
-an expired one), and replaces the row only if it is still as read (its `updated_at`,
-which every write moves strictly forward) — else it reads and judges again. That
-compare-and-set is what makes it atomic on SQLite too, whose reads take no lock.
+`record` is one conditional upsert (`INSERT … ON CONFLICT DO UPDATE … WHERE`, the same
+SQLAlchemy expression on both databases), so the database judges the row it actually
+updates: a position the platform timestamped before the stored one is not written
+(`record` returns `False`, so the agent isn't told either; an equal timestamp is
+taken); `live_until` is a `live_period` counted from the share's send date (so edits
+never extend it), else the stored expiry while it is still running (an edit without a
+period), else `NULL` (a pin ends an expired share).
 
 The throttle on agent runs a location starts is per conversation, not per user, so it
 is two columns of `conversations`, not of `locations`: `location_run_at` (when the last
@@ -267,8 +267,9 @@ no operation has that id yet, else another id is drawn) go through `update`;
 them all with one `update_many`, each only if it is still unresolved (one resolved
 meanwhile is neither overwritten nor reported twice). If that write fails, nothing is
 resolved or reported: the next boot resolves and reports them. It runs in the startup
-announcement's background task, after the MCP servers have connected, not in the boot
-itself: a statement stops at `command_timeout`, but asyncpg's wait for the server to
+announcement's background task, not in the boot itself, judged by a snapshot the boot
+takes once the MCP servers have connected (the config `load_all()` read and the health
+it left), so a config change made while it waits never decides an earlier outcome: a statement stops at `command_timeout`, but asyncpg's wait for the server to
 confirm the cancel has no deadline, so only the announcement may wait on it.
 Strings are made storable as events' are (`aug/storage/storable.py`, shared): install
 plans carry registry text.
@@ -301,7 +302,7 @@ coordinate) and a repeated operation id. A missing file imports nothing; a blank
 too, with a warning; one that can't be read, or isn't valid JSON (the old loader failed
 on it, as 0002 does), fails the migration naming it. A rerun leaves every key, location
 and throttle column the database already holds alone. The summary line:
-`Imported N service state item(s) (…), M location(s) and K location throttle(s) from
+`Imported N service state item(s), M location(s) and K location throttle(s) from
 …/state.json`.
 
 The migration only reads the file. **Remove `data/state.json` by hand once the upgrade

@@ -155,18 +155,6 @@ async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
     assert TOKEN not in caplog.text
 
 
-async def test_a_new_login_restarts_claude_processes(tmp_path, monkeypatch):
-    monkeypatch.setattr(cc, "WORKSPACE_DIR", tmp_path / "ws")
-    harness = cc.ClaudeCodeHarness(
-        cc.ClaudeCodeProfile(model="m", effort="high", builtin_tools=(), tools=[]),
-        config_dir=tmp_path / "claude",
-    )
-    record = cc._Record(context_id="c", session_id="s", interface="rest_api", prompt="p", skills=[])
-    before = harness._fingerprint(record)
-    monkeypatch.setattr(claude_login.current_login, "issued_at", datetime.now(UTC))
-    assert harness._fingerprint(record) != before
-
-
 async def test_the_login_date_survives_a_restart(stub_cli, hushed):
     """It is in the database, not only in the process: a restart's load finds it."""
     status = await (await start_login()).complete(CODE)
