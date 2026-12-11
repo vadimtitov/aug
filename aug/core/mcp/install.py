@@ -2,8 +2,9 @@
 persisted plan an approval decision can bind to, and back into a saved config.
 
 The moment an index first resolves to a real result, it's frozen (server identity,
-pinned version, exactly which secret backs each credential) and persisted to
-state.json, keyed by thread — before the user is asked to approve it. A later
+pinned version, exactly which secret backs each credential) and persisted in the
+database (``service_state`` ``mcp_install_plan:<thread_id>``) — before the user is
+asked to approve it. A later
 call for the same index looks the plan up again rather than re-deriving it, so a
 concurrent search elsewhere never changes what the user approved. Every lookup
 still revalidates each credential's ``bound`` status against hushed's current
@@ -14,6 +15,9 @@ once the user adds it.
 import re
 import time
 import uuid
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
 
 from aug.core.prompts import (
     MCP_INSTALL_PLAN_CREDENTIAL_BOUND,
@@ -27,21 +31,57 @@ from aug.core.prompts import (
     MCP_INSTALL_PLAN_MISSING_FOOTER,
     MCP_INSTALL_PLAN_NO_CREDENTIALS,
 )
+from aug.storage import service_state
 from aug.utils.file_settings import McpServerConfig
 from aug.utils.hushed import list_secret_names
 from aug.utils.mcp_registry import McpRegistryServer
-from aug.utils.state import (
-    McpCredentialBinding,
-    McpInstallPlan,
-    load_state,
-    save_state,
-    update_state,
-)
 
 # Turns a target input name (an env var or an HTTP header, e.g. "X-API-Key") into a
 # valid hushed secret identifier — the two are never the same thing, since header
 # names routinely contain characters hushed secret names can't.
 _SECRET_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]")
+# Each conversation's plan is its own service_state item — at most one pending plan
+# per conversation, since the agent fully pauses that thread while it awaits approval.
+_PLAN_PREFIX = "mcp_install_plan:"
+
+
+class McpCredentialBinding(BaseModel):
+    """One requested credential input and how the plan proposes to satisfy it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # The name the server actually reads at runtime — an env var name for
+    # stdio, an HTTP header name for http. Never itself a hushed secret name.
+    target_name: str
+    # The hushed secret name this will be bound to, e.g. "SENTRY_BEARER_TOKEN".
+    secret_name: str
+    # Whether `secret_name` already existed in hushed at plan-build time.
+    bound: bool
+
+
+class McpInstallPlan(BaseModel):
+    """An immutable, durable snapshot of one install decision — built once and
+    persisted before the user is asked to approve it, so the install does exactly
+    what was previewed. Validated on every read.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    thread_id: str
+    search_index: int
+    server_name: str  # registry name, e.g. "io.github.x/server-postgres"
+    slug: str  # config name this will be saved under, e.g. "postgres"
+    version: str
+    transport: Literal["stdio", "http"]
+    command: str = ""
+    args: list[str] = []
+    url: str = ""
+    credentials: list[McpCredentialBinding] = []
+    # Literal, non-secret env vars / headers the registry declared with a
+    # concrete value or default — see McpRegistryServer.literal_inputs.
+    literal_inputs: dict[str, str] = {}
+    created_at: float = 0.0
 
 
 async def get_or_build_plan(
@@ -51,25 +91,23 @@ async def get_or_build_plan(
     *snapshot* if this is the first time it's been resolved. None if *index*
     is out of range and there's no persisted plan to fall back on.
 
-    ``list_secret_names`` is awaited before the state read-modify-write below,
-    not after: awaiting with state already loaded would let a concurrent
-    writer save in between, making this write clobber their change.
+    The lookup and the write are one atomic update of this conversation's plan
+    alone (``list_secret_names`` is awaited before it, since nothing may be awaited
+    inside it): concurrent calls for one conversation see each other's plan, and other
+    conversations' plans are never touched.
     """
     known_secrets = await list_secret_names()
-    async with update_state() as state:
-        existing = state.mcp.install_plans.get(thread_id)
-        if existing is not None and existing.search_index == index:
-            refreshed = _revalidate_plan(existing, known_secrets)
-            state.mcp.install_plans[thread_id] = refreshed
-            return refreshed
 
+    def resolve(value: dict[str, Any] | None) -> dict[str, Any] | None:
+        existing = McpInstallPlan.model_validate(value) if value is not None else None
+        if existing is not None and existing.search_index == index:
+            return _revalidate_plan(existing, known_secrets).model_dump()
         if not (1 <= index <= len(snapshot)):
             return None
+        return build_plan(thread_id, index, snapshot[index - 1], known_secrets).model_dump()
 
-        server = snapshot[index - 1]
-        plan = build_plan(thread_id, index, server, known_secrets)
-        state.mcp.install_plans[thread_id] = plan
-        return plan
+    plan = await service_state.update(_PLAN_PREFIX + thread_id, resolve)
+    return McpInstallPlan.model_validate(plan) if plan is not None else None
 
 
 async def describe_plan(
@@ -82,11 +120,9 @@ async def describe_plan(
     return (plan.slug, _render_plan(plan))
 
 
-def clear_plan(thread_id: str) -> None:
+async def clear_plan(thread_id: str) -> None:
     """Drop the persisted install plan for *thread_id*, if any."""
-    state = load_state()
-    if state.mcp.install_plans.pop(thread_id, None) is not None:
-        save_state(state)
+    await service_state.delete(_PLAN_PREFIX + thread_id)
 
 
 def build_plan(

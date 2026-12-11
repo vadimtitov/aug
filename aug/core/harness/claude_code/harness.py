@@ -27,12 +27,12 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
 from langchain_core.tools import BaseTool
 
 from aug.core.harness.base import Harness
 from aug.core.harness.claude_code.guard import guard_hooks
+from aug.core.harness.claude_code.login import BUNDLED_CLI, TOKEN_SECRET, current_login
 from aug.core.harness.claude_code.session import ChatSession, Content
 from aug.core.harness.claude_code.tools import (
     AUG_SERVERS,
@@ -69,7 +69,6 @@ from aug.utils.data import CLAUDE_DIR, SKILLS_DIR, WORKSPACE_DIR
 from aug.utils.hushed import HushedError, read_secret
 from aug.utils.media import MODEL_IMAGE_TYPES
 from aug.utils.skills import load_skills
-from aug.utils.state import load_state
 
 logger = logging.getLogger(__name__)
 _cli_logger = logging.getLogger("aug.claude_cli")
@@ -82,12 +81,9 @@ COMPACT_SECONDS = 10 * 60
 MAX_IDLE_PROCESSES = 8
 _EVICT_EVERY_SECONDS = 60
 
-# The hushed secret holding the Claude login (``claude setup-token``).
-TOKEN_SECRET = "CLAUDE_CODE_OAUTH_TOKEN"
 # The plugin name the workspace's skills load under: ``aug:<skill>``.
 PLUGIN_NAME = "aug"
 
-BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
 _CLI_WRAPPER = Path(__file__).parent / "cli.sh"
 # What reaches the CLI's environment; everything else of AUG's is cut (cli.sh).
 _ENV_KEEP = (
@@ -457,7 +453,8 @@ class ClaudeCodeHarness(Harness):
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
             # A new login (/claude_login) restarts the process with the new token.
-            "login": load_state().claude_login.issued_at,
+            # Read from memory: the database is never awaited on the turn path.
+            "login": issued.isoformat() if (issued := current_login.issued_at) else "",
         }
         return hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()
 

@@ -1116,7 +1116,7 @@ class TelegramInterface(
 
         chat_id = update.effective_chat.id  # type: ignore[union-attr]
         context_id = await get_context_id(chat_id, topic_id=msg.message_thread_id)
-        if not self.record_location(
+        if not await self.record_location(
             context_id, str(update.effective_user.id), _location_content(msg)
         ):
             return  # delivered out of order — we already hold a newer position
@@ -1125,7 +1125,7 @@ class TelegramInterface(
         # It is only a gate — run() takes the real decision under its thread lock,
         # since the run seen here can finish while run() is still preprocessing.
         injecting = run_registry.accepting(context_id)
-        if not injecting and not self.claim_location_run(context_id):
+        if not injecting and not await self.claim_location_run(context_id):
             logger.debug("live location throttled for %s", context_id)
             return
 
@@ -1279,7 +1279,7 @@ class TelegramInterface(
         reply = update.effective_message.reply_text  # type: ignore[union-attr]
 
         if not context.args:
-            await reply(f"Live location throttle: {self.location_throttle(context_id)}s")
+            await reply(f"Live location throttle: {await self.location_throttle(context_id)}s")
             return
 
         try:
@@ -1291,7 +1291,7 @@ class TelegramInterface(
             await reply("Minimum throttle is 60 seconds.")
             return
 
-        self.set_location_throttle(context_id, seconds)
+        await self.set_location_throttle(context_id, seconds)
         await reply(f"Live location throttle set to {seconds}s.")
 
     @restricted

@@ -2,38 +2,30 @@
 
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import patch
 
 import pytest
 
 from aug.core.jobs import _JOB_FUNCTIONS, JOBS, JobRunner, JobSpec, _is_due
 from aug.core.registry import NEW_CONVERSATION_PROFILE, list_agents
-from aug.utils.state import AppState
+from aug.storage import StorageError, service_state
 
 _DAILY = JobSpec(job="daily", cron="0 3 * * *", profile="p1")
 
 
-class _State:
-    """state.json in memory."""
+class _Jobs:
+    """When each job last finished, as the runner stores it (``service_state``)."""
 
-    def __init__(self, jobs: dict[str, str] | None = None) -> None:
-        self.state = AppState(jobs=jobs or {})
+    async def set(self, name: str, finished_at: str) -> None:
+        await service_state.put(f"job:{name}", {"finished_at": finished_at})
 
-    def load(self) -> AppState:
-        return self.state.model_copy(deep=True)
-
-    def save(self, state: AppState) -> None:
-        self.state = state
+    async def get(self, name: str) -> str | None:
+        value = await service_state.get(f"job:{name}")
+        return value["finished_at"] if value else None
 
 
 @pytest.fixture
-def state():
-    fake = _State()
-    with (
-        patch("aug.core.jobs.load_state", side_effect=fake.load),
-        patch("aug.core.jobs.save_state", side_effect=fake.save),
-    ):
-        yield fake
+def state(db):
+    return _Jobs()
 
 
 def _runner(jobs, calls):
@@ -74,7 +66,7 @@ async def test_each_job_is_scheduled_and_caught_up_once_with_two_profiles_live(s
 
 
 async def test_a_job_run_since_its_last_scheduled_time_is_not_caught_up(state):
-    state.state.jobs["daily"] = datetime.now(UTC).isoformat()
+    await state.set("daily", datetime.now(UTC).isoformat())
     calls: list[str] = []
     runner = _runner([_DAILY], calls)
     await runner.start()
@@ -86,14 +78,15 @@ async def test_a_job_run_since_its_last_scheduled_time_is_not_caught_up(state):
 
 
 async def test_a_manual_run_always_runs_and_records_it(state):
-    state.state.jobs["daily"] = datetime.now(UTC).isoformat()
+    before = datetime.now(UTC)
+    await state.set("daily", before.isoformat())
     calls: list[str] = []
     runner = _runner([_DAILY], calls)
 
     assert await runner.run("daily") == "result"
 
     assert calls == ["harness:p1"]
-    assert datetime.fromisoformat(state.state.jobs["daily"]) <= datetime.now(UTC)
+    assert before <= datetime.fromisoformat(await state.get("daily")) <= datetime.now(UTC)
 
 
 async def test_a_manual_run_of_an_unknown_job_raises(state):
@@ -108,7 +101,7 @@ async def test_a_failed_scheduled_run_is_not_recorded_and_does_not_raise(state):
     runner = JobRunner(jobs=[_DAILY], functions={"daily": broken}, harness_for=str)
     await runner._run_if_due("daily")
 
-    assert "daily" not in state.state.jobs
+    assert await state.get("daily") is None
 
 
 async def test_no_two_job_runs_overlap(state):
@@ -153,12 +146,11 @@ def test_there_is_no_deep_dream():
     assert all(spec.job != "dream_deep" for spec in JOBS)
 
 
-async def test_an_old_state_with_a_deep_dream_run_still_schedules_the_rest(state):
-    """A state.json from when the deep dream ran: its entry is ignored."""
-    state.state = AppState.model_validate_json(
-        '{"jobs": {"dream_light": "2026-11-12T03:00:05+00:00",'
-        ' "dream_deep": "2026-11-08T04:00:05+00:00"}}'
-    )
+async def test_a_stored_deep_dream_run_still_schedules_the_rest(state):
+    """Times from when the deep dream ran (as state.json imports them): its entry is
+    ignored."""
+    await state.set("dream_light", "2026-11-12T03:00:05+00:00")
+    await state.set("dream_deep", "2026-11-08T04:00:05+00:00")
     calls: list[str] = []
     runner = JobRunner(
         functions={"dream_light": lambda harness: _record(calls, harness)},
@@ -175,3 +167,31 @@ async def test_an_old_state_with_a_deep_dream_run_still_schedules_the_rest(state
 
 async def _record(calls: list[str], harness: str) -> None:
     calls.append(harness)
+
+
+async def test_a_job_run_before_a_restart_is_not_due_after_it(state):
+    """Its finish time is in the database: a new runner (a restart) finds it."""
+    calls: list[str] = []
+    await _runner([_DAILY], calls).run("daily")
+
+    runner = _runner([_DAILY], calls)
+    await runner.start()
+    try:
+        await runner._catch_up
+    finally:
+        await runner.stop()
+
+    assert calls == ["harness:p1"]
+
+
+async def test_a_storage_failure_while_checking_is_logged_not_raised(state, monkeypatch, caplog):
+    async def broken(key):
+        raise StorageError("database is down")
+
+    monkeypatch.setattr(service_state, "get", broken)
+    calls: list[str] = []
+
+    await _runner([_DAILY], calls)._run_if_due("daily")
+
+    assert calls == []
+    assert "job daily failed, will retry at its next run" in caplog.text

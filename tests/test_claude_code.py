@@ -55,6 +55,7 @@ from aug.core.harness import (
     TurnStarted,
 )
 from aug.core.harness.claude_code import harness as cc
+from aug.core.harness.claude_code import login as claude_login
 from aug.core.harness.claude_code.guard import guard_tool_use
 from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
 from aug.core.harness.claude_code.tools import ToolCalls, _adapt, canonical_name, mcp_content
@@ -63,6 +64,7 @@ from aug.core.harness.tool_bridge import ToolImage, ToolOutcome
 from aug.core.harness.tool_context import ToolContext
 from aug.core.run import AgentRun, run_registry
 from aug.core.tools.context import current_tool_context
+from aug.storage import service_state
 from aug.utils.hushed import HushedError, hushed_command
 
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -422,6 +424,49 @@ async def test_changing_the_always_loaded_tools_restarts_the_process(harness, fa
     harness.profile = replace(harness.profile, always_loaded=frozenset({"echo"}))
     await _turn(harness)
     assert len(fake_client.instances) == 2
+
+
+async def test_a_turn_never_touches_the_database_for_the_login(harness, fake_client, monkeypatch):
+    """The login is kept in memory (login.current_login): a turn, warm or cold,
+    reads no service_state, so a stalled database can't hold the conversation."""
+    fake_client.on_query = _reply("ok")
+    reads: list[str] = []
+
+    async def stalled(*args: Any, **kwargs: Any) -> Any:
+        reads.append(str(args))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service_state, "get", stalled)
+    monkeypatch.setattr(service_state, "entries", stalled)
+    async with asyncio.timeout(10):
+        first = await _turn(harness)
+        second = await _turn(harness)
+
+    assert reads == []
+    assert first[-1].error is None and second[-1].error is None
+    assert len(fake_client.instances) == 1
+
+
+async def test_a_renewed_login_restarts_a_warm_process(harness, fake_client, monkeypatch):
+    """A completed /claude_login sets the login in memory; the warm process restarts
+    at its next turn, with the new token."""
+    fake_client.on_query = _reply("ok")
+    await _turn(harness)
+
+    class Setup:
+        async def finish(self, code: str) -> str:
+            return "sk-ant-oat01-new"
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(claude_login, "write_secret", lambda name, value: None)
+    status = await claude_login.LoginAttempt(Setup(), "https://sign.in").complete("code")
+    await _turn(harness)
+
+    assert claude_login.current_login.issued_at == status.issued_at
+    assert len(fake_client.instances) == 2
+    assert fake_client.instances[0].closed
 
 
 def test_a_profile_cannot_always_load_a_tool_it_lacks():

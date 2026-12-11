@@ -22,7 +22,7 @@ from apscheduler.triggers.cron import CronTrigger
 from aug.core.harness.base import Harness
 from aug.core.memory import run_light_consolidation
 from aug.core.registry import NEW_CONVERSATION_PROFILE, get_harness
-from aug.utils.state import load_state, save_state
+from aug.storage import service_state
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +106,9 @@ class JobRunner:
         a failed run is retried at the next schedule or startup."""
         spec = self._jobs[name]
         async with self._lock:
-            if not _is_due(spec, _last_run(name), datetime.now(UTC)):
-                return
             try:
+                if not _is_due(spec, await _last_run(name), datetime.now(UTC)):
+                    return
                 await self._execute(spec)
             except Exception:
                 logger.exception("job %s failed, will retry at its next run", name)
@@ -116,7 +116,7 @@ class JobRunner:
     async def _execute(self, spec: JobSpec) -> object:
         logger.info("job %s starting on %s", spec.job, spec.profile)
         result = await self._functions[spec.job](self._harness_for(spec.profile))
-        _record_run(spec.job)
+        await _record_run(spec.job)
         logger.info("job %s done", spec.job)
         return result
 
@@ -136,12 +136,16 @@ def _is_due(spec: JobSpec, last_run: datetime | None, now: datetime) -> bool:
     return upcoming is not None and upcoming <= now
 
 
-def _last_run(name: str) -> datetime | None:
-    iso = load_state().jobs.get(name)
+async def _last_run(name: str) -> datetime | None:
+    """When job *name* last finished (``service_state`` ``job:<name>``), or None."""
+    value = await service_state.get(_key(name))
+    iso = value.get("finished_at") if value else None
     return datetime.fromisoformat(iso) if iso else None
 
 
-def _record_run(name: str) -> None:
-    state = load_state()
-    state.jobs[name] = datetime.now(UTC).isoformat()
-    save_state(state)
+async def _record_run(name: str) -> None:
+    await service_state.put(_key(name), {"finished_at": datetime.now(UTC).isoformat()})
+
+
+def _key(name: str) -> str:
+    return f"job:{name}"

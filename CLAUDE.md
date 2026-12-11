@@ -52,7 +52,8 @@ aug/
 │   │   └── interfaces/         ← BaseInterface + Telegram + REST: receive, build a Message, render events
 │   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
 │   │   │                          migrations/ (Alembic, numbered 0001…), one module per data area
-│   │   │                          (tasks.py, oauth.py, conversations.py, events.py) — see "Storage" below
+│   │   │                          (tasks.py, oauth.py, conversations.py, events.py, locations.py,
+│   │   │                          service_state.py) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
 │       ├── storage.py          ← File storage abstraction
@@ -252,8 +253,9 @@ Rules:
   relationships or lazy loading. Rows are modified only inside `aug/storage`.
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL and no database driver outside `aug/storage`. Each data area has a module
-  there (`tasks.py`, `oauth.py`, `conversations.py`, `events.py`) of plain async functions, one short
-  transaction each, that return frozen dataclasses, never ORM rows; callers import the
+  there (`tasks.py`, `oauth.py`, `conversations.py`, `events.py`, `locations.py`,
+  `service_state.py`) of plain async functions, one short transaction each, that
+  return frozen dataclasses, never ORM rows; callers import the
   module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
   PostgreSQL and SQLite alike: "now" is computed in Python with
   `timestamps.now(session)` (it takes the session's connection first, so a wait for
@@ -273,8 +275,9 @@ Rules:
 
 User-facing settings live in `/app/data/settings.json` and are a Pydantic model in
 `aug/utils/file_settings.py`. Read with `load_settings()`, write with `save_settings()`.
-(Runtime state written by the app itself — counters, timestamps — lives separately in
-`aug/utils/state.py` / `data/state.json`.)
+(Runtime state written by the app itself — job timestamps, MCP operations, shared
+locations — lives in the database instead: `aug/storage/service_state.py`,
+`aug/storage/locations.py`.)
 
 ```python
 from aug.utils.file_settings import load_settings, update_settings
@@ -288,8 +291,8 @@ async with update_settings() as s:
 
 Anything a user picks *for the place they are talking in* is a column of the
 `conversations` table (`aug/storage/conversations.py`), one row per conversation ID:
-today the agent version (`NULL`: no selection) and Telegram's /clear counter. It is not
-in `settings.json` (migration `0002` imported the old `conversations` block from there).
+today the agent version (`NULL`: no selection), Telegram's /clear counter and the
+live-location throttle (`aug/storage/locations.py`). It is not in `settings.json` (migration `0002` imported the old `conversations` block from there).
 
 Rules:
 - The conversation ID comes from `BaseInterface.conversation_id(context_id)` — every

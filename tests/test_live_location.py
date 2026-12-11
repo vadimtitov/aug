@@ -1,11 +1,16 @@
-"""Tests for live location tracking — the BaseInterface store and the Telegram handlers."""
+"""Tests for live location tracking — the BaseInterface store and the Telegram handlers.
 
-import json
+Positions and the per-conversation throttle are stored in the database
+(``aug/storage/locations.py``); each test gets a fresh one."""
+
+import asyncio
+import contextlib
 import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import sqlalchemy as sa
 from telegram import Chat, Location, Message, Update, User
 from telegram.ext import filters
 
@@ -14,7 +19,8 @@ from aug.api.interfaces.base import IncomingMessage, LocationContent
 from aug.api.interfaces.telegram.utils import get_context_id
 from aug.core.harness.langgraph.harness import LangGraphHarness, _render
 from aug.core.run import AgentRun, run_registry
-from aug.utils.state import AppState, ConversationLocationState, LiveLocationState
+from aug.storage import StorageError, get_database, locations, schema
+from aug.storage.locations import Location as StoredLocation
 
 CHAT_ID = 123
 CONVERSATION = "tg-123"  # what get_conversation_id("tg-123-0") resolves to
@@ -23,8 +29,9 @@ OTHER_USER = User(id=8, first_name="W", is_bot=False)
 CHAT = Chat(id=CHAT_ID, type=Chat.PRIVATE)
 SENT = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)  # when a share's original message went out
 SENT_TS = SENT.timestamp()
+EPOCH = datetime.fromtimestamp(0, UTC)
 
-# Context ids come from the conversations table (Telegram's session counter).
+# Context ids, positions and the throttle all live in the database.
 pytestmark = pytest.mark.usefixtures("db")
 
 
@@ -98,100 +105,135 @@ def _new_location(lat=1.5, lon=2.5, live_period=None, user=USER, date=None) -> U
     )
 
 
-def _state(users: dict | None = None, **conversation_kwargs) -> AppState:
-    """An AppState with a location record for CONVERSATION."""
-    state = AppState()
-    state.locations[CONVERSATION] = ConversationLocationState(
-        users={
-            uid: LiveLocationState(user_id=uid, **fields) for uid, fields in (users or {}).items()
-        },
-        **conversation_kwargs,
-    )
-    return state
+def _at(timestamp: float | None) -> datetime | None:
+    """A unix time as the store keeps it; None (or 0) for none."""
+    return datetime.fromtimestamp(timestamp, UTC) if timestamp else None
 
 
-def _stored(state: AppState, user_id: str = "7") -> LiveLocationState:
-    return state.locations[CONVERSATION].users[user_id]
+async def _seed(
+    users: dict | None = None,
+    *,
+    last_run_at: float | None = None,
+    throttle_seconds: int | None = None,
+    conversation: str = CONVERSATION,
+) -> None:
+    """Rows as earlier updates left them: each user's fields as unix times (absent or
+    0: none; ``updated_at`` then the epoch), the conversation's throttle."""
+    now = datetime.now(UTC)
+    async with get_database().session() as session, session.begin():
+        for uid, fields in (users or {}).items():
+            session.add(
+                schema.Location(
+                    conversation_id=conversation,
+                    user_id=uid,
+                    latitude=fields.get("latitude", 0.0),
+                    longitude=fields.get("longitude", 0.0),
+                    updated_at=_at(fields.get("updated_at")) or EPOCH,
+                    reported_at=_at(fields.get("reported_at")),
+                    live_until=_at(fields.get("live_until")),
+                )
+            )
+        if last_run_at is not None or throttle_seconds is not None:
+            session.add(
+                schema.Conversation(
+                    conversation_id=conversation,
+                    interface="telegram",
+                    agent_version=None,
+                    session=0,
+                    created_at=now,
+                    updated_at=now,
+                    location_run_at=_at(last_run_at),
+                    location_throttle_seconds=throttle_seconds,
+                )
+            )
 
 
-async def _handle(interface, update, state):
-    """Run _handle_live_location against *state*, returning (saved_states, run_mock)."""
-    saved: list[AppState] = []
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch.object(interface, "run", new=AsyncMock()) as run_mock,
-    ):
+async def _users(conversation: str = CONVERSATION) -> dict[str, StoredLocation]:
+    return await locations.users(conversation)
+
+
+async def _stored(user_id: str = "7") -> StoredLocation:
+    return (await _users())[user_id]
+
+
+async def _last_run(conversation: str = CONVERSATION) -> datetime | None:
+    """When the conversation's last location-started run was stamped; None: never."""
+    table = schema.Conversation
+    async with get_database().session() as session:
+        stamp = await session.scalar(
+            sa.select(table.location_run_at).where(table.conversation_id == conversation)
+        )
+    return stamp.replace(tzinfo=UTC) if stamp is not None and stamp.tzinfo is None else stamp
+
+
+def _recent(stamp: datetime | None) -> bool:
+    return stamp is not None and abs(datetime.now(UTC) - stamp) < timedelta(seconds=5)
+
+
+def _period(live: StoredLocation) -> float:
+    """Seconds from when the position was recorded to when its share ends."""
+    return (live.live_until - live.updated_at).total_seconds()
+
+
+async def _handle(interface, update):
+    """Run _handle_live_location, returning the mock standing in for run()."""
+    with patch.object(interface, "run", new=AsyncMock()) as run_mock:
         await interface._handle_live_location(update, MagicMock())
-    return saved, run_mock
+    return run_mock
 
 
 # ---------------------------------------------------------------------------
-# State: backward compatibility and round-trip
+# The stored record
 # ---------------------------------------------------------------------------
 
 
-def test_old_state_file_without_locations_still_loads():
-    from aug.utils.state import load_state
-
-    raw = json.dumps({"telegram": {"chats": {"123": {"session": 42}}}})
-    with patch("aug.utils.state.read_data_file", return_value=raw):
-        s = load_state()
-
-    assert s.locations == {}
-
-
-def test_state_file_from_the_single_location_model_is_dropped_not_fatal():
-    """The old per-chat live_location field no longer exists — extra="ignore" drops it."""
-    from aug.utils.state import load_state
-
-    raw = json.dumps(
-        {"telegram": {"chats": {"123": {"session": 1, "live_location": {"latitude": 51.5}}}}}
+def test_is_live_and_age():
+    now = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
+    live = StoredLocation(
+        conversation_id=CONVERSATION,
+        user_id="7",
+        latitude=1.0,
+        longitude=1.0,
+        updated_at=now - timedelta(seconds=30),
+        reported_at=None,
+        live_until=now + timedelta(seconds=60),
     )
-    with patch("aug.utils.state.read_data_file", return_value=raw):
-        s = load_state()
-
-    assert s.locations == {}
-
-
-def test_location_defaults_are_not_shared_between_conversations():
-    state = AppState()
-    state.locations["a"] = ConversationLocationState()
-    state.locations["b"] = ConversationLocationState()
-    state.locations["a"].users["7"] = LiveLocationState(user_id="7", latitude=10.0)
-
-    assert state.locations["b"].users == {}
-
-
-def test_save_round_trips_locations():
-    from aug.utils.state import save_state
-
-    written: list[str] = []
-    s = _state(
-        users={"7": {"latitude": 1.5, "longitude": 2.5, "updated_at": 99.0}},
-        throttle_seconds=600,
-    )
-
-    with patch("aug.utils.state.write_data_file", side_effect=lambda _f, d: written.append(d)):
-        save_state(s)
-
-    loaded = AppState.model_validate_json(written[0])
-    assert _stored(loaded).latitude == 1.5
-    assert _stored(loaded).user_id == "7"
-    assert loaded.locations[CONVERSATION].throttle_seconds == 600
-
-
-def test_is_live_and_age_seconds():
-    now = 1000.0
-    live = LiveLocationState(user_id="7", updated_at=now - 30, live_until=now + 60)
 
     assert live.is_live(now)
-    assert not live.is_live(now + 120)
-    assert live.age_seconds(now) == 30
+    assert not live.is_live(now + timedelta(seconds=120))
+    assert live.age(now) == timedelta(seconds=30)
 
 
 def test_a_location_with_no_live_period_is_never_live():
-    assert not LiveLocationState(user_id="7", updated_at=1000.0).is_live(1000.0)
+    pin = StoredLocation(CONVERSATION, "7", 1.0, 1.0, SENT, reported_at=None, live_until=None)
+    assert not pin.is_live(SENT)
+
+
+def test_age_measures_from_the_reported_time():
+    """The position's own timestamp is what makes it stale, not when we wrote it down."""
+    now = SENT
+    live = StoredLocation(
+        CONVERSATION, "7", 1.0, 1.0, now, reported_at=now - timedelta(seconds=45), live_until=None
+    )
+
+    assert live.age(now) == timedelta(seconds=45)
+
+
+async def test_positions_and_throttle_round_trip_through_the_database(telegram_interface):
+    await _seed({"7": {"latitude": 1.5, "longitude": 2.5, "updated_at": 99.0}})
+    await telegram_interface.set_location_throttle("tg-123-0", 600)
+
+    live = await _stored()
+    assert (live.latitude, live.longitude, live.user_id) == (1.5, 2.5, "7")
+    assert live.updated_at == _at(99.0)
+    assert (live.reported_at, live.live_until) == (None, None)
+    assert await telegram_interface.location_throttle("tg-123-0") == 600
+
+
+async def test_a_new_conversation_has_no_positions_and_the_default_throttle(telegram_interface):
+    assert await telegram_interface.live_locations("tg-999-0") == {}
+    assert await telegram_interface.location_throttle("tg-999-0") == 300
+    assert await _last_run("tg-999") is None
 
 
 # ---------------------------------------------------------------------------
@@ -199,274 +241,136 @@ def test_a_location_with_no_live_period_is_never_live():
 # ---------------------------------------------------------------------------
 
 
-async def _record(interface, state, user_id, location, context_id="tg-123-0"):
-    saved: list[AppState] = []
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-    ):
-        interface.record_location(context_id, user_id, location)
-    return saved
+async def _record(interface, user_id, location, context_id="tg-123-0") -> bool:
+    return await interface.record_location(context_id, user_id, location)
 
 
-@pytest.mark.asyncio
-async def test_record_location_creates_the_conversation_entry(telegram_interface):
-    state = AppState()
-    saved = await _record(
-        telegram_interface, state, "7", LocationContent(latitude=51.5, longitude=-0.12)
-    )
-
-    live = _stored(saved[0])
-    assert (live.latitude, live.longitude, live.user_id) == (51.5, -0.12, "7")
-    assert live.updated_at > 0
-
-
-@pytest.mark.asyncio
-async def test_two_users_are_tracked_independently(telegram_interface):
-    state = AppState()
-    await _record(telegram_interface, state, "7", LocationContent(latitude=1.0, longitude=1.0))
-    saved = await _record(
-        telegram_interface, state, "8", LocationContent(latitude=2.0, longitude=2.0)
-    )
-
-    users = saved[0].locations[CONVERSATION].users
-    assert {uid: (loc.latitude, loc.longitude) for uid, loc in users.items()} == {
-        "7": (1.0, 1.0),
-        "8": (2.0, 2.0),
-    }
-
-
-@pytest.mark.asyncio
-async def test_record_location_overwrites_the_same_user(telegram_interface):
-    state = _state(users={"7": {"latitude": 1.0, "longitude": 1.0}})
-    saved = await _record(
-        telegram_interface, state, "7", LocationContent(latitude=9.0, longitude=9.0)
-    )
-
-    assert len(saved[0].locations[CONVERSATION].users) == 1
-    assert (_stored(saved[0]).latitude, _stored(saved[0]).longitude) == (9.0, 9.0)
-
-
-@pytest.mark.asyncio
-async def test_live_period_sets_expiry(telegram_interface):
-    state = AppState()
-    saved = await _record(
+async def test_record_location_round_trips_with_platform_times_converted(telegram_interface):
+    """The wrapper stores what the storage layer stores (its rules are tested in
+    test_locations.py), with the platform's unix times converted: live_period counts
+    from the send date, however late the message reaches us."""
+    accepted = await _record(
         telegram_interface,
-        state,
         "7",
-        LocationContent(latitude=1.0, longitude=1.0, live_period=3600),
+        LocationContent(
+            latitude=51.5,
+            longitude=-0.12,
+            live_period=3600,
+            sent_at=SENT_TS,
+            reported_at=SENT_TS + 60,
+        ),
     )
 
-    live = _stored(saved[0])
-    assert live.live_until == pytest.approx(live.updated_at + 3600)
-    assert live.is_live()
+    assert accepted is True
+    [(user, live)] = (await telegram_interface.live_locations("tg-123-0")).items()
+    assert (user, live.latitude, live.longitude) == ("7", 51.5, -0.12)
+    assert live.reported_at == SENT + timedelta(seconds=60)
+    assert live.live_until == SENT + timedelta(seconds=3600)
+    assert _recent(live.updated_at)
+    stale = LocationContent(latitude=1.0, longitude=1.0, reported_at=SENT_TS)
+    assert await _record(telegram_interface, "7", stale) is False
 
 
-@pytest.mark.asyncio
-async def test_expiry_is_anchored_to_the_send_date_not_to_receipt(telegram_interface):
-    """live_period counts from when the message was sent, however late it reaches us."""
-    state = AppState()
-    saved = await _record(
-        telegram_interface,
-        state,
-        "7",
-        LocationContent(latitude=1.0, longitude=1.0, live_period=3600, sent_at=SENT_TS),
-    )
-
-    assert _stored(saved[0]).live_until == SENT_TS + 3600
-
-
-@pytest.mark.asyncio
-async def test_repeated_updates_do_not_extend_the_share(telegram_interface):
-    """Every edit restates the same period against the same send date — no creep."""
-    state = AppState()
-    sent = time.time() - 1800  # half an hour into a one-hour share
-    for offset in (0, 60, 120):
-        saved = await _record(
-            telegram_interface,
-            state,
-            "7",
-            LocationContent(
-                latitude=1.0,
-                longitude=1.0,
-                live_period=3600,
-                sent_at=sent,
-                reported_at=sent + 1800 + offset,
-            ),
-        )
-
-    assert _stored(saved[0]).live_until == sent + 3600
-
-
-@pytest.mark.asyncio
-async def test_a_share_delivered_after_it_expired_is_not_revived(telegram_interface):
-    state = AppState()
-    saved = await _record(
-        telegram_interface,
-        state,
-        "7",
-        LocationContent(latitude=1.0, longitude=1.0, live_period=600, sent_at=time.time() - 3600),
-    )
-
-    assert not _stored(saved[0]).is_live()
-
-
-@pytest.mark.asyncio
-async def test_missing_live_period_keeps_a_running_expiry(telegram_interface):
-    """A live edit that does not restate the period must not cut the share short."""
-    live_until = time.time() + 3600
-    state = _state(users={"7": {"live_until": live_until}})
-    saved = await _record(
-        telegram_interface, state, "7", LocationContent(latitude=1.0, longitude=1.0)
-    )
-
-    assert _stored(saved[0]).live_until == live_until
-
-
-@pytest.mark.asyncio
-async def test_a_static_pin_clears_a_finished_share(telegram_interface):
-    """An expired live_until must not linger and make a one-off pin look live."""
-    state = _state(users={"7": {"live_until": time.time() - 60}})
-    saved = await _record(
-        telegram_interface, state, "7", LocationContent(latitude=1.0, longitude=1.0)
-    )
-
-    assert _stored(saved[0]).live_until == 0.0
-
-
-# ---------------------------------------------------------------------------
-# Out-of-order delivery
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_late_update_does_not_replace_a_newer_position(telegram_interface):
-    now = time.time()
-    state = AppState()
-    await _record(
-        telegram_interface,
-        state,
-        "7",
-        LocationContent(latitude=2.0, longitude=2.0, reported_at=now),
-    )
-    saved = await _record(
-        telegram_interface,
-        state,
-        "7",
-        LocationContent(latitude=1.0, longitude=1.0, reported_at=now - 60),
-    )
-
-    assert not saved  # nothing written — the stored position is the newer one
-    assert state.locations[CONVERSATION].users["7"].latitude == 2.0
-
-
-@pytest.mark.asyncio
-async def test_a_newer_update_replaces_the_stored_position(telegram_interface):
-    now = time.time()
-    state = _state(users={"7": {"latitude": 1.0, "reported_at": now - 60}})
-    saved = await _record(
-        telegram_interface,
-        state,
-        "7",
-        LocationContent(latitude=2.0, longitude=2.0, reported_at=now),
-    )
-
-    assert (_stored(saved[0]).latitude, _stored(saved[0]).reported_at) == (2.0, now)
-
-
-@pytest.mark.asyncio
-async def test_a_late_update_for_one_user_leaves_the_others_alone(telegram_interface):
-    now = time.time()
-    state = _state(users={"7": {"latitude": 2.0, "reported_at": now}})
-    await _record(
-        telegram_interface,
-        state,
-        "8",
-        LocationContent(latitude=5.0, longitude=5.0, reported_at=now - 60),
-    )
-
-    users = state.locations[CONVERSATION].users
-    assert users["7"].latitude == 2.0
-    assert users["8"].latitude == 5.0  # a different user has no stored order to violate
-
-
-@pytest.mark.asyncio
-async def test_updates_without_timestamps_are_always_accepted(telegram_interface):
-    """An interface that supplies no platform time keeps the old last-write-wins rule."""
-    state = _state(users={"7": {"latitude": 1.0, "reported_at": time.time()}})
-    saved = await _record(
-        telegram_interface, state, "7", LocationContent(latitude=9.0, longitude=9.0)
-    )
-
-    assert _stored(saved[0]).latitude == 9.0
-
-
-def test_age_seconds_measures_from_the_reported_time(telegram_interface):
-    """The position's own timestamp is what makes it stale, not when we wrote it down."""
-    now = 1000.0
-    live = LiveLocationState(user_id="7", updated_at=now, reported_at=now - 45)
-
-    assert live.age_seconds(now) == 45
-
-
-@pytest.mark.asyncio
-async def test_live_locations_reads_back_what_was_recorded(telegram_interface):
-    state = AppState()
-    await _record(telegram_interface, state, "7", LocationContent(latitude=51.5, longitude=-0.12))
-
-    with patch("aug.api.interfaces.base.load_state", return_value=state):
-        locations = telegram_interface.live_locations("tg-123-0")
-
-    assert list(locations) == ["7"]
-    assert (locations["7"].latitude, locations["7"].longitude) == (51.5, -0.12)
-
-
-def test_live_locations_is_empty_for_an_unknown_conversation(telegram_interface):
-    with patch("aug.api.interfaces.base.load_state", return_value=AppState()):
-        assert telegram_interface.live_locations("tg-999-0") == {}
-
-
-@pytest.mark.asyncio
 async def test_location_state_survives_a_new_session(telegram_interface):
     """Keying by conversation, not thread, means /clear cannot lose a live location."""
-    state = AppState()
     await _record(
         telegram_interface,
-        state,
         "7",
         LocationContent(latitude=51.5, longitude=-0.12),
         context_id="tg-123-0",
     )
 
-    with patch("aug.api.interfaces.base.load_state", return_value=state):
-        assert "7" in telegram_interface.live_locations("tg-123-1")
+    assert "7" in await telegram_interface.live_locations("tg-123-1")
 
 
-@pytest.mark.asyncio
 async def test_topics_do_not_share_location_state(telegram_interface):
-    state = AppState()
     await _record(
         telegram_interface,
-        state,
         "7",
         LocationContent(latitude=1.0, longitude=1.0),
         context_id="tg-123-topic-5",
     )
+    await telegram_interface.set_location_throttle("tg-123-topic-5", 900)
 
-    with patch("aug.api.interfaces.base.load_state", return_value=state):
-        assert telegram_interface.live_locations("tg-123-topic-6") == {}
+    assert await telegram_interface.live_locations("tg-123-topic-6") == {}
+    assert await telegram_interface.location_throttle("tg-123-topic-6") == 300
 
 
-def test_claim_location_run_stamps_and_then_throttles(telegram_interface):
-    state = _state(throttle_seconds=300)
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state"),
-    ):
-        assert telegram_interface.claim_location_run("tg-123-0") is True
-        assert telegram_interface.claim_location_run("tg-123-0") is False
+async def test_claim_location_run_stamps_and_then_throttles(telegram_interface):
+    await _seed(throttle_seconds=300)
 
-    assert state.locations[CONVERSATION].last_run_at == pytest.approx(time.time(), abs=5)
+    assert await telegram_interface.claim_location_run("tg-123-0") is True
+    assert await telegram_interface.claim_location_run("tg-123-0") is False
+
+    assert _recent(await _last_run())
+
+
+async def test_a_storage_failure_while_recording_still_lets_the_position_through(
+    telegram_interface, monkeypatch, caplog
+):
+    """A database failure must not cost the user's turn: the position is not known to
+    be stale, so it reaches the agent; the throttle errs towards not waking it."""
+
+    async def broken(*args, **kwargs):
+        raise StorageError("database is down")
+
+    for name in ("record", "claim_run", "stamp_run"):
+        monkeypatch.setattr(locations, name, broken)
+    location = LocationContent(latitude=1.0, longitude=1.0)
+
+    assert await _record(telegram_interface, "7", location) is True
+    assert await telegram_interface.claim_location_run("tg-123-0") is False
+    await telegram_interface.stamp_location_run("tg-123-0")
+    assert caplog.text.count("database is down") == 3
+
+
+async def test_a_refused_database_connection_degrades_like_a_storage_error(
+    telegram_interface, monkeypatch, caplog
+):
+    """What the driver raises when PostgreSQL can't be reached is not a StorageError
+    (``Database.session()`` wraps only DBAPI errors): it must degrade all the same."""
+
+    @contextlib.asynccontextmanager
+    async def refused():
+        raise ConnectionRefusedError(111, "Connect call failed")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(get_database(), "session", refused)
+    location = LocationContent(latitude=1.0, longitude=1.0)
+
+    assert await _record(telegram_interface, "7", location) is True
+    assert await telegram_interface.claim_location_run("tg-123-0") is False
+    await telegram_interface.stamp_location_run("tg-123-0")
+    assert caplog.text.count("Connect call failed") == 3
+
+
+async def test_a_cancelled_location_write_is_not_swallowed(telegram_interface, monkeypatch):
+    """Degrading covers failures, never cancellation: /stop and shutdown must get through."""
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(locations, "record", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await _record(telegram_interface, "7", LocationContent(latitude=1.0, longitude=1.0))
+
+
+@pytest.mark.asyncio
+async def test_the_throttle_is_stamped_outside_the_routing_lock(telegram_interface, monkeypatch):
+    """A slow database must not hold up routing for the conversation: the stamp waits
+    for it only once the routing lock is released."""
+    held: list[bool] = []
+    stamp_run = locations.stamp_run
+
+    async def watching(*args, **kwargs):
+        held.append(run_registry.routing_lock("tg-123-0").locked())
+        await stamp_run(*args, **kwargs)
+
+    monkeypatch.setattr(locations, "stamp_run", watching)
+    await _run_update(telegram_interface, _new_location(lat=51.5, lon=-0.12))
+
+    assert held == [False]
+    assert _recent(await _last_run())
 
 
 # ---------------------------------------------------------------------------
@@ -529,55 +433,52 @@ def test_filters_are_mutually_exclusive():
 
 @pytest.mark.asyncio
 async def test_coordinates_are_persisted(telegram_interface):
-    state = _state(last_run_at=0.0)
-    saved, _ = await _handle(telegram_interface, _edited_location(lat=51.5, lon=-0.12), state)
+    await _handle(telegram_interface, _edited_location(lat=51.5, lon=-0.12))
 
-    live = _stored(saved[0])
+    live = await _stored()
     assert (live.latitude, live.longitude) == (51.5, -0.12)
-    assert live.updated_at > 0
+    assert _recent(live.updated_at)
 
 
 @pytest.mark.asyncio
 async def test_update_is_keyed_by_sender_not_chat(telegram_interface):
     """Two people sharing in one chat must not overwrite each other."""
-    state = _state(last_run_at=0.0)
-    await _handle(telegram_interface, _edited_location(lat=1.0, user=USER), state)
-    saved, _ = await _handle(telegram_interface, _edited_location(lat=2.0, user=OTHER_USER), state)
+    await _handle(telegram_interface, _edited_location(lat=1.0, user=USER))
+    await _handle(telegram_interface, _edited_location(lat=2.0, user=OTHER_USER))
 
-    users = saved[0].locations[CONVERSATION].users
+    users = await _users()
     assert (users["7"].latitude, users["8"].latitude) == (1.0, 2.0)
 
 
 @pytest.mark.asyncio
 async def test_live_period_from_an_edit_sets_expiry(telegram_interface):
-    saved, _ = await _handle(telegram_interface, _edited_location(live_period=3600), _state())
+    await _handle(telegram_interface, _edited_location(live_period=3600))
 
-    live = _stored(saved[0])
-    assert live.live_until == pytest.approx(live.updated_at + 3600)
+    assert _period(await _stored()) == pytest.approx(3600)
 
 
 @pytest.mark.asyncio
 async def test_throttled_update_saves_but_does_not_run(telegram_interface):
-    state = _state(last_run_at=time.time(), throttle_seconds=300)
-    saved, run_mock = await _handle(telegram_interface, _edited_location(lat=9.0), state)
+    await _seed(last_run_at=time.time(), throttle_seconds=300)
+    run_mock = await _handle(telegram_interface, _edited_location(lat=9.0))
 
-    assert _stored(saved[0]).latitude == 9.0
+    assert (await _stored()).latitude == 9.0
     run_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_elapsed_throttle_starts_a_run_and_stamps_last_run_at(telegram_interface):
-    state = _state(last_run_at=time.time() - 600, throttle_seconds=300)
-    saved, run_mock = await _handle(telegram_interface, _edited_location(), state)
+    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)
+    run_mock = await _handle(telegram_interface, _edited_location())
 
     run_mock.assert_awaited_once()
-    assert saved[-1].locations[CONVERSATION].last_run_at == pytest.approx(time.time(), abs=5)
+    assert _recent(await _last_run())
 
 
 @pytest.mark.asyncio
 async def test_custom_throttle_is_respected(telegram_interface):
-    state = _state(last_run_at=time.time() - 90, throttle_seconds=60)
-    _, run_mock = await _handle(telegram_interface, _edited_location(), state)
+    await _seed(last_run_at=time.time() - 90, throttle_seconds=60)
+    run_mock = await _handle(telegram_interface, _edited_location())
 
     run_mock.assert_awaited_once()
 
@@ -585,26 +486,39 @@ async def test_custom_throttle_is_respected(telegram_interface):
 @pytest.mark.asyncio
 async def test_one_users_run_throttles_the_whole_conversation(telegram_interface):
     """The throttle limits how often the agent is woken for a thread, whoever shares."""
-    state = _state(last_run_at=0.0, throttle_seconds=300)
-    _, first = await _handle(telegram_interface, _edited_location(user=USER), state)
-    saved, second = await _handle(telegram_interface, _edited_location(user=OTHER_USER), state)
+    first = await _handle(telegram_interface, _edited_location(user=USER))
+    second = await _handle(telegram_interface, _edited_location(user=OTHER_USER))
 
     first.assert_awaited_once()
     second.assert_not_awaited()
-    assert set(saved[-1].locations[CONVERSATION].users) == {"7", "8"}  # still recorded
+    assert set(await _users()) == {"7", "8"}  # still recorded
+
+
+@pytest.mark.asyncio
+async def test_concurrent_updates_wake_the_agent_once(telegram_interface):
+    """Two updates whose gates race: the claim is atomic, so exactly one wakes it."""
+    with patch.object(telegram_interface, "run", new=AsyncMock()) as run_mock:
+        await asyncio.gather(
+            telegram_interface._handle_live_location(_edited_location(user=USER), MagicMock()),
+            telegram_interface._handle_live_location(
+                _edited_location(user=OTHER_USER), MagicMock()
+            ),
+        )
+
+    assert run_mock.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_active_run_bypasses_throttle_without_stamping_last_run_at(telegram_interface):
     """An active run takes the update as a cheap injection, so the throttle does not apply."""
     last_run = time.time()
-    state = _state(last_run_at=last_run, throttle_seconds=300)
+    await _seed(last_run_at=last_run, throttle_seconds=300)
     run_registry.set("tg-123-0", AgentRun())
 
-    saved, run_mock = await _handle(telegram_interface, _edited_location(), state)
+    run_mock = await _handle(telegram_interface, _edited_location())
 
     run_mock.assert_awaited_once()  # run() routes it to inject_message
-    assert saved[-1].locations[CONVERSATION].last_run_at == last_run
+    assert await _last_run() == _at(last_run)
 
 
 @pytest.mark.asyncio
@@ -612,9 +526,9 @@ async def test_finished_run_is_not_treated_as_active(telegram_interface):
     run = AgentRun()
     run.active = False
     run_registry.set("tg-123-0", run)
-    state = _state(last_run_at=time.time(), throttle_seconds=300)
+    await _seed(last_run_at=time.time(), throttle_seconds=300)
 
-    _, run_mock = await _handle(telegram_interface, _edited_location(), state)
+    run_mock = await _handle(telegram_interface, _edited_location())
 
     run_mock.assert_not_awaited()  # throttled, since there is no live run to inject into
 
@@ -624,40 +538,28 @@ async def test_stopping_run_is_not_treated_as_active(telegram_interface):
     run = AgentRun()
     run.request_stop()
     run_registry.set("tg-123-0", run)
-    state = _state(last_run_at=time.time(), throttle_seconds=300)
+    await _seed(last_run_at=time.time(), throttle_seconds=300)
 
-    _, run_mock = await _handle(telegram_interface, _edited_location(), state)
+    run_mock = await _handle(telegram_interface, _edited_location())
 
     run_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_disallowed_user_is_ignored(telegram_interface):
-    state = _state()
-    saved: list = []
-    with (
-        patch("aug.api.interfaces.telegram.interface.is_allowed", return_value=False),
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch.object(telegram_interface, "run", new=AsyncMock()) as run_mock,
-    ):
-        await telegram_interface._handle_live_location(_edited_location(), MagicMock())
+    with patch("aug.api.interfaces.telegram.interface.is_allowed", return_value=False):
+        run_mock = await _handle(telegram_interface, _edited_location())
 
-    assert not saved
+    assert await _users() == {}
     run_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_edited_message_without_location_is_ignored(telegram_interface):
     update = Update(update_id=1, edited_message=_message(text="hello"))
-    saved: list = []
-    with (
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch.object(telegram_interface, "run", new=AsyncMock()) as run_mock,
-    ):
-        await telegram_interface._handle_live_location(update, MagicMock())
+    run_mock = await _handle(telegram_interface, update)
 
-    assert not saved
+    assert await _users() == {}
     run_mock.assert_not_awaited()
 
 
@@ -688,14 +590,11 @@ async def test_receive_message_returns_none_without_any_message(telegram_interfa
 @pytest.mark.asyncio
 async def test_timedelta_live_period_is_converted_to_seconds(telegram_interface):
     """PTB switches live_period to timedelta under PTB_TIMEDELTA=true."""
-    from datetime import timedelta
-
     update = _edited_location()
     object.__setattr__(update.edited_message.location, "_live_period", timedelta(hours=2))
-    saved, _ = await _handle(telegram_interface, update, _state())
+    await _handle(telegram_interface, update)
 
-    live = _stored(saved[0])
-    assert live.live_until == pytest.approx(live.updated_at + 7200)
+    assert _period(await _stored()) == pytest.approx(7200)
 
 
 # ---------------------------------------------------------------------------
@@ -712,75 +611,78 @@ def _command_update() -> MagicMock:
     return update
 
 
-async def _throttle(interface, args, state):
+async def _throttle(interface, args) -> str:
     update = _command_update()
     ctx = MagicMock()
     ctx.args = args
-    saved: list[AppState] = []
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-    ):
-        await interface._handle_throttle(update, ctx)
-    return update.effective_message.reply_text.call_args[0][0], saved
+    await interface._handle_throttle(update, ctx)
+    return update.effective_message.reply_text.call_args[0][0]
 
 
 @pytest.mark.asyncio
 async def test_throttle_without_args_shows_current_value(telegram_interface):
-    reply, saved = await _throttle(telegram_interface, [], _state(throttle_seconds=600))
+    await _seed(throttle_seconds=600)
+    reply = await _throttle(telegram_interface, [])
     assert "600s" in reply
-    assert not saved
 
 
 @pytest.mark.asyncio
 async def test_throttle_shows_default_for_unknown_chat(telegram_interface):
-    reply, _ = await _throttle(telegram_interface, [], AppState())
+    reply = await _throttle(telegram_interface, [])
     assert "300s" in reply
 
 
 @pytest.mark.asyncio
 async def test_throttle_sets_value(telegram_interface):
-    reply, saved = await _throttle(telegram_interface, ["900"], _state())
+    reply = await _throttle(telegram_interface, ["900"])
 
     assert "900s" in reply
-    assert saved[0].locations[CONVERSATION].throttle_seconds == 900
+    assert await telegram_interface.location_throttle("tg-123-0") == 900
+
+
+@pytest.mark.asyncio
+async def test_throttle_set_keeps_the_conversations_agent_and_session(telegram_interface):
+    await telegram_interface.set_agent_version("tg-123-0", "v13_kimi")
+    await telegram_interface._handle_clear(_clear_update(), MagicMock())
+
+    await _throttle(telegram_interface, ["900"])
+
+    assert await telegram_interface.get_agent_version("tg-123-1") == "v13_kimi"
+    assert await get_context_id(CHAT_ID, None) == "tg-123-1"
+    assert await telegram_interface.location_throttle("tg-123-1") == 900
 
 
 @pytest.mark.asyncio
 async def test_throttle_rejects_values_below_minimum(telegram_interface):
-    reply, saved = await _throttle(telegram_interface, ["30"], _state())
+    reply = await _throttle(telegram_interface, ["30"])
     assert "Minimum" in reply
-    assert not saved
+    assert await telegram_interface.location_throttle("tg-123-0") == 300
 
 
 @pytest.mark.asyncio
 async def test_throttle_rejects_non_numeric(telegram_interface):
-    reply, saved = await _throttle(telegram_interface, ["soon"], _state())
+    reply = await _throttle(telegram_interface, ["soon"])
     assert "Usage" in reply
-    assert not saved
+    assert await telegram_interface.location_throttle("tg-123-0") == 300
+
+
+def _clear_update() -> MagicMock:
+    update = _command_update()
+    update.message.message_thread_id = None
+    update.message.reply_text = AsyncMock()
+    return update
 
 
 @pytest.mark.asyncio
 async def test_clear_preserves_live_location(telegram_interface):
     """/clear bumps the session counter — it must not wipe a live location in progress."""
-    update = _command_update()
-    update.message.message_thread_id = None
-    update.message.reply_text = AsyncMock()
-    state = _state(users={"7": {"latitude": 51.5}}, throttle_seconds=600)
-    saved: list[AppState] = []
+    await _seed({"7": {"latitude": 51.5}}, throttle_seconds=600)
 
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
-        patch("aug.utils.state.save_state", side_effect=saved.append),
-    ):
-        await telegram_interface._handle_clear(update, MagicMock())
+    await telegram_interface._handle_clear(_clear_update(), MagicMock())
 
-    # The session moved to the database; the location state was not even rewritten.
     assert await get_context_id(CHAT_ID, None) == "tg-123-1"
-    assert saved == []
-    assert _stored(state).latitude == 51.5
-    assert state.locations[CONVERSATION].throttle_seconds == 600
+    assert (await _stored()).latitude == 51.5
+    assert await telegram_interface.location_throttle("tg-123-1") == 600
 
 
 # ---------------------------------------------------------------------------
@@ -794,21 +696,16 @@ _GEOCODED = "User's current location:\nAddress: Somewhere\nCoordinates: 51.5, -0
 @pytest.mark.asyncio
 async def test_initial_share_is_saved_on_the_way_through_run(telegram_interface):
     """The first share arrives as a normal message — it must land in the store too."""
-    state = AppState()
-    saved: list[AppState] = []
-
     with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()),
     ):
         await telegram_interface.run(_new_location(lat=51.5, lon=-0.12, live_period=900))
 
-    live = _stored(saved[0])
+    live = await _stored()
     assert (live.latitude, live.longitude) == (51.5, -0.12)
-    assert live.updated_at > 0
-    assert live.live_until == pytest.approx(live.updated_at + 900)
+    assert _recent(live.updated_at)
+    assert _period(live) == pytest.approx(900)
     assert live.is_live()
 
 
@@ -819,11 +716,9 @@ async def test_active_run_receives_the_location_as_an_injection(
     """With a run in flight, the update lands in its injection queue — no second run."""
     run = AgentRun(owner=langgraph_harness)
     run_registry.set("tg-123-0", run)
-    state = _state(last_run_at=time.time(), throttle_seconds=300)  # would be throttled
+    await _seed(last_run_at=time.time(), throttle_seconds=300)  # would be throttled
 
     with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state"),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
     ):
@@ -838,13 +733,9 @@ async def test_active_run_receives_the_location_as_an_injection(
 
 @pytest.mark.asyncio
 async def test_unthrottled_update_starts_a_real_run_with_the_location(telegram_interface):
-    import asyncio
-
-    state = _state(last_run_at=time.time() - 600, throttle_seconds=300)
+    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)
 
     with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state"),
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
     ):
@@ -865,56 +756,40 @@ async def test_unthrottled_update_starts_a_real_run_with_the_location(telegram_i
 # ---------------------------------------------------------------------------
 
 
-async def _run_update(interface, update, state, incoming=None):
-    """Drive the real BaseInterface.run() for *update*, returning the saved states."""
-    import asyncio
-
-    saved: list[AppState] = []
-    patches = [
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state", side_effect=saved.append),
+async def _run_update(interface, update, incoming=None) -> None:
+    """Drive the real BaseInterface.run() for *update*."""
+    with (
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(interface, "_converse", new=AsyncMock()),
-    ]
-    if incoming is not None:
-        patches.append(patch.object(interface, "receive_message", AsyncMock(return_value=incoming)))
-    with patches[0], patches[1], patches[2], patches[3]:
+    ):
         if incoming is not None:
-            with patches[4]:
+            with patch.object(interface, "receive_message", AsyncMock(return_value=incoming)):
                 await interface.run(update)
         else:
             await interface.run(update)
         await asyncio.sleep(0.3)  # let the debounce window elapse
-    return saved
 
 
 @pytest.mark.asyncio
 async def test_initial_share_consumes_the_throttle(telegram_interface):
     """A first share wakes the agent, so the update a minute later must not."""
-    state = _state(last_run_at=0.0, throttle_seconds=300)
+    await _run_update(telegram_interface, _new_location(lat=51.5, lon=-0.12))
 
-    await _run_update(telegram_interface, _new_location(lat=51.5, lon=-0.12), state)
-
-    assert state.locations[CONVERSATION].last_run_at == pytest.approx(time.time(), abs=5)
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state"),
-    ):
-        assert telegram_interface.claim_location_run("tg-123-0") is False
+    assert _recent(await _last_run())
+    assert await telegram_interface.claim_location_run("tg-123-0") is False
 
 
 @pytest.mark.asyncio
 async def test_a_run_started_after_the_gate_still_stamps_the_throttle(telegram_interface):
     """The gate saw an active run; it finished during preprocessing and run() started a
     fresh one. The throttle has to be consumed there, not left untouched."""
-    state = _state(last_run_at=0.0, throttle_seconds=300)
     stale = AgentRun()
     stale.active = False
     run_registry.set("tg-123-0", stale)
 
-    await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12), state)
+    await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12))
 
-    assert state.locations[CONVERSATION].last_run_at == pytest.approx(time.time(), abs=5)
+    assert _recent(await _last_run())
 
 
 @pytest.mark.asyncio
@@ -922,22 +797,20 @@ async def test_an_injected_location_does_not_consume_the_throttle(
     telegram_interface, langgraph_harness
 ):
     """Injecting into a running agent is free, so it must not push the next wake out."""
-    state = _state(last_run_at=0.0, throttle_seconds=300)
     run_registry.set("tg-123-0", AgentRun(owner=langgraph_harness))
 
-    await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12), state)
+    await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12))
 
-    assert state.locations[CONVERSATION].last_run_at == 0.0
+    assert await _last_run() is None
 
 
 @pytest.mark.asyncio
 async def test_a_message_without_a_location_never_stamps_the_throttle(telegram_interface):
-    state = _state(last_run_at=0.0, throttle_seconds=300)
     update = Update(update_id=1, message=_message(text="hello"))
 
-    await _run_update(telegram_interface, update, state)
+    await _run_update(telegram_interface, update)
 
-    assert state.locations[CONVERSATION].last_run_at == 0.0
+    assert await _last_run() is None
 
 
 # ---------------------------------------------------------------------------
@@ -948,9 +821,6 @@ async def test_a_message_without_a_location_never_stamps_the_throttle(telegram_i
 @pytest.mark.asyncio
 async def test_a_location_without_a_user_id_is_keyed_by_sender(telegram_interface):
     """An interface with no per-user identity must not pile everyone under one key."""
-    from aug.api.interfaces.base import IncomingMessage
-
-    state = _state()
     incoming = IncomingMessage(
         parts=[LocationContent(latitude=1.0, longitude=2.0)],
         interface="rest_api",
@@ -959,9 +829,9 @@ async def test_a_location_without_a_user_id_is_keyed_by_sender(telegram_interfac
         agent_version="fake",
     )
 
-    await _run_update(telegram_interface, MagicMock(), state, incoming=incoming)
+    await _run_update(telegram_interface, MagicMock(), incoming=incoming)
 
-    assert list(state.locations[CONVERSATION].users) == ["rest-caller"]
+    assert list(await _users()) == ["rest-caller"]
 
 
 # ---------------------------------------------------------------------------
@@ -991,17 +861,15 @@ async def test_an_unedited_location_reports_at_its_send_date(telegram_interface)
 @pytest.mark.asyncio
 async def test_successive_edits_of_one_share_expire_at_the_same_moment(telegram_interface):
     """End to end: two edits an hour into a 3h share land on one expiry, not two."""
-    state = _state()
     for minutes in (60, 120):
         await _handle(
             telegram_interface,
             _edited_location(
                 live_period=10800, date=SENT, edit_date=SENT + timedelta(minutes=minutes)
             ),
-            state,
         )
 
-    assert _stored(state).live_until == SENT_TS + 10800
+    assert (await _stored()).live_until == SENT + timedelta(seconds=10800)
 
 
 # ---------------------------------------------------------------------------
@@ -1010,51 +878,30 @@ async def test_successive_edits_of_one_share_expire_at_the_same_moment(telegram_
 
 
 @pytest.mark.asyncio
-async def test_record_location_reports_whether_it_accepted_the_position(telegram_interface):
-    now = time.time()
-    state = AppState()
-
-    with (
-        patch("aug.api.interfaces.base.load_state", return_value=state),
-        patch("aug.api.interfaces.base.save_state"),
-    ):
-        fresh = telegram_interface.record_location(
-            "tg-123-0", "7", LocationContent(latitude=1.0, longitude=1.0, reported_at=now)
-        )
-        stale = telegram_interface.record_location(
-            "tg-123-0", "7", LocationContent(latitude=2.0, longitude=2.0, reported_at=now - 60)
-        )
-
-    assert (fresh, stale) == (True, False)
-
-
-@pytest.mark.asyncio
 async def test_a_stale_update_never_reaches_the_agent(telegram_interface):
     """Dropping it from storage is not enough — the agent must not be told either."""
     now = time.time()
-    state = _state(users={"7": {"latitude": 2.0, "reported_at": now}}, last_run_at=0.0)
+    await _seed({"7": {"latitude": 2.0, "reported_at": now}})
+    before = await _stored()
 
-    saved, run_mock = await _handle(
+    run_mock = await _handle(
         telegram_interface,
         _edited_location(lat=1.0, date=SENT, edit_date=datetime.fromtimestamp(now - 60, tz=UTC)),
-        state,
     )
 
     run_mock.assert_not_awaited()
-    assert not saved
-    assert state.locations[CONVERSATION].last_run_at == 0.0  # throttle untouched
-    assert _stored(state).latitude == 2.0
+    assert await _last_run() is None  # throttle untouched
+    assert await _stored() == before
 
 
 @pytest.mark.asyncio
 async def test_a_fresh_update_still_reaches_the_agent(telegram_interface):
     now = time.time()
-    state = _state(users={"7": {"latitude": 2.0, "reported_at": now - 60}}, last_run_at=0.0)
+    await _seed({"7": {"latitude": 2.0, "reported_at": now - 60}})
 
-    _, run_mock = await _handle(
+    run_mock = await _handle(
         telegram_interface,
         _edited_location(lat=1.0, date=SENT, edit_date=datetime.fromtimestamp(now, tz=UTC)),
-        state,
     )
 
     run_mock.assert_awaited_once()
@@ -1064,15 +911,14 @@ async def test_a_fresh_update_still_reaches_the_agent(telegram_interface):
 async def test_a_stale_location_does_not_consume_the_throttle_in_run(telegram_interface):
     """run() is reached by other paths too — a dropped position must not stamp there."""
     now = time.time()
-    state = _state(users={"7": {"latitude": 2.0, "reported_at": now}}, last_run_at=0.0)
+    await _seed({"7": {"latitude": 2.0, "reported_at": now}})
 
     await _run_update(
         telegram_interface,
         _new_location(lat=1.0, date=datetime.fromtimestamp(now - 60, tz=UTC)),
-        state,
     )
 
-    assert state.locations[CONVERSATION].last_run_at == 0.0
+    assert await _last_run() is None
 
 
 # ---------------------------------------------------------------------------

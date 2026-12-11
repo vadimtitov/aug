@@ -337,7 +337,7 @@ async def test_an_unreadable_directory_fails_the_migration_naming_it(
     # Fixed: the next boot imports everything.
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await at_0002.migrate()
-    assert await _revision(at_0002) == "0003"
+    assert await _revision(at_0002) == database_module._head_revision()
     assert await _count(at_0002) == 13
     assert "Imported 13 event(s) from 4 transcript file(s)" in caplog.messages
     assert _files(transcripts) == before
@@ -428,7 +428,7 @@ async def test_a_rerun_over_existing_events_imports_nothing_again(
     await at_0002.migrate()
 
     assert await _all(at_0002) == rows
-    assert await _revision(at_0002) == "0003"
+    assert await _revision(at_0002) == database_module._head_revision()
 
 
 @pytest.mark.parametrize("failure", ["after_create", "mid_import", "before_stamp"])
@@ -447,7 +447,7 @@ async def test_a_failed_upgrade_leaves_the_database_at_0002(
     assert _files(transcripts) == before
 
     await at_0002.migrate()
-    assert await _revision(at_0002) == "0003"
+    assert await _revision(at_0002) == database_module._head_revision()
     assert await _count(at_0002) == 13
 
 
@@ -462,7 +462,7 @@ async def test_a_failed_downgrade_leaves_the_database_at_0003(
             await conn.run_sync(lambda c: command.downgrade(alembic_config(c), "0002"))
             await conn.commit()
 
-    assert await _revision(at_0002) == "0003"
+    assert await _revision(at_0002) == database_module._head_revision()
     assert await _all(at_0002) == rows
 
 

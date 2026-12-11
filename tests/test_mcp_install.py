@@ -1,12 +1,17 @@
 """Tests for aug/core/mcp/install.py — MCP install-plan resolution/building."""
 
+import asyncio
 from unittest.mock import patch
 
 import pytest
 
 from aug.core.mcp import install as mcp_install
+from aug.core.mcp.install import McpCredentialBinding, McpInstallPlan
+from aug.storage import service_state
 from aug.utils.mcp_registry import McpRegistryServer
-from aug.utils.state import AppState, McpCredentialBinding, McpInstallPlan
+
+# Plans are stored in the database (service_state mcp_install_plan:<thread_id>).
+pytestmark = pytest.mark.usefixtures("db")
 
 
 def _server(
@@ -36,13 +41,8 @@ async def test_get_or_build_plan_reuses_persisted_plan_across_a_different_search
     search snapshot — a persisted plan takes priority over whatever snapshot
     the current call is passed."""
     snapshot_a = [_server(name="io.github.x/server-postgres")]
-    state = AppState()
 
-    with (
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state"),
-        patch("aug.core.mcp.install.list_secret_names", return_value=set()),
-    ):
+    with patch("aug.core.mcp.install.list_secret_names", return_value=set()):
         plan = await mcp_install.get_or_build_plan("thread-a", 1, snapshot_a)
         assert plan is not None
         assert plan.slug == "postgres-0650d2"
@@ -57,7 +57,7 @@ async def test_get_or_build_plan_reuses_persisted_plan_across_a_different_search
 @pytest.mark.asyncio
 async def test_get_or_build_plan_survives_missing_live_snapshot():
     """Simulates a process restart while approval was pending: the in-memory
-    search cache is gone, but the persisted plan (state.json) is not."""
+    search cache is gone, but the persisted plan (in the database) is not."""
     plan = McpInstallPlan(
         id="p1",
         thread_id="thread-a",
@@ -70,14 +70,9 @@ async def test_get_or_build_plan_survives_missing_live_snapshot():
         args=["-y", "server-postgres@1.0.0"],
         credentials=[McpCredentialBinding(target_name="X", secret_name="X", bound=True)],
     )
-    state = AppState()
-    state.mcp.install_plans["thread-a"] = plan
+    await service_state.put("mcp_install_plan:thread-a", plan.model_dump())
 
-    with (
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state"),
-        patch("aug.core.mcp.install.list_secret_names", return_value={"X"}),
-    ):
+    with patch("aug.core.mcp.install.list_secret_names", return_value={"X"}):
         resolved = await mcp_install.get_or_build_plan("thread-a", 1, [])
 
     assert resolved == plan
@@ -104,20 +99,63 @@ async def test_get_or_build_plan_revalidates_bound_status_on_retry():
             )
         ],
     )
-    state = AppState()
-    state.mcp.install_plans["thread-a"] = plan
-    saved = []
+    await service_state.put("mcp_install_plan:thread-a", plan.model_dump())
 
-    with (
-        patch("aug.utils.state.load_state", return_value=state),
-        patch("aug.utils.state.save_state", side_effect=lambda s: saved.append(s)),
-        patch("aug.core.mcp.install.list_secret_names", return_value={"GITHUB_TOKEN"}),
-    ):
+    with patch("aug.core.mcp.install.list_secret_names", return_value={"GITHUB_TOKEN"}):
         resolved = await mcp_install.get_or_build_plan("thread-a", 1, [])
 
     assert resolved.credentials[0].bound is True
-    assert len(saved) == 1
-    assert saved[0].mcp.install_plans["thread-a"].credentials[0].bound is True
+    stored = McpInstallPlan.model_validate(await service_state.get("mcp_install_plan:thread-a"))
+    assert stored.credentials[0].bound is True
+
+
+@pytest.mark.asyncio
+async def test_an_out_of_range_index_without_a_plan_builds_nothing():
+    with patch("aug.core.mcp.install.list_secret_names", return_value=set()):
+        assert await mcp_install.get_or_build_plan("thread-a", 2, [_server()]) is None
+    assert await service_state.get("mcp_install_plan:thread-a") is None
+
+
+@pytest.mark.asyncio
+async def test_plans_of_two_conversations_never_touch_each_other():
+    """Each conversation's plan is its own row: building, revalidating and clearing
+    one leaves the other exactly as it was — what the old process-wide lock was for."""
+    with patch("aug.core.mcp.install.list_secret_names", return_value=set()):
+        a = await mcp_install.get_or_build_plan("thread-a", 1, [_server()])
+        b = await mcp_install.get_or_build_plan(
+            "thread-b", 1, [_server(name="io.github.x/server-mysql")]
+        )
+        await mcp_install.clear_plan("thread-a")
+
+        assert await service_state.get("mcp_install_plan:thread-a") is None
+        assert await mcp_install.get_or_build_plan("thread-b", 1, []) == b
+    assert a.slug != b.slug
+
+
+@pytest.mark.asyncio
+async def test_concurrent_lookups_in_one_conversation_agree_on_one_plan():
+    """Concurrent first lookups of one index: one builds the plan, the others find it."""
+    with patch("aug.core.mcp.install.list_secret_names", return_value=set()):
+        plans = await asyncio.gather(
+            *(mcp_install.get_or_build_plan("thread-a", 1, [_server()]) for _ in range(5))
+        )
+    assert len({plan.id for plan in plans}) == 1
+
+
+@pytest.mark.asyncio
+async def test_clear_plan_without_a_plan_is_a_no_op():
+    await mcp_install.clear_plan("nobody")
+    assert await service_state.entries("mcp_install_plan:") == []
+
+
+@pytest.mark.asyncio
+async def test_registry_text_postgres_cannot_store_is_replaced():
+    """A NUL or a lone surrogate from the registry is stored as U+FFFD, not refused."""
+    server = _server()
+    server = server.model_copy(update={"command": "np\x00x", "args": ["\ud800"]})
+    with patch("aug.core.mcp.install.list_secret_names", return_value=set()):
+        plan = await mcp_install.get_or_build_plan("thread-a", 1, [server])
+    assert (plan.command, plan.args) == ("np\ufffdx", ["\ufffd"])
 
 
 # ---------------------------------------------------------------------------
