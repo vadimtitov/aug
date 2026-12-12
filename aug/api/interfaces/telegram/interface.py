@@ -772,11 +772,10 @@ class TelegramInterface(
         topic = parse_topic_conversation(conversation_id)
         if topic is not None:
             chat_id, topic_id = topic
-            return ConversationInfo(title=title, link=_topic_link(chat_id, topic_id), kind="topic")
+            return ConversationInfo(title=title, link=_topic_link(chat_id, topic_id), direct=False)
         chat_id = parse_chat_conversation(conversation_id)
-        if chat_id is not None and chat_id > 0:
-            return ConversationInfo(title=title, link=None, kind="dm")
-        return ConversationInfo(title=title, link=None, kind="other")
+        direct = chat_id is not None and chat_id > 0
+        return ConversationInfo(title=title, link=None, direct=direct)
 
     async def send_proactive(self, context_id: str, text: str) -> None:
         """Send *text* to *context_id* without an agent turn.

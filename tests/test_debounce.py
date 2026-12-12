@@ -96,7 +96,7 @@ def interface(isolated_registry, harness):
             return context_id
 
         async def conversation_info(self, conversation_id: str) -> ConversationInfo:
-            return ConversationInfo(title=None, link=None, kind="other")
+            return ConversationInfo(title=None, link=None, direct=False)
 
         async def send_proactive(self, context_id: str, text: str) -> None:
             pass

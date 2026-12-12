@@ -135,11 +135,11 @@ ContentPart = TextContent | FileContent | LocationContent
 
 
 class ConversationInfo(BaseModel, frozen=True):
-    """How a conversation shows up on its platform: its title, a link, its kind."""
+    """A conversation on its platform: its title, a link, direct (one-to-one with the bot)."""
 
     title: str | None
     link: str | None
-    kind: Literal["topic", "dm", "other"]
+    direct: bool
 
 
 class IncomingMessage(BaseModel):

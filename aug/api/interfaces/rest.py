@@ -160,7 +160,7 @@ class RestApiInterface(BaseInterface[_RestContext]):
         """A REST thread has no link, and no title unless one was recorded."""
         row = await conversations.get(conversation_id)
         return ConversationInfo(
-            title=row.title if row is not None else None, link=None, kind="other"
+            title=row.title if row is not None else None, link=None, direct=False
         )
 
     async def send_proactive(self, context_id: str, text: str) -> None:

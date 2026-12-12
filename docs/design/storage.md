@@ -111,7 +111,7 @@ icon-only edit has no name and is ignored), and — fill-only, in the background
 `reply_to_message.forum_topic_created` of a topic's messages, which names a topic
 created before titles were recorded (with its original name: a rename is never
 undone). A failed write is logged and dropped. `BaseInterface.conversation_info` reads
-it, with the conversation's link and kind (`topic`, `dm`, `other`). Migration `0005`
+it, with the conversation's link and whether it is direct (one-to-one with the bot). Migration `0005`
 added the column (where missing), with no data import.
 
 Migration `0002` created it and imported, without overwriting within the import:

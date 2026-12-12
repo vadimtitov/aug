@@ -480,32 +480,32 @@ async def test_a_topic_has_its_title_and_link(tg) -> None:
     await conversations.set_title(_TOPIC_CONTEXT, "telegram", "Trip plans")
 
     assert await tg.conversation_info(_TOPIC_CONTEXT) == ConversationInfo(
-        title="Trip plans", link="https://t.me/c/1234567890/7", kind="topic"
+        title="Trip plans", link="https://t.me/c/1234567890/7", direct=False
     )
 
 
 async def test_a_topic_without_a_title(tg) -> None:
     info = await tg.conversation_info(_TOPIC_CONTEXT)
 
-    assert info == ConversationInfo(title=None, link="https://t.me/c/1234567890/7", kind="topic")
+    assert info == ConversationInfo(title=None, link="https://t.me/c/1234567890/7", direct=False)
 
 
-async def test_a_dm_has_no_link(tg) -> None:
+async def test_a_dm_is_direct_and_has_no_link(tg) -> None:
     assert await tg.conversation_info("tg-12345") == ConversationInfo(
-        title=None, link=None, kind="dm"
+        title=None, link=None, direct=True
     )
 
 
-async def test_a_groups_plain_chat_is_other(tg) -> None:
+async def test_a_groups_plain_chat_is_not_direct(tg) -> None:
     assert await tg.conversation_info(f"tg-{_GROUP}") == ConversationInfo(
-        title=None, link=None, kind="other"
+        title=None, link=None, direct=False
     )
 
 
 async def test_rest_conversation_info() -> None:
     rest = RestApiInterface()
     assert await rest.conversation_info("rest-t1") == ConversationInfo(
-        title=None, link=None, kind="other"
+        title=None, link=None, direct=False
     )
 
     await conversations.set_title("rest-t1", "rest_api", "Named thread")
