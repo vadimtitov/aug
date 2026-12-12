@@ -160,11 +160,13 @@ the CLI comes inside it, so both move together.
   (`aug/utils/claude_setup_token.py`), sends the sign-in link as a button, and takes
   the code the sign-in page shows from the next message, which is deleted at once and
   never reaches the agent. When the login was issued is kept in the database
-  (`service_state` `claude_login`) and in memory (`login.current_login`): it is read
-  once at startup, before the interfaces start (a failed read logs a warning and counts
-  as no login), and set by every `/claude_login` that completes, the only way it
-  changes. It is part of the fingerprint, so each process restarts with the new token
-  at its next turn; a turn reads it from memory, never from the database. An expired or revoked login is the `login` error kind, whose message names
+  (`service_state` `claude_login`), read only for the `/claude_login` status line (a
+  failed read shows no known date). A completed `/claude_login` calls
+  `login_renewed()` on every Claude Code harness the registry has built
+  (`registry.claude_code_harnesses()`): each keeps a login generation in memory, part
+  of the fingerprint, so each process restarts with the new token at its next turn
+  (never mid-turn, and not while background work runs); a turn never reads the
+  database for it. An expired or revoked login is the `login` error kind, whose message names
   `/claude_login`.
 - **Turns.** One reader per process maps the SDK's messages onto harness events. A
   turn ends at its result followed by the CLI going idle, so a message injected late
@@ -192,7 +194,9 @@ tool call that waits half an hour for an approval holds nothing else up.
 
 - **One process.** Every Codex profile shares one app-server (`CodexRuntime`), because
   the ChatGPT login refreshes by rotating its refresh token: two processes refreshing at
-  once would sign each other out. It starts on first use; if it dies, or leaves a
+  once would sign each other out. The registry makes the one runtime and passes it to
+  every `CodexHarness` it builds (it outlives `configure_harnesses()` and profile
+  rebuilds); `/codex_login` takes it from `registry.codex_shared_runtime()`. It starts on first use; if it dies, or leaves a
   request unanswered past its deadline (it is stuck, and is stopped), the next use
   starts it again and threads resume. Each chat is a Codex thread on it; idle threads
   past `MAX_OPEN_THREADS` are unloaded, and resume on their next message.

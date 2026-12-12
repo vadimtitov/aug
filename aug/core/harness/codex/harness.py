@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from langchain_core.tools import BaseTool
 
 from aug.core.harness.base import Harness
-from aug.core.harness.codex.runtime import CodexRuntime, CodexUnusable, codex_runtime
+from aug.core.harness.codex.runtime import CodexRuntime, CodexUnusable
 from aug.core.harness.codex.thread import ChatThread
 from aug.core.harness.codex.tools import dynamic_tools
 from aug.core.harness.records import RecordStore, SessionRecord
@@ -116,7 +116,7 @@ class _Record(SessionRecord):
 
 
 class CodexHarness(Harness):
-    def __init__(self, profile: CodexProfile, *, runtime: CodexRuntime = codex_runtime) -> None:
+    def __init__(self, profile: CodexProfile, *, runtime: CodexRuntime) -> None:
         self.profile = profile
         self._runtime = runtime
         self._records = RecordStore(runtime.home / "aug-threads", _Record)

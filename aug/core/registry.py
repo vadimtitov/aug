@@ -20,6 +20,7 @@ from aug.core.agents.fake_agent import FakeAgent
 from aug.core.harness.base import Harness
 from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
 from aug.core.harness.codex.harness import CodexHarness, CodexProfile
+from aug.core.harness.codex.runtime import CodexRuntime
 from aug.core.harness.langgraph.harness import LangGraphHarness
 from aug.core.harness.types import ModelTier
 from aug.core.reflexes import Reflex
@@ -271,6 +272,17 @@ def harnesses() -> list[Harness]:
     return [_harnesses.get(name) for name in _REGISTRY]
 
 
+def claude_code_harnesses() -> list[ClaudeCodeHarness]:
+    """The Claude Code harnesses built so far: only these can hold warm processes.
+    Builds none."""
+    return _harnesses.built(ClaudeCodeHarness)
+
+
+def codex_shared_runtime() -> CodexRuntime:
+    """The one Codex app-server every Codex harness runs on, for the Codex login."""
+    return _harnesses.shared_runtime
+
+
 class _Harnesses:
     """One harness per agent version, built on first use.
 
@@ -278,15 +290,29 @@ class _Harnesses:
     LangGraph harness must never keep running the version it replaced.  A Claude Code or
     Codex harness is kept and given the new profile instead: it was entered into
     running() and holds warm processes or threads, which must never be orphaned.
+
+    Every Codex harness runs on the one CodexRuntime made here: one app-server for all
+    Codex profiles, so their rotating refresh tokens never sign each other out.  It
+    outlives configure() and every profile rebuild.
     """
 
     def __init__(self) -> None:
         self._checkpointer: BaseCheckpointSaver | None = None
         self._built: dict[str, tuple[Profile, Harness]] = {}
+        self._shared_runtime: CodexRuntime | None = None
+
+    @property
+    def shared_runtime(self) -> CodexRuntime:
+        if self._shared_runtime is None:
+            self._shared_runtime = CodexRuntime()
+        return self._shared_runtime
 
     def configure(self, checkpointer: BaseCheckpointSaver) -> None:
         self._checkpointer = checkpointer
         self._built.clear()
+
+    def built[H: Harness](self, kind: type[H]) -> list[H]:
+        return [harness for _, harness in self._built.values() if isinstance(harness, kind)]
 
     def get(self, name: str) -> Harness:
         agent = get_agent(name)
@@ -303,7 +329,7 @@ class _Harnesses:
         elif isinstance(agent, ClaudeCodeProfile):
             harness = ClaudeCodeHarness(agent)
         elif isinstance(agent, CodexProfile):
-            harness = CodexHarness(agent)
+            harness = CodexHarness(agent, runtime=self.shared_runtime)
         elif self._checkpointer is None:
             raise RuntimeError("configure_harnesses() has not run yet")
         else:

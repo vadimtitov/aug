@@ -27,7 +27,6 @@ os.environ.setdefault("OAUTH_ENCRYPTION_KEY", "A" * 43 + "=")  # 32 zero-ish byt
 # aug imports only after the env vars above are set.
 from aug.core import transcript as transcript_module
 from aug.core.harness import Address, ToolContext, TurnContext
-from aug.core.harness.claude_code.login import current_login
 from aug.core.transcript import Transcripts
 from aug.storage import Database
 from aug.storage import database as database_module
@@ -45,12 +44,6 @@ async def _transcripts(monkeypatch) -> AsyncIterator[None]:
     monkeypatch.setattr(transcript_module, "transcripts", Transcripts())
     yield
     await _close_transcripts(monkeypatch)
-
-
-@pytest.fixture(autouse=True)
-def _no_claude_login(monkeypatch):
-    """No test inherits another's Claude login (it is kept in memory)."""
-    monkeypatch.setattr(current_login, "issued_at", None)
 
 
 @pytest.fixture(autouse=True)

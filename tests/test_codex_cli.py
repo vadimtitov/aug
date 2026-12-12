@@ -30,7 +30,7 @@ from aug.core.harness import (
 )
 from aug.core.harness.base import error_text
 from aug.core.harness.codex import harness as codex_harness
-from aug.core.harness.codex import runtime as codex_runtime
+from aug.core.harness.codex import runtime as runtime_module
 from aug.core.harness.codex.harness import CodexHarness, CodexProfile
 from aug.core.harness.codex.runtime import CodexRuntime
 from aug.core.harness.codex.tools import AUG_NAMESPACE
@@ -117,8 +117,8 @@ def api(monkeypatch):
 
 @pytest.fixture
 def harness(workspace, tmp_path, monkeypatch, api, fake_hushed, db):
-    monkeypatch.setattr(codex_runtime, "WORKSPACE_DIR", workspace)
-    monkeypatch.setattr(codex_runtime, "SKILLS_DIR", workspace / "skills")
+    monkeypatch.setattr(runtime_module, "WORKSPACE_DIR", workspace)
+    monkeypatch.setattr(runtime_module, "SKILLS_DIR", workspace / "skills")
     monkeypatch.setattr(codex_harness, "WORKSPACE_DIR", workspace)
     monkeypatch.setenv("API_KEY", "aug-secret")  # AUG's own: must never reach Codex
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no skills of this machine's user
@@ -325,8 +325,8 @@ async def test_a_rejected_login_tells_the_user_to_sign_in(harness):
 async def test_signed_out_codex_asks_for_a_login_without_a_model_call(
     workspace, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(codex_runtime, "WORKSPACE_DIR", workspace)
-    monkeypatch.setattr(codex_runtime, "SKILLS_DIR", workspace / "skills")
+    monkeypatch.setattr(runtime_module, "WORKSPACE_DIR", workspace)
+    monkeypatch.setattr(runtime_module, "SKILLS_DIR", workspace / "skills")
     run_registry.clear()
     profile = CodexProfile(model=FAKE_MODEL, effort="low", tools=[])
     harness = CodexHarness(profile, runtime=CodexRuntime(tmp_path / "codex"))

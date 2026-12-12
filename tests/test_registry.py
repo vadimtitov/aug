@@ -320,3 +320,31 @@ def test_mcp_tools_reach_the_same_codex_harness():
 
     assert get_harness("v15_codex") is harness  # its threads stay owned
     assert "_fake_mcp_tool" in {t.name for t in harness.profile.tools}
+
+
+def test_every_codex_harness_shares_one_runtime_across_rebuilds():
+    """One app-server for all Codex profiles: their rotating refresh tokens would sign
+    each other out.  A profile rebuild or a new configure() keeps it."""
+    configure_harnesses(MemorySaver())
+    shared = registry.codex_shared_runtime()
+    v14, v15 = get_harness("v14_codex"), get_harness("v15_codex")
+    assert v14._runtime is shared and v15._runtime is shared
+
+    configure_mcp_tools([_fake_mcp_tool])
+    assert get_harness("v14_codex")._runtime is shared
+
+    configure_harnesses(MemorySaver())
+    rebuilt = get_harness("v15_codex")
+    assert rebuilt is not v15 and rebuilt._runtime is shared
+    assert registry.codex_shared_runtime() is shared
+
+
+def test_claude_code_harnesses_are_the_built_ones_and_builds_none():
+    configure_harnesses(MemorySaver())
+    assert registry.claude_code_harnesses() == []
+
+    v15 = get_harness("v15_claude_code")
+    get_harness("v15_codex")
+    get_harness("v13_kimi")
+    assert registry.claude_code_harnesses() == [v15]
+    assert len(registry._harnesses._built) == 3

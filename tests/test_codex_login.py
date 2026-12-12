@@ -5,17 +5,16 @@ exercised here, since it needs a ChatGPT account.
 """
 
 import asyncio
-from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from aug.api.interfaces.telegram.interface import TelegramInterface
+from aug.core import registry
 from aug.core.harness.codex.login import (
     CodexAccount,
     LoginFailed,
-    login_status,
     start_login,
 )
 
@@ -55,11 +54,10 @@ class FakeLoginRuntime:
 
 @pytest.fixture
 def runtime(monkeypatch) -> FakeLoginRuntime:
-    """The runtime the Telegram flow signs in with."""
+    """The registry's shared runtime, the one every Codex harness runs on: the Telegram
+    flow must sign in on it."""
     runtime = FakeLoginRuntime()
-    flow = "aug.api.interfaces.telegram.codex_login"
-    monkeypatch.setattr(f"{flow}.login_status", partial(login_status, runtime))
-    monkeypatch.setattr(f"{flow}.start_login", partial(start_login, runtime))
+    monkeypatch.setattr(registry._harnesses, "_shared_runtime", runtime)
     return runtime
 
 
@@ -193,8 +191,8 @@ async def test_the_sign_in_is_only_started_in_a_private_chat(runtime, bot):
     assert "account/login/start" not in runtime.requests
 
 
-async def test_a_sign_in_codex_cannot_start_says_so(bot, monkeypatch):
-    async def broken() -> Any:
+async def test_a_sign_in_codex_cannot_start_says_so(runtime, bot, monkeypatch):
+    async def broken(runtime: Any) -> Any:
         raise RuntimeError("codex binary missing")
 
     monkeypatch.setattr("aug.api.interfaces.telegram.codex_login.login_status", broken)

@@ -22,6 +22,7 @@ from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from aug.api.interfaces.telegram.utils import restricted
 from aug.core.harness.claude_code.login import LoginAttempt, login_status, start_login
+from aug.core.registry import claude_code_harnesses
 from aug.utils.claude_setup_token import SetupTokenError, looks_like_code
 from aug.utils.hushed import HushedError
 
@@ -168,7 +169,7 @@ class _ClaudeLoginMixin:
             return
         try:
             prompt = await message.reply_text(
-                _PROMPT.format(status=_status_line()),
+                _PROMPT.format(status=await _status_line()),
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("Sign in to Claude", url=attempt.url)]]
                 ),
@@ -213,6 +214,8 @@ class _ClaudeLoginMixin:
             logger.error("claude login failed: %s", type(e).__name__)
             await message.chat.send_message(_FAILED, message_thread_id=thread)
             return
+        for harness in claude_code_harnesses():
+            harness.login_renewed()
         assert status.expires_at is not None
         await message.chat.send_message(
             f"✅ Claude is connected until {status.expires_at:%d.%m.%Y}. "
@@ -235,8 +238,8 @@ def _thread(message: Message) -> int | None:
     return message.message_thread_id if message.is_topic_message else None
 
 
-def _status_line() -> str:
-    status = login_status()
+async def _status_line() -> str:
+    status = await login_status()
     if status.expires_at is None:
         return "Sign in to Claude for AUG's Claude agents. The login lasts a year."
     return (
