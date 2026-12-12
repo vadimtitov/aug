@@ -43,6 +43,12 @@ def _no_mcp_tools():
     configure_mcp_tools([])
 
 
+@pytest.fixture(autouse=True)
+def _fresh_harnesses(monkeypatch):
+    """configure() keeps Claude Code and Codex harnesses: each test starts with none."""
+    monkeypatch.setattr(registry, "_harnesses", registry._Harnesses())
+
+
 def test_only_the_current_profiles_are_registered():
     assert list_agents() == [
         "fake",
@@ -334,9 +340,19 @@ def test_every_codex_harness_shares_one_runtime_across_rebuilds():
     assert get_harness("v14_codex")._runtime is shared
 
     configure_harnesses(MemorySaver())
-    rebuilt = get_harness("v15_codex")
-    assert rebuilt is not v15 and rebuilt._runtime is shared
+    assert get_harness("v15_codex") is v15  # its threads stay owned
     assert registry.codex_shared_runtime() is shared
+
+
+def test_configure_keeps_claude_code_harnesses_and_rebuilds_langgraph_ones():
+    """A warm process must keep getting login renewals whatever reconfigures."""
+    configure_harnesses(MemorySaver())
+    claude, kimi = get_harness("v15_claude_code"), get_harness("v13_kimi")
+
+    configure_harnesses(MemorySaver())
+    assert get_harness("v15_claude_code") is claude
+    assert registry.claude_code_harnesses() == [claude]
+    assert get_harness("v13_kimi") is not kimi  # it holds the old checkpointer
 
 
 def test_claude_code_harnesses_are_the_built_ones_and_builds_none():

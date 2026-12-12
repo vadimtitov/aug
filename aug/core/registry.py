@@ -275,7 +275,7 @@ def harnesses() -> list[Harness]:
 def claude_code_harnesses() -> list[ClaudeCodeHarness]:
     """The Claude Code harnesses built so far: only these can hold warm processes.
     Builds none."""
-    return _harnesses.built(ClaudeCodeHarness)
+    return _harnesses.claude_code_harnesses()
 
 
 def codex_shared_runtime() -> CodexRuntime:
@@ -289,11 +289,11 @@ class _Harnesses:
     Keyed by the agent object too: configure_mcp_tools() rebuilds the profiles, and a
     LangGraph harness must never keep running the version it replaced.  A Claude Code or
     Codex harness is kept and given the new profile instead: it was entered into
-    running() and holds warm processes or threads, which must never be orphaned.
+    running() and holds warm processes or threads, which must never be orphaned.  For
+    the same reason configure() drops only the LangGraph harnesses (they hold the old
+    checkpointer).
 
-    Every Codex harness runs on the one CodexRuntime made here: one app-server for all
-    Codex profiles, so their rotating refresh tokens never sign each other out.  It
-    outlives configure() and every profile rebuild.
+    The shared Codex runtime survives configure() and profile rebuilds.
     """
 
     def __init__(self) -> None:
@@ -309,10 +309,14 @@ class _Harnesses:
 
     def configure(self, checkpointer: BaseCheckpointSaver) -> None:
         self._checkpointer = checkpointer
-        self._built.clear()
+        self._built = {
+            name: built
+            for name, built in self._built.items()
+            if isinstance(built[1], ClaudeCodeHarness | CodexHarness)
+        }
 
-    def built[H: Harness](self, kind: type[H]) -> list[H]:
-        return [harness for _, harness in self._built.values() if isinstance(harness, kind)]
+    def claude_code_harnesses(self) -> list[ClaudeCodeHarness]:
+        return [h for _, h in self._built.values() if isinstance(h, ClaudeCodeHarness)]
 
     def get(self, name: str) -> Harness:
         agent = get_agent(name)

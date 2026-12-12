@@ -136,7 +136,12 @@ async def test_a_login_stores_the_token_in_hushed_and_dates_it(stub_cli, hushed)
     status = await attempt.complete(CODE)
     assert hushed == {cc.TOKEN_SECRET: TOKEN}
     assert status.expires_at is not None
-    assert (await login_status()).expires_at == status.expires_at
+    # The date is in the database, not in the process: a restart finds it.
+    assert await service_state.get(claude_login.LOGIN_STATE_KEY) == {
+        "issued_at": status.issued_at.isoformat()
+    }
+    read = await login_status()
+    assert read.issued_at == status.issued_at and read.expires_at == status.expires_at
 
 
 async def test_a_refused_code_stores_nothing(stub_cli, hushed):
@@ -152,16 +157,6 @@ async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
     attempt = await start_login()
     await attempt.complete(CODE)
     assert TOKEN not in caplog.text
-
-
-async def test_the_login_date_is_read_from_the_database(stub_cli, hushed):
-    """It is in the database, not in the process: a restart finds it."""
-    status = await (await start_login()).complete(CODE)
-
-    assert await service_state.get(claude_login.LOGIN_STATE_KEY) == {
-        "issued_at": status.issued_at.isoformat()
-    }
-    assert (await login_status()).issued_at == status.issued_at
 
 
 async def test_a_failed_read_counts_as_no_known_date(monkeypatch, caplog):
