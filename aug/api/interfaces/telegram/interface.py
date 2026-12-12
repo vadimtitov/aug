@@ -96,7 +96,6 @@ from aug.core.harness import (
 from aug.core.jobs import job_runner
 from aug.core.prompts import USER_FILE_FAILED, USER_FILE_TOO_LARGE
 from aug.core.registry import list_agents
-from aug.core.run import run_registry
 from aug.core.tools.approval import list_approvals, revoke_approval
 from aug.core.tools.display import format_tool
 from aug.storage import conversations
@@ -1105,8 +1104,10 @@ class TelegramInterface(
 
         Telegram edits the original message roughly once a minute for the whole
         live_period. The coordinates are persisted unless they arrive out of order;
-        the agent is only woken when a run is already going (cheap injection) or the
-        conversation's throttle has elapsed.
+        the agent hears of them only when the conversation's throttle has elapsed,
+        whether a run is going or not: an update injected into a running turn is a new
+        user message the agent answers, so letting every one through would keep the
+        turn going for as long as the share lasts.
         """
         msg = update.edited_message
         if not msg or not msg.location:
@@ -1121,11 +1122,8 @@ class TelegramInterface(
         ):
             return  # delivered out of order — we already hold a newer position
 
-        # Cheap gate: skip the whole pipeline for an update nothing is waiting on.
-        # It is only a gate — run() takes the real decision under its thread lock,
-        # since the run seen here can finish while run() is still preprocessing.
-        injecting = run_registry.accepting(context_id)
-        if not injecting and not await self.claim_location_run(context_id):
+        # The claim stamps the throttle: at most one update per period goes further.
+        if not await self.claim_location_run(context_id):
             logger.debug("live location throttled for %s", context_id)
             return
 

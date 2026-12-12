@@ -356,9 +356,10 @@ class BaseInterface[ContextT](ABC):
         """Reserve a location-triggered agent run for *context_id*'s conversation.
 
         Returns True and stamps the throttle if enough time has passed since the last
-        such run, False if the update should be recorded but not woken on.  Only for
-        runs the location itself triggers — injecting into a run that is already going
-        is free and should not consume the throttle.  Atomic: of concurrent claims
+        such run, False if the update should be recorded but not woken on.  Applies
+        whether or not a run is going: an update injected into a running turn wakes the
+        agent just as a new turn does, and the stamp taken here covers it (``handle()``
+        does not stamp an injection again).  Atomic: of concurrent claims
         exactly one wins.  When the database fails (any error) a warning is logged and
         False returned: a missed wake is cheaper than one per update.  Holds no lock
         while it waits, like ``record_location``.
@@ -373,8 +374,9 @@ class BaseInterface[ContextT](ABC):
         """Record that a location is starting an agent run now, throttle or no throttle.
 
         The decision to run has already been made by the time this is called — a first
-        share, or an update that won the race against a run finishing — so the clock
-        still has to be reset, or the very next update wakes the agent again.  When the
+        share, which no throttle gates, or a live update that won its claim — so the
+        clock still has to be reset, or the very next update wakes the agent again (for
+        a live update it restamps what its claim stamped a moment ago).  When the
         database fails (any error) a warning is logged and the run goes ahead
         unstamped.  Called after the routing lock is released, so a slow database never
         holds up routing for the conversation.
@@ -433,11 +435,11 @@ class BaseInterface[ContextT](ABC):
             ):
                 return
 
-            # A location is about to start a run: the decision is taken here, under
-            # the lock, since the caller's check happened before preprocessing and the
-            # run it saw may since have finished.  Covers the first share too, which
-            # never passes such a check.  The throttle is stamped once the lock is
-            # released: the database may be slow, and routing must not wait on it.
+            # A location is about to start a run: stamp the throttle.  An injection
+            # returned above unstamped, since the caller's claim already stamped it;
+            # a new turn is stamped here, which covers the first share too, which no
+            # claim gates.  The throttle is stamped once the lock is released: the
+            # database may be slow, and routing must not wait on it.
             stamp = located
 
             # No turn in flight — buffer for the debounce window (or fire at once).

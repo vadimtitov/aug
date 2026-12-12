@@ -509,16 +509,80 @@ async def test_concurrent_updates_wake_the_agent_once(telegram_interface):
 
 
 @pytest.mark.asyncio
-async def test_active_run_bypasses_throttle_without_stamping_last_run_at(telegram_interface):
-    """An active run takes the update as a cheap injection, so the throttle does not apply."""
+async def test_active_run_does_not_bypass_the_throttle(telegram_interface, langgraph_harness):
+    """An injected update is a new user message the agent answers: within the throttle
+    it is recorded, and neither reaches run() nor the running turn."""
     last_run = time.time()
     await _seed(last_run_at=last_run, throttle_seconds=300)
-    run_registry.set("tg-123-0", AgentRun())
+    run = AgentRun(owner=langgraph_harness)
+    run_registry.set("tg-123-0", run)
 
-    run_mock = await _handle(telegram_interface, _edited_location())
+    run_mock = await _handle(telegram_interface, _edited_location(lat=9.0))
 
-    run_mock.assert_awaited_once()  # run() routes it to inject_message
+    assert (await _stored()).latitude == 9.0
+    run_mock.assert_not_awaited()
+    assert run.pending_agent_injection.empty()
     assert await _last_run() == _at(last_run)
+
+
+@pytest.mark.asyncio
+async def test_active_run_takes_an_unthrottled_update_and_it_is_stamped_once(
+    telegram_interface, langgraph_harness
+):
+    """Throttle elapsed and a turn in flight: run() → handle() → owner.inject, and the
+    claim's stamp is the only one."""
+    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)
+    run = AgentRun(owner=langgraph_harness)
+    run_registry.set("tg-123-0", run)
+
+    with (
+        patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
+        patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
+        patch.object(langgraph_harness, "inject", wraps=langgraph_harness.inject) as inject,
+        patch.object(locations, "claim_run", wraps=locations.claim_run) as claim,
+        patch.object(locations, "stamp_run", wraps=locations.stamp_run) as stamp,
+    ):
+        await telegram_interface._handle_live_location(
+            _edited_location(lat=51.5, lon=-0.12), MagicMock()
+        )
+        await asyncio.sleep(0.3)  # a new turn, were one started, would fire by now
+
+    inject.assert_awaited_once()
+    assert run.pending_agent_injection.get_nowait() == _GEOCODED
+    execute.assert_not_awaited()
+    assert claim.await_count == 1
+    stamp.assert_not_awaited()
+    assert _recent(await _last_run())
+
+
+@pytest.mark.asyncio
+async def test_rapid_updates_during_a_turn_inject_at_most_once(
+    telegram_interface, langgraph_harness
+):
+    """Regression: a turn in flight and updates every few seconds. Each injected update
+    used to get an answer and keep the turn going for the whole share; now one per
+    throttle period gets through, and every position is still recorded."""
+    run = AgentRun(owner=langgraph_harness)
+    run_registry.set("tg-123-0", run)
+    positions = [(51.5 + i / 100, -0.12) for i in range(6)]
+
+    with (
+        patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
+        patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
+    ):
+        for i, (lat, lon) in enumerate(positions):
+            await telegram_interface._handle_live_location(
+                _edited_location(
+                    lat=lat, lon=lon, date=SENT, edit_date=SENT + timedelta(seconds=3 * i)
+                ),
+                MagicMock(),
+            )
+        await asyncio.sleep(0.3)
+
+    assert run.pending_agent_injection.qsize() == 1
+    execute.assert_not_awaited()
+    live = await _stored()
+    assert (live.latitude, live.longitude) == positions[-1]
 
 
 @pytest.mark.asyncio
@@ -716,7 +780,7 @@ async def test_active_run_receives_the_location_as_an_injection(
     """With a run in flight, the update lands in its injection queue — no second run."""
     run = AgentRun(owner=langgraph_harness)
     run_registry.set("tg-123-0", run)
-    await _seed(last_run_at=time.time(), throttle_seconds=300)  # would be throttled
+    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)  # throttle elapsed
 
     with (
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
@@ -793,10 +857,9 @@ async def test_a_run_started_after_the_gate_still_stamps_the_throttle(telegram_i
 
 
 @pytest.mark.asyncio
-async def test_an_injected_location_does_not_consume_the_throttle(
-    telegram_interface, langgraph_harness
-):
-    """Injecting into a running agent is free, so it must not push the next wake out."""
+async def test_run_does_not_stamp_an_injected_location(telegram_interface, langgraph_harness):
+    """run() leaves an injection unstamped: the live-location handler's claim has
+    already stamped it, and stamping again would only move the clock."""
     run_registry.set("tg-123-0", AgentRun(owner=langgraph_harness))
 
     await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12))
