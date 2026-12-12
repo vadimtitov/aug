@@ -34,6 +34,7 @@ def _message(**media) -> MagicMock:
     msg.text = None
     msg.caption = None
     msg.forward_origin = None
+    msg.reply_to_message = None
     msg.media_group_id = None
     msg.message_thread_id = None
     for key, value in media.items():

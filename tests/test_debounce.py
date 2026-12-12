@@ -5,7 +5,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from aug.api.interfaces.base import IncomingMessage, TextContent, _merge_messages
+from aug.api.interfaces.base import (
+    ConversationInfo,
+    IncomingMessage,
+    TextContent,
+    _merge_messages,
+)
 from aug.core.harness import Message, Sender, TextPart
 from aug.core.run import AgentRun, RunRegistry
 from tests.harness_fakes import ScriptedHarness
@@ -89,6 +94,9 @@ def interface(isolated_registry, harness):
 
         def conversation_id(self, context_id: str) -> str:
             return context_id
+
+        async def conversation_info(self, conversation_id: str) -> ConversationInfo:
+            return ConversationInfo(title=None, link=None, kind="other")
 
         async def send_proactive(self, context_id: str, text: str) -> None:
             pass

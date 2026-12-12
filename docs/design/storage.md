@@ -48,7 +48,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 
 | Table | Holds | Today |
 |---|---|---|
-| `conversations` | one row per conversation: agent version, interface, current session (Telegram's /clear counter), location-run throttle, timestamps | done (A2, A4); was `settings.json` → `conversations`, REST `threads`, `state.json` → `telegram.chats` and `locations.*.last_run_at` / `throttle_seconds` |
+| `conversations` | one row per conversation: agent version, interface, current session (Telegram's /clear counter), location-run throttle, title, timestamps | done (A2, A4); was `settings.json` → `conversations`, REST `threads`, `state.json` → `telegram.chats` and `locations.*.last_run_at` / `throttle_seconds` |
 | `events` | AUG's append-only record of every turn, per conversation | done (A3); was `data/transcripts/<conversation>.jsonl` |
 | `locations` | latest shared location per conversation and user, live-until | done (A4); was `state.json` → `locations.*.users` |
 | `service_state` | small keyed runtime state written by the app (job timestamps, MCP operations and install plans, the Claude login) | done (A4); was `state.json` → `jobs`, `mcp`, `claude_login` |
@@ -87,11 +87,13 @@ Each step that moves data ships its import as a data migration in the same PR.
 | `interface` | `telegram`, `rest_api` (`unknown` for an imported id of neither prefix) |
 | `agent_version` | the selected version; `NULL` = no selection (falls back to the parent conversation, then `NEW_CONVERSATION_PROFILE`) |
 | `session` | Telegram's /clear counter, the last part of a chat's context id; 0 until the first /clear |
+| `title` | the conversation's name on its platform (a Telegram forum topic's); `NULL` = unknown. Added by `0005` |
 | `created_at`, `updated_at` | |
 
 A row is created by its first write — an agent selected (`set_agent`, an upsert), a
 /clear (`bump_session`: one atomic upsert, so concurrent bumps each count), a REST
-thread created (`create`) — and reads treat a missing row as "no selection, session 0".
+thread created (`create`), a title recorded (`set_title`) — and reads treat a missing
+row as "no selection, session 0, no title".
 A REST thread is just its conversation: `POST /threads` creates `rest-<uuid>` bound to
 an agent, which `/chat/*` then runs on when a request names none; `DELETE` removes the
 row. `"default"`, the old "no selection" value, is never stored: every write turns it
@@ -99,6 +101,18 @@ into `NULL`. `migrate_conversations()` moves rows on deleted versions in one tra
 (`reassign_agents`), each only if it still has the version it was read with, so a
 selection made meanwhile by another process stands. The legacy `"default"` push target
 picks the oldest Telegram DM (`list_ids`: by `created_at`, then id).
+
+`set_title` is one upsert, like `set_agent`: it creates the row or overwrites its title;
+with `overwrite=False` it fills only a `NULL` title (the `ON CONFLICT` update has a
+`WHERE title IS NULL`), so there is no read-then-write race either way. Telegram writes
+it when the bot creates a topic (`resolve_context("new", topic_name=…)`), on the
+`forum_topic_created` and `forum_topic_edited` service messages (a rename; an
+icon-only edit has no name and is ignored), and — fill-only, in the background — from
+`reply_to_message.forum_topic_created` of a topic's messages, which names a topic
+created before titles were recorded (with its original name: a rename is never
+undone). A failed write is logged and dropped. `BaseInterface.conversation_info` reads
+it, with the conversation's link and kind (`topic`, `dm`, `other`). Migration `0005`
+added the column (where missing), with no data import.
 
 Migration `0002` created it and imported, without overwriting within the import:
 the `threads` rows (timestamps kept), then every `settings.json`
@@ -122,9 +136,21 @@ by `Harness.run()` through `aug/core/transcript.py` — one row per record:
 | `id` | big integer, autoincrement primary key: append order |
 | `conversation_id` | `BaseInterface.conversation_id`; no foreign key (most conversations have no `conversations` row) |
 | `context_id` | the session the record belongs to |
-| `kind` | `turn_started`, `turn_ended`, `tool_started`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed` |
+| `kind` | `turn_started`, `turn_ended`, `tool_started`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed`, `delivered` |
 | `at` | when the record was made (appended, not inserted: see below) |
 | `data` | the record's other fields, JSON (JSONB on PostgreSQL), as `json.dumps(..., default=str)` writes them |
+
+Platform message ids, as strings: `turn_started` has `message_ids`, the ids of the
+platform messages the turn was built from, in order (a merged or debounced batch's and
+an album's every one; `[]` on REST and for pushes and follow-ups without any; absent in
+records from before it). `delivered`, written by the Telegram interface (not the
+harness) once a turn's reply has been sent — interactive turns, agent pushes and
+scheduled tasks, unsolicited turns — has `message_ids`: the messages the reply went
+out as, text chunks and files, a message streamed by edits once; not typing, tool
+status, approval prompts or error notes. It is recorded under the session the turn ran
+in, in the conversation it was delivered to (an isolated push's session is its own).
+A forward push (no turn) writes none. Messages injected into a running turn are not
+recorded at all; those left over become a follow-up turn's `turn_started`.
 
 One index, `(conversation_id, id)`: a conversation's events in order, and its last
 ones (the B-tree scanned backwards). That is all the reflexes' read needs:

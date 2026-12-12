@@ -11,6 +11,7 @@ from typing import Any
 from aug.api.interfaces.base import (
     BaseInterface,
     ContentPart,
+    ConversationInfo,
     FileContent,
     IncomingMessage,
     TextContent,
@@ -29,6 +30,7 @@ from aug.core.harness import (
     TurnEnded,
     TurnStarted,
 )
+from aug.storage import conversations
 from aug.utils.storage import file_store
 
 logger = logging.getLogger(__name__)
@@ -153,6 +155,13 @@ class RestApiInterface(BaseInterface[_RestContext]):
     def conversation_id(self, context_id: str) -> str:
         """REST thread IDs are stable and client-chosen, so each is its own conversation."""
         return f"rest-{context_id}"
+
+    async def conversation_info(self, conversation_id: str) -> ConversationInfo:
+        """A REST thread has no link, and no title unless one was recorded."""
+        row = await conversations.get(conversation_id)
+        return ConversationInfo(
+            title=row.title if row is not None else None, link=None, kind="other"
+        )
 
     async def send_proactive(self, context_id: str, text: str) -> None:
         """No-op: REST has no push channel for forward-type pushes."""

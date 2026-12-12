@@ -3,11 +3,13 @@
 A conversation is keyed by ``BaseInterface.conversation_id`` — ``tg-<chat>``,
 ``tg-<chat>-topic-<n>``, ``rest-<thread>`` — and holds the agent version selected for
 it (``None``: no selection of its own, so it falls back), the interface it belongs to,
-and its ``session``: Telegram's /clear counter, which a chat's context id ends in.
+its ``session``: Telegram's /clear counter, which a chat's context id ends in, and
+its ``title``: its name on its platform (a Telegram forum topic's), ``None`` if unknown.
 
 Rows are created on their first write (an agent selected, a /clear, a REST thread
-created); a conversation without one reads as ``None`` from ``get`` and is absent from
-``get_many``, which callers treat exactly as "nothing selected, session 0".
+created, a title recorded); a conversation without one reads as ``None`` from ``get``
+and is absent from ``get_many``, which callers treat exactly as "nothing selected,
+session 0".
 
 ``"default"``, which meant "no selection" where selections lived before (settings.json,
 REST threads), is never stored: every function that writes an agent version stores
@@ -20,7 +22,7 @@ from datetime import datetime
 
 import sqlalchemy as sa
 
-from aug.storage import schema
+from aug.storage import schema, storable
 from aug.storage.database import get_database
 from aug.storage.dialects import insert_for
 from aug.storage.timestamps import now, utc
@@ -37,6 +39,7 @@ class Conversation:
     interface: str
     agent_version: str | None
     session: int
+    title: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -125,6 +128,35 @@ async def set_agent(conversation_id: str, interface: str, agent_version: str | N
         await session.execute(statement)
 
 
+async def set_title(
+    conversation_id: str, interface: str, title: str, *, overwrite: bool = True
+) -> None:
+    """Record ``title`` as the conversation's name on its platform, creating its row if
+    it has none. With ``overwrite=False`` an existing title is kept: only a row without
+    one gets ``title``. NUL and lone surrogates become U+FFFD (``storable``). One
+    statement either way, so concurrent writes never race a
+    read."""
+    table = schema.Conversation
+    database = get_database()
+    async with database.session() as session, session.begin():
+        stamp = await now(session)
+        statement = insert_for(database.engine.dialect.name)(table).values(
+            conversation_id=conversation_id,
+            interface=interface,
+            agent_version=None,
+            session=0,
+            title=storable.text(title),
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        statement = statement.on_conflict_do_update(
+            index_elements=[table.conversation_id],
+            set_={"title": statement.excluded.title, "updated_at": stamp},
+            where=None if overwrite else table.title.is_(None),
+        )
+        await session.execute(statement)
+
+
 async def bump_session(conversation_id: str, interface: str) -> int:
     """Add one to the conversation's session counter, creating its row (at 1) if it has
     none, and return the new value. One atomic statement: concurrent bumps each count."""
@@ -205,6 +237,7 @@ def _record(row: schema.Conversation) -> Conversation:
         interface=row.interface,
         agent_version=row.agent_version,
         session=row.session,
+        title=row.title,
         created_at=utc(row.created_at),
         updated_at=utc(row.updated_at),
     )

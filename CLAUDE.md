@@ -292,7 +292,9 @@ async with update_settings() as s:
 Anything a user picks *for the place they are talking in* is a column of the
 `conversations` table (`aug/storage/conversations.py`), one row per conversation ID:
 today the agent version (`NULL`: no selection), Telegram's /clear counter and the
-live-location throttle (`aug/storage/locations.py`). It is not in `settings.json` (migration `0002` imported the old `conversations` block from there).
+live-location throttle (`aug/storage/locations.py`); the table also records the
+conversation's title on its platform (a Telegram topic's name), which
+`BaseInterface.conversation_info()` returns with its link and kind. It is not in `settings.json` (migration `0002` imported the old `conversations` block from there).
 
 Rules:
 - The conversation ID comes from `BaseInterface.conversation_id(context_id)` — every
