@@ -89,7 +89,7 @@ async def test_upgrade_on_empty_database_matches_metadata(database: Database) ->
         assert await conn.run_sync(schema_differences) == []
         assert set(await conn.run_sync(_table_names)) == _AUG_TABLES | {"alembic_version"}
         assert (await conn.execute(text("SELECT version_num FROM alembic_version"))).all() == [
-            ("0004",)
+            ("0005",)
         ]
 
 
@@ -333,7 +333,7 @@ async def test_generated_migration_applies_on_sqlite(
     await database.migrate()
 
     assert path == versions / path.name
-    assert path.name.startswith("0005_")
+    assert path.name.startswith("0006_")
     source = path.read_text()
     assert "postgres_only('gen_random_uuid()')" in source
     assert "sa.func.now()" in source

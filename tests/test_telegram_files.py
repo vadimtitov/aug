@@ -34,6 +34,7 @@ def _message(**media) -> MagicMock:
     msg.text = None
     msg.caption = None
     msg.forward_origin = None
+    msg.reply_to_message = None
     msg.media_group_id = None
     msg.message_thread_id = None
     for key, value in media.items():
@@ -268,6 +269,7 @@ async def test_a_message_sent_with_an_album_joins_its_turn(interface):
     [message] = turns
     assert sum(isinstance(p, FilePart) for p in message.parts) == 2
     assert "look at these" in message.text
+    assert message.message_ids == ["1", "2", "3"]  # the text, then the album's items
 
 
 async def test_an_album_item_routes_to_the_collector(interface):

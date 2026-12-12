@@ -606,6 +606,45 @@ async def test_concurrent_bumps_each_count(store: Database) -> None:
     assert (await conversations.get("tg-1")).session == bumps  # type: ignore[union-attr]
 
 
+async def test_set_title_creates_the_row_then_overwrites_the_title(store: Database) -> None:
+    await conversations.set_title("tg--1001234567890-topic-7", "telegram", "Trip plans")
+    created = await conversations.get("tg--1001234567890-topic-7")
+    assert created is not None
+    assert (created.interface, created.title) == ("telegram", "Trip plans")
+    assert (created.agent_version, created.session) == (None, 0)
+
+    await conversations.set_agent("tg--1001234567890-topic-7", "telegram", "v13_kimi")
+    await conversations.set_title("tg--1001234567890-topic-7", "telegram", "Renamed")
+
+    updated = await conversations.get("tg--1001234567890-topic-7")
+    assert updated is not None
+    assert (updated.title, updated.agent_version) == ("Renamed", "v13_kimi")
+
+
+async def test_set_title_without_overwrite_only_fills_a_missing_title(store: Database) -> None:
+    # No row yet: created with the title.
+    await conversations.set_title("tg--1001234567890-topic-7", "telegram", "First", overwrite=False)
+    assert (await conversations.get("tg--1001234567890-topic-7")).title == "First"  # type: ignore[union-attr]
+
+    # A title already: kept.
+    await conversations.set_title("tg--1001234567890-topic-7", "telegram", "Other", overwrite=False)
+    assert (await conversations.get("tg--1001234567890-topic-7")).title == "First"  # type: ignore[union-attr]
+
+    # A row without a title (an agent selected): filled, the selection kept.
+    await conversations.set_agent("tg--1001234567890-topic-8", "telegram", "v13_kimi")
+    await conversations.set_title(
+        "tg--1001234567890-topic-8", "telegram", "Filled", overwrite=False
+    )
+    row = await conversations.get("tg--1001234567890-topic-8")
+    assert row is not None
+    assert (row.title, row.agent_version) == ("Filled", "v13_kimi")
+
+
+async def test_a_new_conversation_has_no_title(store: Database) -> None:
+    await conversations.create("rest-1", "rest_api", "v13_kimi")
+    assert (await conversations.get("rest-1")).title is None  # type: ignore[union-attr]
+
+
 async def test_get_many_returns_only_the_rows_that_exist(store: Database) -> None:
     await conversations.set_agent("tg--100", "telegram", "v13_kimi")
     await conversations.bump_session("tg-5", "telegram")

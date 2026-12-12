@@ -256,6 +256,7 @@ class Harness(ABC):
                 attended=turn.attended,
                 user_id=message.sender.user_id,
                 text=message.text,
+                message_ids=message.message_ids,
                 files=[
                     await file_record(p.path, p.media_type, p.filename)
                     for p in message.parts

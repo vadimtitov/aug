@@ -60,6 +60,9 @@ Part = TextPart | FilePart
 class Message:
     parts: list[Part]
     sender: Sender
+    # The platform's ids of the messages this one was built from, in order (several for
+    # merged messages and albums; none where the platform has no ids, e.g. REST).
+    message_ids: list[str] = field(default_factory=list)
 
     @property
     def text(self) -> str:

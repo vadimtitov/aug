@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from aug.api.interfaces.base import BaseInterface, IncomingMessage
+from aug.api.interfaces.base import BaseInterface, ConversationInfo, IncomingMessage
 from aug.api.interfaces.rest import RestApiInterface, _frame
 from aug.api.interfaces.telegram.status import _StatusMixin, render_status
 from aug.api.routers.chat import router as chat_router
@@ -60,6 +60,9 @@ class _Interface(BaseInterface[list[str]]):
 
     def conversation_id(self, context_id: str) -> str:
         return context_id
+
+    async def conversation_info(self, conversation_id: str) -> ConversationInfo:
+        return ConversationInfo(title=None, link=None, kind="other")
 
     async def send_proactive(self, context_id: str, text: str) -> None:
         pass

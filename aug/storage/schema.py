@@ -76,7 +76,8 @@ class Conversation(Base):
     version selected for it (``NULL``: none, so it falls back), Telegram's /clear
     counter (``session``, part of a chat's context id), and the throttle on agent runs
     a shared location starts (``aug/storage/locations.py``): when the last one started
-    (``NULL``: never) and the least seconds between two (``NULL``: the default)."""
+    (``NULL``: never) and the least seconds between two (``NULL``: the default), and its
+    name on its platform (``title``, e.g. a Telegram forum topic's; ``NULL``: unknown)."""
 
     __tablename__ = "conversations"
 
@@ -88,6 +89,7 @@ class Conversation(Base):
     updated_at: Mapped[datetime]
     location_run_at: Mapped[datetime | None]
     location_throttle_seconds: Mapped[int | None]
+    title: Mapped[str | None]
 
 
 class Location(Base):
