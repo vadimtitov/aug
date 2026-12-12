@@ -356,12 +356,11 @@ class BaseInterface[ContextT](ABC):
         """Reserve a location-triggered agent run for *context_id*'s conversation.
 
         Returns True and stamps the throttle if enough time has passed since the last
-        such run, False if the update should be recorded but not woken on.  Only for
-        runs the location itself triggers — injecting into a run that is already going
-        is free and should not consume the throttle.  Atomic: of concurrent claims
-        exactly one wins.  When the database fails (any error) a warning is logged and
-        False returned: a missed wake is cheaper than one per update.  Holds no lock
-        while it waits, like ``record_location``.
+        such run, False if the update should be recorded but not woken on.  Applies
+        whether or not a run is going: an injection wakes the agent as a new turn does.
+        Atomic: of concurrent claims exactly one wins.  When the database fails (any
+        error) a warning is logged and False returned: a missed wake is cheaper than one
+        per update.  Holds no lock while it waits, like ``record_location``.
         """
         try:
             return await locations.claim_run(self.conversation_id(context_id), self.name)
@@ -372,12 +371,10 @@ class BaseInterface[ContextT](ABC):
     async def stamp_location_run(self, context_id: str) -> None:
         """Record that a location is starting an agent run now, throttle or no throttle.
 
-        The decision to run has already been made by the time this is called — a first
-        share, or an update that won the race against a run finishing — so the clock
-        still has to be reset, or the very next update wakes the agent again.  When the
-        database fails (any error) a warning is logged and the run goes ahead
-        unstamped.  Called after the routing lock is released, so a slow database never
-        holds up routing for the conversation.
+        New turns stamp here, first shares included.  Injections are not stamped here;
+        an edited live update was already stamped by its claim.  When the database fails
+        (any error) a warning is logged and the run goes ahead unstamped.  Called after
+        the routing lock is released, so a slow database never holds up routing.
         """
         try:
             await locations.stamp_run(self.conversation_id(context_id), self.name)
@@ -433,11 +430,9 @@ class BaseInterface[ContextT](ABC):
             ):
                 return
 
-            # A location is about to start a run: the decision is taken here, under
-            # the lock, since the caller's check happened before preprocessing and the
-            # run it saw may since have finished.  Covers the first share too, which
-            # never passes such a check.  The throttle is stamped once the lock is
-            # released: the database may be slow, and routing must not wait on it.
+            # New turns stamp here, first shares included; injections returned above,
+            # and edited live updates were already stamped by their claim.  Stamped
+            # after the lock is released: the database may be slow.
             stamp = located
 
             # No turn in flight — buffer for the debounce window (or fire at once).
