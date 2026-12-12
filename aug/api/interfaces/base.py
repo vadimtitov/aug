@@ -134,6 +134,14 @@ class LocationContent(BaseModel):
 ContentPart = TextContent | FileContent | LocationContent
 
 
+class ConversationInfo(BaseModel, frozen=True):
+    """A conversation on its platform: its title, a link, direct (one-to-one with the bot)."""
+
+    title: str | None
+    link: str | None
+    direct: bool
+
+
 class IncomingMessage(BaseModel):
     """Incoming message after translation from platform-specific input."""
 
@@ -145,6 +153,9 @@ class IncomingMessage(BaseModel):
     # Platform id of the person who sent this.  Distinct from sender_id, which addresses
     # a place: in a group chat many user_ids share one sender_id.
     user_id: str = ""
+    # Platform ids of the messages this was translated from, in order (an album's every
+    # message).  Strings, so the field stays platform-neutral; empty where there are none.
+    message_ids: list[str] = []
 
 
 async def store_file(
@@ -220,6 +231,11 @@ class BaseInterface[ContextT](ABC):
         (a DM, a forum topic, a REST thread), and must be unique across
         interfaces so keys from different frontends never collide.
         """
+
+    @abstractmethod
+    async def conversation_info(self, conversation_id: str) -> ConversationInfo:
+        """Return the name, link and kind of the conversation *conversation_id* (a key
+        from ``conversation_id``) on this interface's platform."""
 
     @abstractmethod
     async def send_proactive(self, context_id: str, text: str) -> None:
@@ -627,7 +643,8 @@ def _merge_messages(messages: list[Message]) -> Message:
     if len(messages) == 1:
         return messages[0]
     parts = [part for m in messages for part in m.parts]
-    return Message(parts=parts, sender=messages[0].sender)
+    message_ids = [message_id for m in messages for message_id in m.message_ids]
+    return Message(parts=parts, sender=messages[0].sender, message_ids=message_ids)
 
 
 async def _collect(stream: AsyncIterator[HarnessEvent]) -> str:
@@ -667,7 +684,9 @@ async def _preprocess(incoming: IncomingMessage) -> Message:
             text = await _geocode(part.latitude, part.longitude, part.sender_name)
             parts.append(TextPart(text=text))
     return Message(
-        parts=parts, sender=Sender(interface=incoming.interface, user_id=incoming.user_id)
+        parts=parts,
+        sender=Sender(interface=incoming.interface, user_id=incoming.user_id),
+        message_ids=list(incoming.message_ids),
     )
 
 

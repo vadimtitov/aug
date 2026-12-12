@@ -13,7 +13,7 @@ from aug.storage import conversations
 # Matches a non-topic thread ID: tg-{chat_id}-{session}.
 _CHAT_THREAD_RE = re.compile(r"^tg-(-?\d+)-(\d+)$")
 # Matches a forum-topic conversation key: tg-{chat_id}-topic-{topic_id}.
-_TOPIC_CONVERSATION_RE = re.compile(r"^tg-(-?\d+)-topic-\d+$")
+_TOPIC_CONVERSATION_RE = re.compile(r"^tg-(-?\d+)-topic-(\d+)$")
 # Matches a plain-chat conversation key: tg-{chat_id}.
 _CHAT_CONVERSATION_RE = re.compile(r"^tg-(-?\d+)$")
 
@@ -90,3 +90,10 @@ def parse_chat_conversation(conversation_id: str) -> int | None:
     """
     m = _CHAT_CONVERSATION_RE.match(conversation_id)
     return int(m.group(1)) if m else None
+
+
+def parse_topic_conversation(conversation_id: str) -> tuple[int, int] | None:
+    """Return ``(chat_id, topic_id)`` of a forum-topic conversation key, or None if it
+    isn't one."""
+    m = _TOPIC_CONVERSATION_RE.match(conversation_id)
+    return (int(m.group(1)), int(m.group(2))) if m else None

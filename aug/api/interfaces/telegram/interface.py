@@ -16,6 +16,7 @@ import io
 import logging
 import re
 import subprocess
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -58,6 +59,7 @@ from tenacity import (
 from aug.api.interfaces.base import (
     BaseInterface,
     ContentPart,
+    ConversationInfo,
     IncomingMessage,
     LocationContent,
     TextContent,
@@ -75,6 +77,7 @@ from aug.api.interfaces.telegram.utils import (
     get_parent_conversation_id,
     is_allowed,
     parse_chat_conversation,
+    parse_topic_conversation,
     restricted,
 )
 from aug.config import get_settings
@@ -91,6 +94,7 @@ from aug.core.harness import (
     ToolProgress,
     ToolStarted,
     TurnEnded,
+    TurnStarted,
     pending_approvals,
 )
 from aug.core.jobs import job_runner
@@ -98,6 +102,7 @@ from aug.core.prompts import USER_FILE_FAILED, USER_FILE_TOO_LARGE
 from aug.core.registry import list_agents
 from aug.core.tools.approval import list_approvals, revoke_approval
 from aug.core.tools.display import format_tool
+from aug.core.transcript import Transcript
 from aug.storage import conversations
 from aug.utils.media import guess_media_type
 from aug.utils.skills import SKILLS_DIR, load_skills
@@ -115,6 +120,8 @@ _SILENT_TOOLS = {"respond_with_file"}
 # slower than the answer text since they may compete for the chat's edit budget.
 _TOOL_EDIT_THROTTLE = 3.0
 _ANSWER_EDIT_THROTTLE = 2.0
+_MAX_TITLE_WRITES = 16  # title writes in flight at once; more are dropped
+_MAX_TITLED = 1024  # topic conversations remembered as titled
 
 # Approval buttons carry ap:{request id}:{code}; the request itself stays server-side.
 _APPROVAL_CODES = {
@@ -214,6 +221,21 @@ class _AlbumCollector:
             album.done.set()
 
 
+class _SentMessages:
+    """The ids of the messages a turn's reply went out as, in the order sent; a message
+    edited in place (a streamed answer) counts once."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    def add(self, message: Message | None) -> None:
+        if message is None:
+            return
+        message_id = str(message.message_id)
+        if message_id not in self.ids:
+            self.ids.append(message_id)
+
+
 _TG_MAX_LEN = MessageLimit.MAX_TEXT_LENGTH
 _SECRET_NAME, _SECRET_VALUE = range(2)
 # Chats where sendMessageDraft is not supported — learned at runtime, reset on restart
@@ -230,6 +252,12 @@ class TelegramInterface(
         super().__init__()
         self._bot_app = None
         self._albums = _AlbumCollector(self._handle_album)
+        # Topic conversations known to have a title, most recent last: the backfill
+        # skips them.  Forgetting one only costs a write the database ignores.
+        self._titled: OrderedDict[str, None] = OrderedDict()
+        # Title writes in flight, one per conversation, held so they are not
+        # garbage-collected.
+        self._title_writes: dict[str, asyncio.Task[None]] = {}
 
     # ------------------------------------------------------------------
     # BaseInterface implementation
@@ -247,6 +275,11 @@ class TelegramInterface(
             return None
 
         context_id = await get_context_id(chat_id, topic_id=msg.message_thread_id)
+        # A topic's messages reply to its opening service message, which names it: fill
+        # in the title of a topic created before titles were recorded.
+        opening = msg.reply_to_message
+        if opening is not None and opening.forum_topic_created is not None:
+            self._fill_title_soon(context_id, opening.forum_topic_created.name)
 
         parts: list[ContentPart] = []
         if media := _media_of(msg):
@@ -276,6 +309,7 @@ class TelegramInterface(
             context_id=context_id,
             agent_version=await self.get_agent_version(context_id),
             user_id=str(user_id),
+            message_ids=[str(msg.message_id)],
         )
 
     async def send_stream(self, stream: AsyncIterator[HarnessEvent], context: Update) -> None:
@@ -306,6 +340,10 @@ class TelegramInterface(
         stream_completed_normally = False
         turn_failed = False
         spinner_stop = asyncio.Event()
+        # What the turn's reply is: the session it ran in, the messages its text and
+        # files went out as (recorded as ``delivered`` once it is over).
+        turn_context_id: str | None = None
+        sent = _SentMessages()
 
         async def _push_tool_draft() -> None:
             nonlocal spin_tick, use_draft, tool_status_msg, last_tool_edit
@@ -399,6 +437,9 @@ class TelegramInterface(
         try:
             async for event in stream:
                 match event:
+                    case TurnStarted(context_id=started):
+                        turn_context_id = started
+
                     case TextDelta(text=delta, parent_id=None) if delta:
                         if tool_entries:
                             await _finalize_tool_draft()
@@ -439,6 +480,7 @@ class TelegramInterface(
                                         link_preview_options=_NO_PREVIEW,
                                         disable_notification=True,
                                     )
+                                    sent.add(stream_msg)
                                     last_stream_edit = asyncio.get_running_loop().time()
                         else:
                             # No-draft chats: stream the answer via editMessageText, but at
@@ -452,6 +494,7 @@ class TelegramInterface(
                                     link_preview_options=_NO_PREVIEW,
                                     disable_notification=True,
                                 )
+                                sent.add(stream_msg)
                                 last_stream_edit = now
                             elif now - last_stream_edit >= _ANSWER_EDIT_THROTTLE:
                                 try:
@@ -492,12 +535,14 @@ class TelegramInterface(
                                     )
                             else:
                                 try:
-                                    await _reply_text_with_retry(
-                                        msg,  # type: ignore[arg-type]
-                                        _to_html(accumulated_text),
-                                        parse_mode="HTML",
-                                        link_preview_options=_NO_PREVIEW,
-                                        disable_notification=True,
+                                    sent.add(
+                                        await _reply_text_with_retry(
+                                            msg,  # type: ignore[arg-type]
+                                            _to_html(accumulated_text),
+                                            parse_mode="HTML",
+                                            link_preview_options=_NO_PREVIEW,
+                                            disable_notification=True,
+                                        )
                                     )
                                 except Exception:
                                     logger.debug("pre-tool commit failed", exc_info=True)
@@ -539,7 +584,7 @@ class TelegramInterface(
                     case FileEmitted() as file:
                         # Sent as soon as it is made, a subagent's included.
                         topic_id = msg.message_thread_id  # type: ignore[union-attr]
-                        await _deliver_file(bot, chat_id, topic_id, file, silent=True)
+                        sent.add(await _deliver_file(bot, chat_id, topic_id, file, silent=True))
 
                     case ApprovalRequested(id=approval_id, request=request):
                         prompt = await self._send_approval_prompt(msg, approval_id, request)  # type: ignore[arg-type]
@@ -619,20 +664,24 @@ class TelegramInterface(
                                 logger.debug("Final plain edit also failed", exc_info=True)
                         stream_msg = None
                     try:
-                        await _reply_text_with_retry(
-                            msg,  # type: ignore[arg-type]
-                            html,
-                            parse_mode="HTML",
-                            link_preview_options=_NO_PREVIEW,
-                            disable_notification=not is_last,
+                        sent.add(
+                            await _reply_text_with_retry(
+                                msg,  # type: ignore[arg-type]
+                                html,
+                                parse_mode="HTML",
+                                link_preview_options=_NO_PREVIEW,
+                                disable_notification=not is_last,
+                            )
                         )
                     except BadRequest:
                         logger.warning("Failed to send HTML, falling back to plain", exc_info=True)
-                        await _reply_text_with_retry(
-                            msg,  # type: ignore[arg-type]
-                            chunk,
-                            link_preview_options=_NO_PREVIEW,
-                            disable_notification=not is_last,
+                        sent.add(
+                            await _reply_text_with_retry(
+                                msg,  # type: ignore[arg-type]
+                                chunk,
+                                link_preview_options=_NO_PREVIEW,
+                                disable_notification=not is_last,
+                            )
                         )
 
             stream_completed_normally = True
@@ -654,6 +703,8 @@ class TelegramInterface(
                     await _finalize_tool_draft()
                 except Exception:
                     logger.debug("error tool draft finalize failed", exc_info=True)
+            if turn_context_id is not None:
+                self._record_delivered(turn_context_id, turn_context_id, sent)
 
     async def send_message(self, message: str, context: Update) -> None:
         for chunk in _chunk(message):
@@ -699,11 +750,11 @@ class TelegramInterface(
                 raise ValueError("chat_id is required when context_id='new'")
             if not self._bot_app:
                 raise RuntimeError("Telegram bot is not running")
-            topic = await self._bot_app.bot.create_forum_topic(
-                chat_id=chat_id,
-                name=topic_name or "New Topic",
-            )
-            return await get_context_id(chat_id, topic_id=topic.message_thread_id)
+            name = topic_name or "New Topic"
+            topic = await self._bot_app.bot.create_forum_topic(chat_id=chat_id, name=name)
+            context_id = await get_context_id(chat_id, topic_id=topic.message_thread_id)
+            self._write_title_soon(context_id, name)
+            return context_id
 
         return context_id
 
@@ -712,6 +763,19 @@ class TelegramInterface(
 
     def parent_conversation_id(self, conversation_id: str) -> str | None:
         return get_parent_conversation_id(conversation_id)
+
+    async def conversation_info(self, conversation_id: str) -> ConversationInfo:
+        """A forum topic links to ``https://t.me/c/<chat>/<topic>``; a DM and a group's
+        plain chat have no link of their own."""
+        row = await conversations.get(conversation_id)
+        title = row.title if row is not None else None
+        topic = parse_topic_conversation(conversation_id)
+        if topic is not None:
+            chat_id, topic_id = topic
+            return ConversationInfo(title=title, link=_topic_link(chat_id, topic_id), direct=False)
+        chat_id = parse_chat_conversation(conversation_id)
+        direct = chat_id is not None and chat_id > 0
+        return ConversationInfo(title=title, link=None, direct=direct)
 
     async def send_proactive(self, context_id: str, text: str) -> None:
         """Send *text* to *context_id* without an agent turn.
@@ -760,33 +824,54 @@ class TelegramInterface(
         last_draft_time = 0.0
         stream_msg = None
         last_stream_edit = 0.0
+        # The session the turn ran in (an isolated push runs in one of its own) and the
+        # messages its reply went out as.
+        turn_context_id = context_id
+        sent = _SentMessages()
 
-        async for event in stream:
-            match event:
-                case TextDelta(text=delta, parent_id=None) if delta:
-                    accumulated_text += delta
-                    now = asyncio.get_running_loop().time()
-                    if use_draft:
-                        if now - last_draft_time >= 0.3:
-                            try:
-                                await bot.send_message_draft(
-                                    chat_id=chat_id,
-                                    draft_id=1,
-                                    text=_draft_preview(accumulated_text),
-                                    message_thread_id=topic_id,
-                                )
-                                last_draft_time = now
-                            except Exception as e:
-                                if isinstance(e, BadRequest) and "peer_invalid" in str(e).lower():
-                                    _no_draft_chats.add(chat_id)
-                                else:
-                                    logger.warning(
-                                        "proactive sendMessageDraft failed chat_id=%d,"
-                                        " falling back to editMessageText",
-                                        chat_id,
-                                        exc_info=True,
+        try:
+            async for event in stream:
+                match event:
+                    case TurnStarted(context_id=started):
+                        turn_context_id = started
+                    case TextDelta(text=delta, parent_id=None) if delta:
+                        accumulated_text += delta
+                        now = asyncio.get_running_loop().time()
+                        if use_draft:
+                            if now - last_draft_time >= 0.3:
+                                try:
+                                    await bot.send_message_draft(
+                                        chat_id=chat_id,
+                                        draft_id=1,
+                                        text=_draft_preview(accumulated_text),
+                                        message_thread_id=topic_id,
                                     )
-                                use_draft = False
+                                    last_draft_time = now
+                                except Exception as e:
+                                    if (
+                                        isinstance(e, BadRequest)
+                                        and "peer_invalid" in str(e).lower()
+                                    ):
+                                        _no_draft_chats.add(chat_id)
+                                    else:
+                                        logger.warning(
+                                            "proactive sendMessageDraft failed chat_id=%d,"
+                                            " falling back to editMessageText",
+                                            chat_id,
+                                            exc_info=True,
+                                        )
+                                    use_draft = False
+                                    stream_msg = await bot.send_message(
+                                        chat_id=chat_id,
+                                        text=_draft_preview(accumulated_text),
+                                        message_thread_id=topic_id,
+                                        disable_notification=True,
+                                        link_preview_options=_NO_PREVIEW,
+                                    )
+                                    sent.add(stream_msg)
+                                    last_stream_edit = asyncio.get_running_loop().time()
+                        else:
+                            if stream_msg is None:
                                 stream_msg = await bot.send_message(
                                     chat_id=chat_id,
                                     text=_draft_preview(accumulated_text),
@@ -794,73 +879,71 @@ class TelegramInterface(
                                     disable_notification=True,
                                     link_preview_options=_NO_PREVIEW,
                                 )
-                                last_stream_edit = asyncio.get_running_loop().time()
-                    else:
-                        if stream_msg is None:
-                            stream_msg = await bot.send_message(
+                                sent.add(stream_msg)
+                                last_stream_edit = now
+                            elif now - last_stream_edit >= _ANSWER_EDIT_THROTTLE:
+                                try:
+                                    await stream_msg.edit_text(
+                                        _draft_preview(accumulated_text),
+                                        link_preview_options=_NO_PREVIEW,
+                                    )
+                                    last_stream_edit = now
+                                except RetryAfter as e:
+                                    last_stream_edit = now + e.retry_after
+                                except Exception:
+                                    logger.debug("proactive stream edit failed", exc_info=True)
+                    case FileEmitted() as file:
+                        files.append(file)
+
+            if accumulated_text:
+                for i, chunk in enumerate(_chunk(accumulated_text)):
+                    html = _to_html(chunk)
+                    if i == 0 and stream_msg is not None:
+                        try:
+                            await stream_msg.edit_text(
+                                html, parse_mode="HTML", link_preview_options=_NO_PREVIEW
+                            )
+                            stream_msg = None
+                            continue
+                        except Exception:
+                            logger.debug("proactive final edit failed, sending new", exc_info=True)
+                        stream_msg = None
+                    try:
+                        sent.add(
+                            await bot.send_message(
                                 chat_id=chat_id,
-                                text=_draft_preview(accumulated_text),
+                                text=html,
+                                parse_mode="HTML",
                                 message_thread_id=topic_id,
-                                disable_notification=True,
                                 link_preview_options=_NO_PREVIEW,
                             )
-                            last_stream_edit = now
-                        elif now - last_stream_edit >= _ANSWER_EDIT_THROTTLE:
-                            try:
-                                await stream_msg.edit_text(
-                                    _draft_preview(accumulated_text),
-                                    link_preview_options=_NO_PREVIEW,
-                                )
-                                last_stream_edit = now
-                            except RetryAfter as e:
-                                last_stream_edit = now + e.retry_after
-                            except Exception:
-                                logger.debug("proactive stream edit failed", exc_info=True)
-                case FileEmitted() as file:
-                    files.append(file)
-
-        if accumulated_text:
-            for i, chunk in enumerate(_chunk(accumulated_text)):
-                html = _to_html(chunk)
-                if i == 0 and stream_msg is not None:
-                    try:
-                        await stream_msg.edit_text(
-                            html, parse_mode="HTML", link_preview_options=_NO_PREVIEW
-                        )
-                        stream_msg = None
-                        continue
-                    except Exception:
-                        logger.debug("proactive final edit failed, sending new", exc_info=True)
-                    stream_msg = None
-                try:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=html,
-                        parse_mode="HTML",
-                        message_thread_id=topic_id,
-                        link_preview_options=_NO_PREVIEW,
-                    )
-                except Exception:
-                    logger.warning(
-                        "send_proactive_stream HTML failed chat_id=%d, retrying plain",
-                        chat_id,
-                        exc_info=True,
-                    )
-                    try:
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=chunk,
-                            message_thread_id=topic_id,
                         )
                     except Exception:
-                        logger.exception(
-                            "send_proactive_stream plain fallback failed chat_id=%d, chunk skipped",
+                        logger.warning(
+                            "send_proactive_stream HTML failed chat_id=%d, retrying plain",
                             chat_id,
+                            exc_info=True,
                         )
+                        try:
+                            sent.add(
+                                await bot.send_message(
+                                    chat_id=chat_id,
+                                    text=chunk,
+                                    message_thread_id=topic_id,
+                                )
+                            )
+                        except Exception:
+                            logger.exception(
+                                "send_proactive_stream plain fallback failed chat_id=%d,"
+                                " chunk skipped",
+                                chat_id,
+                            )
 
-        # After the text: a push reads as a message with its files attached.
-        for file in files:
-            await _deliver_file(bot, chat_id, topic_id, file, silent=False)
+            # After the text: a push reads as a message with its files attached.
+            for file in files:
+                sent.add(await _deliver_file(bot, chat_id, topic_id, file, silent=False))
+        finally:
+            self._record_delivered(context_id, turn_context_id, sent)
 
     async def _send_approval_prompt(
         self, msg: Message, approval_id: str, request: ApprovalRequest
@@ -963,6 +1046,13 @@ class TelegramInterface(
                 "cancel",
                 self._cancel_sign_ins,
                 filters=self.claude_login_waiting | self.codex_login_waiting,
+            )
+        )
+        # Topic service messages carry no text or media: no handler below takes them.
+        bot_app.add_handler(
+            MessageHandler(
+                filters.StatusUpdate.FORUM_TOPIC_CREATED | filters.StatusUpdate.FORUM_TOPIC_EDITED,
+                self._handle_topic_title,
             )
         )
         bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_text))
@@ -1075,7 +1165,85 @@ class TelegramInterface(
             elif result is not None:
                 # Each item repeats a forward's "[Forwarded from …]"; keep it once.
                 parts.extend(p for p in result.parts if p not in parts)
-        await self.handle(incoming[0].model_copy(update={"parts": parts}), updates[0])
+        # Every item's id, failed ones included: the turn was built from all of them.
+        message_ids = [str(u.message.message_id) for u in updates]  # type: ignore[union-attr]
+        await self.handle(
+            incoming[0].model_copy(update={"parts": parts, "message_ids": message_ids}),
+            updates[0],
+        )
+
+    @restricted
+    async def _handle_topic_title(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A forum topic created or renamed (by hand or by anyone allowed): record its
+        name, and nothing else.  An edit that only changed the icon has no name."""
+        msg = update.effective_message
+        if msg is None or update.effective_chat is None:
+            return
+        if msg.forum_topic_created is not None:
+            name: str | None = msg.forum_topic_created.name
+            topic_id = msg.message_thread_id or msg.message_id
+        elif msg.forum_topic_edited is not None:
+            name = msg.forum_topic_edited.name
+            topic_id = msg.message_thread_id
+        else:
+            return
+        if not name or topic_id is None:
+            return
+        context_id = await get_context_id(update.effective_chat.id, topic_id=topic_id)
+        await self._record_title(context_id, name)
+
+    async def _record_title(self, context_id: str, title: str, *, overwrite: bool = True) -> None:
+        """Store *title* as the name of *context_id*'s conversation (with
+        ``overwrite=False`` only if it has none).  Never raises: a failed write is logged
+        and dropped."""
+        conversation_id = self.conversation_id(context_id)
+        try:
+            await conversations.set_title(conversation_id, self.name, title, overwrite=overwrite)
+        except Exception as e:  # never CancelledError: a BaseException
+            logger.warning("title not stored for %s: %r", conversation_id, e)
+            return
+        self._titled[conversation_id] = None
+        self._titled.move_to_end(conversation_id)
+        if len(self._titled) > _MAX_TITLED:
+            self._titled.popitem(last=False)
+
+    def _fill_title_soon(self, context_id: str, title: str) -> None:
+        """Fill in *context_id*'s title in the background, unless it has one: the
+        message that named it is on its way to a turn and must not wait for the write."""
+        if title and self.conversation_id(context_id) not in self._titled:
+            self._write_title_soon(context_id, title, overwrite=False)
+
+    def _write_title_soon(self, context_id: str, title: str, *, overwrite: bool = True) -> None:
+        """Run ``_record_title`` in the background.  Dropped when a write for the same
+        conversation is already pending, or (with a warning) when too many are."""
+        conversation_id = self.conversation_id(context_id)
+        if conversation_id in self._title_writes:
+            return
+        if len(self._title_writes) >= _MAX_TITLE_WRITES:
+            logger.warning("title not stored for %s: too many writes pending", conversation_id)
+            return
+        task = asyncio.create_task(self._record_title(context_id, title, overwrite=overwrite))
+        self._title_writes[conversation_id] = task
+        task.add_done_callback(lambda t: self._title_write_done(conversation_id, t))
+
+    def _title_write_done(self, conversation_id: str, task: asyncio.Task[None]) -> None:
+        self._title_writes.pop(conversation_id, None)
+        if not task.cancelled() and (e := task.exception()) is not None:
+            logger.warning("title not stored for %s: %r", conversation_id, e)
+
+    def _record_delivered(
+        self, delivered_to: str, turn_context_id: str, sent: _SentMessages
+    ) -> None:
+        """Record the ids a turn's reply went out as, in *delivered_to*'s conversation
+        under the turn's own session.  Never raises or waits."""
+        if not sent.ids:
+            return
+        try:
+            Transcript(self.conversation_id(delivered_to)).append(
+                "delivered", turn_context_id, message_ids=list(sent.ids)
+            )
+        except Exception as e:
+            logger.warning("delivered not recorded for %s: %r", turn_context_id, e)
 
     async def _before_turn(self, context_id: str) -> None:
         # A message sent with an album waits for it, so both make one turn.
@@ -1506,10 +1674,11 @@ async def _close_approval_prompt(prompt: Message, text: str) -> None:
 
 async def _deliver_file(
     bot, chat_id: int, topic_id: int | None, file: FileEmitted, *, silent: bool
-) -> None:
-    """Send *file*; if that fails, tell the chat instead of dropping it silently."""
+) -> Message | None:
+    """Send *file* and return the message it went out as; if that fails, tell the chat
+    instead of dropping it silently, and return None."""
     try:
-        await _send_file(bot, chat_id, topic_id, file, silent=silent)
+        return await _send_file(bot, chat_id, topic_id, file, silent=silent)
     except Exception:
         logger.warning(
             "file send failed id=%s type=%s", file.file_id, file.media_type, exc_info=True
@@ -1520,11 +1689,12 @@ async def _deliver_file(
                 text=_FILE_SEND_FAILED.format(filename=file.filename),
                 message_thread_id=topic_id,
             )
+        return None
 
 
 async def _send_file(
     bot, chat_id: int, topic_id: int | None, file: FileEmitted, *, silent: bool
-) -> None:
+) -> Message:
     """Send *file* the way its media type shows best: as a photo, voice note, audio,
     video, animation or document.  A file Telegram refuses in that form (a photo too
     large, say) goes again as a document."""
@@ -1538,12 +1708,12 @@ async def _send_file(
         "filename": file.filename,
     }
     try:
-        await _upload(getattr(bot, method), **{field: data}, **kwargs)
+        return await _upload(getattr(bot, method), **{field: data}, **kwargs)
     except BadRequest:
         if method == "send_document":
             raise
         logger.info("%s refused id=%s, sending as a document", method, file.file_id)
-        await _upload(bot.send_document, document=data, **kwargs)
+        return await _upload(bot.send_document, document=data, **kwargs)
 
 
 @retry(
@@ -1555,8 +1725,8 @@ async def _send_file(
     wait=_flood_wait,
     reraise=True,
 )
-async def _upload(send: Callable[..., Awaitable[Message]], **kwargs) -> None:
-    await send(**kwargs)
+async def _upload(send: Callable[..., Awaitable[Message]], **kwargs) -> Message:
+    return await send(**kwargs)
 
 
 def _send_method(media_type: str) -> tuple[str, str]:
@@ -1716,6 +1886,11 @@ def _parse_context_id(context_id: str) -> tuple[int, int | None]:
     chat_id = int(m.group(1))
     topic_id = int(m.group(2)) if m.group(2) is not None else None
     return chat_id, topic_id
+
+
+def _topic_link(chat_id: int, topic_id: int) -> str:
+    """The t.me link of a forum topic: its supergroup's id without the ``-100``."""
+    return f"https://t.me/c/{str(chat_id).removeprefix('-100')}/{topic_id}"
 
 
 def _forward_sender(msg: Message) -> str | None:
