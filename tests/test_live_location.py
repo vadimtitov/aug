@@ -553,6 +553,7 @@ async def test_active_run_takes_an_unthrottled_update_and_it_is_stamped_once(
     assert claim.await_count == 1
     stamp.assert_not_awaited()
     assert _recent(await _last_run())
+    assert run_registry.get("tg-123-0") is run
 
 
 @pytest.mark.asyncio
@@ -577,12 +578,12 @@ async def test_rapid_updates_during_a_turn_inject_at_most_once(
                 ),
                 MagicMock(),
             )
+            live = await _stored()
+            assert (live.latitude, live.longitude) == (lat, lon)
         await asyncio.sleep(0.3)
 
     assert run.pending_agent_injection.qsize() == 1
     execute.assert_not_awaited()
-    live = await _stored()
-    assert (live.latitude, live.longitude) == positions[-1]
 
 
 @pytest.mark.asyncio
@@ -774,28 +775,6 @@ async def test_initial_share_is_saved_on_the_way_through_run(telegram_interface)
 
 
 @pytest.mark.asyncio
-async def test_active_run_receives_the_location_as_an_injection(
-    telegram_interface, langgraph_harness
-):
-    """With a run in flight, the update lands in its injection queue — no second run."""
-    run = AgentRun(owner=langgraph_harness)
-    run_registry.set("tg-123-0", run)
-    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)  # throttle elapsed
-
-    with (
-        patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
-        patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
-    ):
-        await telegram_interface._handle_live_location(
-            _edited_location(lat=51.5, lon=-0.12), MagicMock()
-        )
-
-    assert run.pending_agent_injection.get_nowait() == _GEOCODED
-    execute.assert_not_awaited()
-    assert run_registry.get("tg-123-0") is run
-
-
-@pytest.mark.asyncio
 async def test_unthrottled_update_starts_a_real_run_with_the_location(telegram_interface):
     await _seed(last_run_at=time.time() - 600, throttle_seconds=300)
 
@@ -844,16 +823,53 @@ async def test_initial_share_consumes_the_throttle(telegram_interface):
 
 
 @pytest.mark.asyncio
-async def test_a_run_started_after_the_gate_still_stamps_the_throttle(telegram_interface):
-    """The gate saw an active run; it finished during preprocessing and run() started a
-    fresh one. The throttle has to be consumed there, not left untouched."""
-    stale = AgentRun()
-    stale.active = False
-    run_registry.set("tg-123-0", stale)
+async def test_a_run_that_finishes_after_the_claim_gets_a_new_turn(
+    telegram_interface, langgraph_harness
+):
+    """The update wins its claim while a turn is in flight; the turn finishes while the
+    update is still preprocessing. run() then starts one new turn, injects nothing, and
+    restamps what the claim stamped."""
+    await _seed(last_run_at=time.time() - 600, throttle_seconds=300)
+    run = AgentRun(owner=langgraph_harness)
+    run_registry.set("tg-123-0", run)
+    geocoding, resume = asyncio.Event(), asyncio.Event()
 
-    await _run_update(telegram_interface, _edited_location(lat=51.5, lon=-0.12))
+    async def paused_geocode(*_args, **_kwargs) -> str:
+        geocoding.set()
+        await resume.wait()
+        return _GEOCODED
 
+    with (
+        patch("aug.api.interfaces.base._geocode", new=paused_geocode),
+        patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
+        patch.object(langgraph_harness, "inject", wraps=langgraph_harness.inject) as inject,
+        patch.object(locations, "claim_run", wraps=locations.claim_run) as claim,
+        patch.object(locations, "stamp_run", wraps=locations.stamp_run) as stamp,
+    ):
+        handler = asyncio.create_task(
+            telegram_interface._handle_live_location(
+                _edited_location(lat=51.5, lon=-0.12), MagicMock()
+            )
+        )
+        await geocoding.wait()
+        assert claim.await_count == 1
+        assert _recent(await _last_run())  # the claim's stamp
+        run.active = False  # the turn finishes, as the harness ends it
+        resume.set()
+        await handler
+        await asyncio.sleep(0.3)  # let the debounce window elapse
+
+    inject.assert_awaited_once()  # tried, and refused: the run no longer accepts
+    assert run.pending_agent_injection.empty()
+    execute.assert_awaited_once()
+    incoming, message, _ctx = execute.await_args[0]
+    assert _render(message) == _GEOCODED
+    assert incoming.context_id == "tg-123-0"
+    assert claim.await_count == 1
+    stamp.assert_awaited_once()  # the new turn's restamp
     assert _recent(await _last_run())
+    live = await _stored()
+    assert (live.latitude, live.longitude) == (51.5, -0.12)
 
 
 @pytest.mark.asyncio

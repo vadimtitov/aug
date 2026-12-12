@@ -1107,7 +1107,8 @@ class TelegramInterface(
         the agent hears of them only when the conversation's throttle has elapsed,
         whether a run is going or not: an update injected into a running turn is a new
         user message the agent answers, so letting every one through would keep the
-        turn going for as long as the share lasts.
+        turn going for as long as the share lasts.  Best-effort: a claim spent on an
+        update that then fails preprocessing is not retried.
         """
         msg = update.edited_message
         if not msg or not msg.location:
