@@ -135,13 +135,7 @@ ContentPart = TextContent | FileContent | LocationContent
 
 
 class ConversationInfo(BaseModel, frozen=True):
-    """How a conversation shows up on its platform, for any interface.
-
-    Attributes:
-        title: Its name there (a Telegram forum topic's), or None when unknown.
-        link:  A link that opens it there, or None when it has none.
-        kind:  ``"topic"`` (a forum topic), ``"dm"`` (a private chat) or ``"other"``.
-    """
+    """How a conversation shows up on its platform: its title, a link, its kind."""
 
     title: str | None
     link: str | None

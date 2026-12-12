@@ -269,6 +269,7 @@ async def test_a_message_sent_with_an_album_joins_its_turn(interface):
     [message] = turns
     assert sum(isinstance(p, FilePart) for p in message.parts) == 2
     assert "look at these" in message.text
+    assert message.message_ids == ["1", "2", "3"]  # the text, then the album's items
 
 
 async def test_an_album_item_routes_to_the_collector(interface):

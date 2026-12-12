@@ -21,7 +21,6 @@ from aug.api.interfaces.base import (
     ConversationInfo,
     IncomingMessage,
     TextContent,
-    _merge_messages,
     _preprocess,
 )
 from aug.api.interfaces.rest import RestApiInterface, _RestContext
@@ -29,11 +28,18 @@ from aug.api.interfaces.telegram.interface import TelegramInterface
 from aug.api.schemas.chat import ChatRequest
 from aug.core.harness import (
     Address,
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalRequested,
+    ApprovalResolved,
     FileEmitted,
+    HarnessError,
     Message,
     Sender,
     TextDelta,
     TextPart,
+    ToolEnded,
+    ToolStarted,
     TurnContext,
     TurnEnded,
     TurnStarted,
@@ -168,9 +174,78 @@ async def test_a_bot_created_topic_records_its_title(tg) -> None:
     tg._bot_app.bot.create_forum_topic = AsyncMock(return_value=MagicMock(message_thread_id=_TOPIC))
 
     context_id = await tg.resolve_context("new", chat_id=_GROUP, topic_name="Weekly report")
+    await _title_writes(tg)
 
     assert context_id == _TOPIC_CONTEXT
     assert await _title() == "Weekly report"
+
+
+async def test_a_bot_created_topic_never_waits_for_its_title_write(tg) -> None:
+    """fire_push waits on resolve_context before delivering anything."""
+    stalled = asyncio.Event()
+    tg._bot_app = MagicMock()
+    tg._bot_app.bot.create_forum_topic = AsyncMock(return_value=MagicMock(message_thread_id=_TOPIC))
+
+    with patch.object(conversations, "set_title", new=AsyncMock(side_effect=stalled.wait)):
+        context_id = await asyncio.wait_for(
+            tg.resolve_context("new", chat_id=_GROUP, topic_name="Weekly report"), 1
+        )
+        assert context_id == _TOPIC_CONTEXT
+        assert list(tg._title_writes) == [_TOPIC_CONTEXT]  # still pending
+        stalled.set()
+        await _title_writes(tg)
+
+
+async def test_a_burst_for_one_topic_starts_a_single_write(tg) -> None:
+    stalled = asyncio.Event()
+
+    async def stall(*_, **__) -> None:
+        await stalled.wait()
+
+    set_title = AsyncMock(side_effect=stall)
+
+    with patch.object(conversations, "set_title", new=set_title):
+        for message_id in range(30, 35):  # an album, or a burst of messages
+            await tg.receive_message(
+                _update(_topic_text("hi", opening="Trip plans", message_id=message_id))
+            )
+        await asyncio.sleep(0)
+        assert [not t.done() for t in tg._title_writes.values()] == [True]
+        stalled.set()
+        await _title_writes(tg)
+
+    assert set_title.await_count == 1
+
+
+async def test_title_writes_in_flight_are_capped(tg, caplog) -> None:
+    stalled = asyncio.Event()
+
+    async def stall(*_, **__) -> None:
+        await stalled.wait()
+
+    set_title = AsyncMock(side_effect=stall)
+
+    with patch.object(conversations, "set_title", new=set_title):
+        for topic in range(1, tg_module._MAX_TITLE_WRITES + 4):
+            tg._fill_title_soon(f"tg-{_GROUP}-topic-{topic}", "Trip plans")
+        await asyncio.sleep(0)
+        assert len(tg._title_writes) == tg_module._MAX_TITLE_WRITES
+        assert all(not t.done() for t in tg._title_writes.values())
+        stalled.set()
+        await _title_writes(tg)
+        await asyncio.sleep(0)  # done callbacks
+
+    assert set_title.await_count == tg_module._MAX_TITLE_WRITES
+    assert caplog.text.count("too many writes pending") == 3
+    assert tg._title_writes == {}
+
+
+async def test_the_titled_cache_is_bounded(tg) -> None:
+    with patch.object(tg_module, "_MAX_TITLED", 2):
+        for topic in (1, 2, 3):
+            await tg._record_title(f"tg-{_GROUP}-topic-{topic}", "Trip plans")
+
+    assert list(tg._titled) == [f"tg-{_GROUP}-topic-2", f"tg-{_GROUP}-topic-3"]
 
 
 async def test_a_failing_title_write_never_stops_a_message(tg, caplog) -> None:
@@ -186,6 +261,7 @@ async def test_a_failing_title_write_never_stops_a_message(tg, caplog) -> None:
             MagicMock(),
         )
         context_id = await tg.resolve_context("new", chat_id=_GROUP, topic_name="Report")
+        await _title_writes(tg)
 
     assert incoming is not None
     assert [p.text for p in incoming.parts if isinstance(p, TextContent)] == ["hello"]
@@ -206,46 +282,18 @@ async def test_a_telegram_message_carries_its_id(tg) -> None:
     assert (await _preprocess(incoming)).message_ids == ["31"]
 
 
-async def test_merged_messages_carry_every_id_in_order() -> None:
-    sender = Sender(interface="telegram", user_id="1")
-    merged = _merge_messages(
-        [
-            Message(parts=[TextPart(text="a")], sender=sender, message_ids=["31"]),
-            Message(parts=[TextPart(text="b")], sender=sender, message_ids=["32", "33"]),
-        ]
-    )
-
-    assert merged.message_ids == ["31", "32", "33"]
-
-
-async def test_an_album_carries_every_items_id_in_order(tg) -> None:
-    handled: list[IncomingMessage] = []
-    items = [_album_item(41), _album_item(42), _album_item(43)]
-    with patch.object(
-        TelegramInterface, "handle", new=AsyncMock(side_effect=lambda m, c: handled.append(m))
-    ):
-        await tg._handle_album(items)
-
-    [incoming] = handled
-    assert incoming.message_ids == ["41", "42", "43"]
-
-
-@pytest.mark.parametrize(
-    "message_ids",
-    [["31"], ["31", "32"], ["41", "42", "43"]],
-    ids=["one message", "a debounced pair", "an album"],
-)
-async def test_turn_started_records_the_message_ids(message_ids) -> None:
+async def test_turn_started_records_the_message_ids() -> None:
+    """Debounced and album ids reaching the turn: test_debounce, test_telegram_files."""
     message = Message(
         parts=[TextPart(text="hi")],
         sender=Sender(interface="telegram", user_id="1"),
-        message_ids=message_ids,
+        message_ids=["31", "32"],
     )
 
     await _drain(ScriptedHarness([TextDelta(text="ok")]).run(message, "tg-1-0", _turn("tg-1")))
 
     [started] = [r for r in await transcript_records("tg-1") if r["event"] == "turn_started"]
-    assert started["message_ids"] == message_ids
+    assert started["message_ids"] == ["31", "32"]
 
 
 async def test_a_rest_turn_records_no_message_ids() -> None:
@@ -293,6 +341,54 @@ async def test_an_interactive_turn_records_its_reply_once(tg, tmp_path) -> None:
     assert msg.reply_text.await_count == 1  # the streamed message, edited in place
     assert msg.reply_text.return_value.edit_text.await_count >= 2
     assert await _delivered("tg-7") == [("tg-7-0", ["100", "200"])]
+
+
+async def test_tool_status_approvals_and_errors_are_not_the_reply(tg) -> None:
+    """Every message is a real send with an id of its own; only the reply's is recorded."""
+    context, _bot, msg = _live_chat(chat_id=7)
+    sends: list[tuple[str, str]] = []
+
+    async def reply_text(text, **_):
+        message_id = str(101 + len(sends))
+        sends.append((message_id, text))
+        reply = MagicMock(message_id=int(message_id))
+        reply.edit_text = AsyncMock()
+        return reply
+
+    msg.reply_text = AsyncMock(side_effect=reply_text)
+    request = ApprovalRequest(tool_name="run_ssh", resource="musya", operation="uptime")
+    harness = ScriptedHarness(
+        [
+            TextDelta(text="Let me check."),
+            ToolStarted(id="t1", name="run_ssh", args={"command": "uptime"}),
+            ApprovalRequested(id="a1", request=request),
+            ApprovalResolved(id="a1", decision=ApprovalDecision.APPROVED_ONCE),
+            ToolEnded(id="t1", name="run_ssh", output="up 3 days"),
+            TurnEnded(error=HarnessError(kind="unavailable")),
+        ]
+    )
+
+    with patch.object(tg_module, "_no_draft_chats", {7}):
+        await _converse(tg, harness, context)
+
+    kinds = [_kind(text) for _, text in sends]
+    assert kinds == ["reply", "tool status", "approval", "error"]
+    assert await _delivered("tg-7") == [("tg-7-0", [sends[0][0]])]
+
+
+async def test_a_follow_up_turn_records_its_own_reply(tg) -> None:
+    context, _bot, msg = _live_chat(chat_id=7)
+    ids = iter(range(100, 110))
+    msg.reply_text = AsyncMock(side_effect=lambda *a, **k: MagicMock(message_id=next(ids)))
+    late = Message(parts=[TextPart(text="and?")], sender=Sender(interface="telegram", user_id="7"))
+    harness = _TurnsHarness(
+        [TextDelta(text="First."), TurnEnded(unconsumed=[late])],
+        [TextDelta(text="Second.")],
+    )
+
+    await _converse(tg, harness, context)
+
+    assert await _delivered("tg-7") == [("tg-7-0", ["100"]), ("tg-7-0", ["101"])]
 
 
 async def test_a_long_drafted_reply_records_every_chunk(tg) -> None:
@@ -465,31 +561,6 @@ def _update(message: TgMessage) -> Update:
     return Update(update_id=1, message=message)
 
 
-def _album_item(message_id: int) -> MagicMock:
-    photo = MagicMock()
-    tg_file = MagicMock()
-    tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"jpg"))
-    photo.get_file = AsyncMock(return_value=tg_file)
-    msg = MagicMock()
-    for attr in ("voice", "audio", "video", "video_note", "animation", "sticker", "document"):
-        setattr(msg, attr, None)
-    msg.photo = [photo]
-    msg.location = None
-    msg.text = None
-    msg.caption = None
-    msg.forward_origin = None
-    msg.reply_to_message = None
-    msg.media_group_id = "g1"
-    msg.message_thread_id = None
-    msg.message_id = message_id
-    update = MagicMock()
-    update.message = msg
-    update.edited_message = None
-    update.effective_chat.id = 111
-    update.effective_user.id = 111
-    return update
-
-
 def _live_chat(chat_id: int) -> tuple[MagicMock, MagicMock, MagicMock]:
     """An interactive chat: the reply goes out as message 100, a file as 200."""
     bot = MagicMock()
@@ -536,13 +607,50 @@ async def _drain(stream) -> None:
         pass
 
 
+class _TurnsHarness(ScriptedHarness):
+    """Plays one list of events per turn."""
+
+    def __init__(self, *turns: list) -> None:
+        super().__init__()
+        self._turns = list(turns)
+
+    async def _run(self, message, context_id, turn):
+        self.turns.append((message, context_id, turn))
+        for event in self._turns.pop(0):
+            yield event
+
+
+async def _converse(tg: TelegramInterface, harness, context) -> None:
+    """A user's message in chat 7, run as an interactive turn (follow-ups included)."""
+    incoming = IncomingMessage(
+        parts=[TextContent(text="check musya")],
+        interface="telegram",
+        sender_id="7",
+        context_id="tg-7-0",
+        agent_version="v",
+        user_id="7",
+    )
+    with patch("aug.api.interfaces.base._harness_for", return_value=harness):
+        await tg._converse(incoming, await _preprocess(incoming), context)
+
+
+def _kind(text: str) -> str:
+    if "Approval required" in text:
+        return "approval"
+    if "run_ssh" in text or "uptime" in text:
+        return "tool status"
+    if "Let me check." in text:
+        return "reply"
+    return "error"
+
+
 async def _title() -> str | None:
     row = await conversations.get(_TOPIC_CONTEXT)
     return row.title if row is not None else None
 
 
 async def _title_writes(tg: TelegramInterface) -> None:
-    await asyncio.gather(*tg._title_writes)
+    await asyncio.gather(*tg._title_writes.values())
 
 
 async def _delivered(conversation_id: str) -> list[tuple[str, list[str]]]:

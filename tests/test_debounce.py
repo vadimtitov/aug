@@ -137,6 +137,22 @@ async def test_rapid_messages_merged_into_one_run(interface) -> None:
     assert {p.text for p in merged.parts} == {"msg1", "msg2", "msg3"}
 
 
+async def test_merged_messages_keep_every_id_in_order(interface) -> None:
+    """Through the real _preprocess: each message's platform id reaches the turn."""
+    ids = {"msg1": ["31"], "msg2": ["32"], "msg3": ["33"]}
+    interface.receive_message = AsyncMock(
+        side_effect=lambda text: _make_incoming(text).model_copy(update={"message_ids": ids[text]})
+    )
+
+    await asyncio.gather(interface.run("msg1"), interface.run("msg2"), interface.run("msg3"))
+    await asyncio.sleep(0.1)
+
+    interface._converse.assert_awaited_once()
+    merged = interface._converse.call_args[0][1]
+    assert [p.text for p in merged.parts] == ["msg1", "msg2", "msg3"]
+    assert merged.message_ids == ["31", "32", "33"]
+
+
 async def test_message_during_active_run_is_injected(interface, harness, isolated_registry) -> None:
     harness.accept_inject = True
     isolated_registry.set("tg-1-0", AgentRun(owner=harness))

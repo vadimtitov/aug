@@ -16,6 +16,7 @@ import io
 import logging
 import re
 import subprocess
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -119,6 +120,8 @@ _SILENT_TOOLS = {"respond_with_file"}
 # slower than the answer text since they may compete for the chat's edit budget.
 _TOOL_EDIT_THROTTLE = 3.0
 _ANSWER_EDIT_THROTTLE = 2.0
+_MAX_TITLE_WRITES = 16  # title writes in flight at once; more are dropped
+_MAX_TITLED = 1024  # topic conversations remembered as titled
 
 # Approval buttons carry ap:{request id}:{code}; the request itself stays server-side.
 _APPROVAL_CODES = {
@@ -249,10 +252,12 @@ class TelegramInterface(
         super().__init__()
         self._bot_app = None
         self._albums = _AlbumCollector(self._handle_album)
-        # Topic conversations known to have a title: the backfill skips them.
-        self._titled: set[str] = set()
-        # Backfill writes in flight, held so they are not garbage-collected.
-        self._title_writes: set[asyncio.Task[None]] = set()
+        # Topic conversations known to have a title, most recent last: the backfill
+        # skips them.  Forgetting one only costs a write the database ignores.
+        self._titled: OrderedDict[str, None] = OrderedDict()
+        # Title writes in flight, one per conversation, held so they are not
+        # garbage-collected.
+        self._title_writes: dict[str, asyncio.Task[None]] = {}
 
     # ------------------------------------------------------------------
     # BaseInterface implementation
@@ -748,7 +753,7 @@ class TelegramInterface(
             name = topic_name or "New Topic"
             topic = await self._bot_app.bot.create_forum_topic(chat_id=chat_id, name=name)
             context_id = await get_context_id(chat_id, topic_id=topic.message_thread_id)
-            await self._record_title(context_id, name)
+            self._write_title_soon(context_id, name)
             return context_id
 
         return context_id
@@ -1198,24 +1203,40 @@ class TelegramInterface(
         except Exception as e:  # never CancelledError: a BaseException
             logger.warning("title not stored for %s: %r", conversation_id, e)
             return
-        self._titled.add(conversation_id)
+        self._titled[conversation_id] = None
+        self._titled.move_to_end(conversation_id)
+        if len(self._titled) > _MAX_TITLED:
+            self._titled.popitem(last=False)
 
     def _fill_title_soon(self, context_id: str, title: str) -> None:
         """Fill in *context_id*'s title in the background, unless it has one: the
         message that named it is on its way to a turn and must not wait for the write."""
-        if not title or self.conversation_id(context_id) in self._titled:
+        if title and self.conversation_id(context_id) not in self._titled:
+            self._write_title_soon(context_id, title, overwrite=False)
+
+    def _write_title_soon(self, context_id: str, title: str, *, overwrite: bool = True) -> None:
+        """Run ``_record_title`` in the background.  Dropped when a write for the same
+        conversation is already pending, or (with a warning) when too many are."""
+        conversation_id = self.conversation_id(context_id)
+        if conversation_id in self._title_writes:
             return
-        task = asyncio.create_task(self._record_title(context_id, title, overwrite=False))
-        self._title_writes.add(task)
-        task.add_done_callback(self._title_writes.discard)
+        if len(self._title_writes) >= _MAX_TITLE_WRITES:
+            logger.warning("title not stored for %s: too many writes pending", conversation_id)
+            return
+        task = asyncio.create_task(self._record_title(context_id, title, overwrite=overwrite))
+        self._title_writes[conversation_id] = task
+        task.add_done_callback(lambda t: self._title_write_done(conversation_id, t))
+
+    def _title_write_done(self, conversation_id: str, task: asyncio.Task[None]) -> None:
+        self._title_writes.pop(conversation_id, None)
+        if not task.cancelled() and (e := task.exception()) is not None:
+            logger.warning("title not stored for %s: %r", conversation_id, e)
 
     def _record_delivered(
         self, delivered_to: str, turn_context_id: str, sent: _SentMessages
     ) -> None:
-        """Record the messages a turn's reply went out as (none sent: nothing), in the
-        conversation of *delivered_to* under the session the turn ran in, as the harness
-        records the turn itself (an isolated push's session is not the chat's).  Queued
-        like every transcript record: never raises or waits."""
+        """Record the ids a turn's reply went out as, in *delivered_to*'s conversation
+        under the turn's own session.  Never raises or waits."""
         if not sent.ids:
             return
         try:
