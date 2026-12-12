@@ -43,6 +43,12 @@ def _no_mcp_tools():
     configure_mcp_tools([])
 
 
+@pytest.fixture(autouse=True)
+def _fresh_harnesses(monkeypatch):
+    """configure() keeps Claude Code and Codex harnesses: each test starts with none."""
+    monkeypatch.setattr(registry, "_harnesses", registry._Harnesses())
+
+
 def test_only_the_current_profiles_are_registered():
     assert list_agents() == [
         "fake",
@@ -320,3 +326,41 @@ def test_mcp_tools_reach_the_same_codex_harness():
 
     assert get_harness("v15_codex") is harness  # its threads stay owned
     assert "_fake_mcp_tool" in {t.name for t in harness.profile.tools}
+
+
+def test_every_codex_harness_shares_one_runtime_across_rebuilds():
+    """One app-server for all Codex profiles: their rotating refresh tokens would sign
+    each other out.  A profile rebuild or a new configure() keeps it."""
+    configure_harnesses(MemorySaver())
+    shared = registry.codex_shared_runtime()
+    v14, v15 = get_harness("v14_codex"), get_harness("v15_codex")
+    assert v14._runtime is shared and v15._runtime is shared
+
+    configure_mcp_tools([_fake_mcp_tool])
+    assert get_harness("v14_codex")._runtime is shared
+
+    configure_harnesses(MemorySaver())
+    assert get_harness("v15_codex") is v15  # its threads stay owned
+    assert registry.codex_shared_runtime() is shared
+
+
+def test_configure_keeps_claude_code_harnesses_and_rebuilds_langgraph_ones():
+    """A warm process must keep getting login renewals whatever reconfigures."""
+    configure_harnesses(MemorySaver())
+    claude, kimi = get_harness("v15_claude_code"), get_harness("v13_kimi")
+
+    configure_harnesses(MemorySaver())
+    assert get_harness("v15_claude_code") is claude
+    assert registry.claude_code_harnesses() == [claude]
+    assert get_harness("v13_kimi") is not kimi  # it holds the old checkpointer
+
+
+def test_claude_code_harnesses_are_the_built_ones_and_builds_none():
+    configure_harnesses(MemorySaver())
+    assert registry.claude_code_harnesses() == []
+
+    v15 = get_harness("v15_claude_code")
+    get_harness("v15_codex")
+    get_harness("v13_kimi")
+    assert registry.claude_code_harnesses() == [v15]
+    assert len(registry._harnesses._built) == 3

@@ -30,6 +30,7 @@ from aug.core.harness.codex.login import (
     login_status,
     start_login,
 )
+from aug.core.registry import codex_shared_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -129,8 +130,9 @@ class _CodexLoginMixin:
             await message.reply_text(_PRIVATE_ONLY)
             return
         try:
-            account = await login_status()
-            attempt = await start_login()
+            runtime = codex_shared_runtime()
+            account = await login_status(runtime)
+            attempt = await start_login(runtime)
         except Exception:
             logger.exception("codex login could not start")
             await message.reply_text(_COULD_NOT_START)

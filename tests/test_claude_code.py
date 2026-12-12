@@ -55,7 +55,6 @@ from aug.core.harness import (
     TurnStarted,
 )
 from aug.core.harness.claude_code import harness as cc
-from aug.core.harness.claude_code import login as claude_login
 from aug.core.harness.claude_code.guard import guard_tool_use
 from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
 from aug.core.harness.claude_code.tools import ToolCalls, _adapt, canonical_name, mcp_content
@@ -427,8 +426,8 @@ async def test_changing_the_always_loaded_tools_restarts_the_process(harness, fa
 
 
 async def test_a_turn_never_touches_the_database_for_the_login(harness, fake_client, monkeypatch):
-    """The login is kept in memory (login.current_login): a turn, warm or cold,
-    reads no service_state, so a stalled database can't hold the conversation."""
+    """The login's generation is kept in the harness: a turn, warm or cold, reads no
+    service_state, so a stalled database can't hold the conversation."""
     fake_client.on_query = _reply("ok")
     reads: list[str] = []
 
@@ -447,24 +446,17 @@ async def test_a_turn_never_touches_the_database_for_the_login(harness, fake_cli
     assert len(fake_client.instances) == 1
 
 
-async def test_a_renewed_login_restarts_a_warm_process(harness, fake_client, monkeypatch):
-    """A completed /claude_login sets the login in memory; the warm process restarts
-    at its next turn, with the new token."""
+async def test_a_renewed_login_restarts_a_warm_process(harness, fake_client):
+    """A completed /claude_login renews the harness's login (the Telegram handler calls
+    login_renewed(), see test_claude_login): the warm process restarts at its next
+    turn, with the new token, and only once."""
     fake_client.on_query = _reply("ok")
     await _turn(harness)
 
-    class Setup:
-        async def finish(self, code: str) -> str:
-            return "sk-ant-oat01-new"
-
-        async def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(claude_login, "write_secret", lambda name, value: None)
-    status = await claude_login.LoginAttempt(Setup(), "https://sign.in").complete("code")
+    harness.login_renewed()
+    await _turn(harness)
     await _turn(harness)
 
-    assert claude_login.current_login.issued_at == status.issued_at
     assert len(fake_client.instances) == 2
     assert fake_client.instances[0].closed
 

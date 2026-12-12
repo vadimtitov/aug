@@ -1,5 +1,6 @@
 """CodexRuntime: the one ``codex app-server`` process every Codex profile shares.
 
+The registry makes it, once, and passes it to every CodexHarness it builds.
 One process, because the ChatGPT login (``auth.json`` in CODEX_HOME) refreshes by
 rotating its refresh token: two processes refreshing at once would sign each other out.
 It starts on first use and stays up; if it dies, or stops answering, the next use starts
@@ -496,7 +497,3 @@ async def _guard_hooks(server: CodexAppServer) -> list[JsonObject]:
         for hook in entry.get("hooks") or []
         if hook.get("command") == guard.hook_command()
     ]
-
-
-# The one runtime every Codex profile shares (see the module docstring).
-codex_runtime = CodexRuntime()

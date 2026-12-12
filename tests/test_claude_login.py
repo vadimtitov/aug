@@ -4,7 +4,6 @@ code away from the agent, stores the token in hushed only."""
 import asyncio
 import sys
 import time
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -137,7 +136,12 @@ async def test_a_login_stores_the_token_in_hushed_and_dates_it(stub_cli, hushed)
     status = await attempt.complete(CODE)
     assert hushed == {cc.TOKEN_SECRET: TOKEN}
     assert status.expires_at is not None
-    assert login_status().expires_at == status.expires_at
+    # The date is in the database, not in the process: a restart finds it.
+    assert await service_state.get(claude_login.LOGIN_STATE_KEY) == {
+        "issued_at": status.issued_at.isoformat()
+    }
+    read = await login_status()
+    assert read.issued_at == status.issued_at and read.expires_at == status.expires_at
 
 
 async def test_a_refused_code_stores_nothing(stub_cli, hushed):
@@ -145,7 +149,7 @@ async def test_a_refused_code_stores_nothing(stub_cli, hushed):
     with pytest.raises(SetupTokenError):
         await attempt.complete("bad#code")
     assert hushed == {}
-    assert login_status().issued_at is None
+    assert (await login_status()).issued_at is None
 
 
 async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
@@ -155,29 +159,17 @@ async def test_the_token_is_never_logged(stub_cli, hushed, caplog):
     assert TOKEN not in caplog.text
 
 
-async def test_the_login_date_survives_a_restart(stub_cli, hushed):
-    """It is in the database, not only in the process: a restart's load finds it."""
-    status = await (await start_login()).complete(CODE)
-    claude_login.current_login.issued_at = None  # a fresh process
-
-    await claude_login.current_login.load()
-
-    assert await service_state.get(claude_login.LOGIN_STATE_KEY) == {
-        "issued_at": status.issued_at.isoformat()
-    }
-    assert login_status().issued_at == status.issued_at
-
-
-async def test_a_failed_load_counts_as_no_login(monkeypatch, caplog):
-    claude_login.current_login.issued_at = datetime.now(UTC)
+async def test_a_failed_read_counts_as_no_known_date(monkeypatch, caplog):
+    await service_state.put(
+        claude_login.LOGIN_STATE_KEY, {"issued_at": "2026-01-01T00:00:00+00:00"}
+    )
 
     async def refused(key: str):
         raise ConnectionRefusedError(111, "Connect call failed")
 
     monkeypatch.setattr(service_state, "get", refused)
-    await claude_login.current_login.load()
 
-    assert login_status().issued_at is None
+    assert (await login_status()).issued_at is None
     assert "claude login not read" in caplog.text
 
 
@@ -231,7 +223,11 @@ def _awaiting(bot: TelegramInterface, message: MagicMock) -> bool:
     return _AwaitingCode(bot._claude_logins).filter(message)
 
 
-async def test_telegram_login_end_to_end(stub_cli, hushed, bot):
+async def test_telegram_login_end_to_end(stub_cli, hushed, bot, monkeypatch):
+    harnesses = [MagicMock(), MagicMock()]
+    monkeypatch.setattr(
+        "aug.api.interfaces.telegram.claude_login.claude_code_harnesses", lambda: harnesses
+    )
     start = _message("/claude_login", topic=7)
     await bot._claude_login_start(_update(start), MagicMock())
     (prompt,), kwargs = start.reply_text.call_args
@@ -247,8 +243,43 @@ async def test_telegram_login_end_to_end(stub_cli, hushed, bot):
     (reply,), kwargs = code.chat.send_message.call_args
     assert "Claude is connected until" in reply and TOKEN not in reply
     assert kwargs["message_thread_id"] == 7
+    for harness in harnesses:  # each restarts its warm processes at their next turn
+        harness.login_renewed.assert_called_once_with()
     start.reply_text.return_value.delete.assert_awaited()  # the one-time link is gone
     assert not _awaiting(bot, _message("hello", topic=7))
+
+
+async def test_telegram_a_refused_code_renews_no_harness(stub_cli, hushed, bot, monkeypatch):
+    harness = MagicMock()
+    monkeypatch.setattr(
+        "aug.api.interfaces.telegram.claude_login.claude_code_harnesses", lambda: [harness]
+    )
+    await bot._claude_login_start(_update(_message("/claude_login")), MagicMock())
+    await bot._claude_login_code(_update(_message("bad-code-0123456789#x-0123456789")), MagicMock())
+    harness.login_renewed.assert_not_called()
+
+
+async def test_telegram_the_status_line_shows_the_date_from_the_database(stub_cli, bot):
+    await service_state.put(
+        claude_login.LOGIN_STATE_KEY, {"issued_at": "2026-03-01T10:00:00+00:00"}
+    )
+    start = _message("/claude_login")
+    await bot._claude_login_start(_update(start), MagicMock())
+    (prompt,), _ = start.reply_text.call_args
+    assert "valid until 01.03.2027" in prompt
+    await bot.end_claude_logins()
+
+
+async def test_telegram_the_status_line_degrades_when_the_read_fails(stub_cli, bot, monkeypatch):
+    async def refused(key: str):
+        raise ConnectionRefusedError(111, "Connect call failed")
+
+    monkeypatch.setattr(service_state, "get", refused)
+    start = _message("/claude_login")
+    await bot._claude_login_start(_update(start), MagicMock())
+    (prompt,), _ = start.reply_text.call_args
+    assert prompt.startswith("Sign in to Claude for AUG's Claude agents.")
+    await bot.end_claude_logins()
 
 
 async def test_telegram_only_the_starting_topic_and_user_are_held(stub_cli, bot):

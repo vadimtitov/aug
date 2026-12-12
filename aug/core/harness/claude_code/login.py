@@ -3,11 +3,11 @@ token in hushed, renewed through a short sign-in started from chat.
 
 A setup token never refreshes, so it never dies on a failed refresh, and any number of
 Claude processes can share it.  When it was issued is kept in the database
-(``service_state`` ``claude_login``) and, for the life of the process, in memory
-(``current_login``): it is read once at startup and set by ``LoginAttempt.complete()``,
-the only way it changes.  The harness reads the memory on every turn, never the
-database, and restarts its processes on a new login.  An expired or revoked login shows
-as the ``login`` error, whose message names /claude_login.
+(``service_state`` ``claude_login``), written by ``LoginAttempt.complete()`` and read
+only for the /claude_login status line.  Turns never read it: whoever completes a login
+tells each Claude Code harness (``ClaudeCodeHarness.login_renewed()``), which restarts
+its warm processes with the new token at their next turn.  An expired or revoked login
+shows as the ``login`` error, whose message names /claude_login.
 """
 
 import asyncio
@@ -43,33 +43,16 @@ class LoginStatus:
         return self.issued_at + LOGIN_LIFETIME if self.issued_at else None
 
 
-class CurrentLogin:
-    """When the login was issued, as this process knows it: read from the database
-    once at startup (``load()``), then set by every /claude_login that completes.
-    Reading it never waits on the database."""
-
-    def __init__(self) -> None:
-        self.issued_at: datetime | None = None
-
-    async def load(self) -> None:
-        """Read the login from the database.  A failed read logs a warning and counts
-        as no login: the worst case is one restart of each process at its next turn
-        after a later /claude_login."""
-        try:
-            value = await service_state.get(LOGIN_STATE_KEY)
-            issued = (value or {}).get("issued_at")
-            self.issued_at = datetime.fromisoformat(issued) if issued else None
-        except Exception as e:  # never CancelledError: a BaseException
-            logger.warning("claude login not read, starting with none: %r", e)
-            self.issued_at = None
-
-
-current_login = CurrentLogin()
-
-
-def login_status() -> LoginStatus:
-    """The login made through AUG; ``issued_at`` None when there is none."""
-    return LoginStatus(issued_at=current_login.issued_at)
+async def login_status() -> LoginStatus:
+    """The login made through AUG; ``issued_at`` None when there is none.  A failed read
+    logs a warning and counts as no known date."""
+    try:
+        value = await service_state.get(LOGIN_STATE_KEY)
+        issued = (value or {}).get("issued_at")
+        return LoginStatus(issued_at=datetime.fromisoformat(issued) if issued else None)
+    except Exception as e:  # never CancelledError: a BaseException
+        logger.warning("claude login not read: %r", e)
+        return LoginStatus(issued_at=None)
 
 
 class LoginAttempt:
@@ -82,7 +65,8 @@ class LoginAttempt:
 
     async def complete(self, code: str) -> LoginStatus:
         """Exchange *code* for a token and make it the login.  The token never leaves
-        hushed.  Raises SetupTokenError (code refused) or HushedError (not stored)."""
+        hushed; the caller tells the Claude Code harnesses (``login_renewed()``).  Raises
+        SetupTokenError (code refused) or HushedError (not stored)."""
         try:
             token = await self._setup.finish(code)
         finally:
@@ -90,7 +74,6 @@ class LoginAttempt:
         await asyncio.to_thread(write_secret, TOKEN_SECRET, token)
         issued = datetime.now(UTC)
         await service_state.put(LOGIN_STATE_KEY, {"issued_at": issued.isoformat()})
-        current_login.issued_at = issued
         logger.info("claude login renewed, expires %s", (issued + LOGIN_LIFETIME).date())
         return LoginStatus(issued_at=issued)
 

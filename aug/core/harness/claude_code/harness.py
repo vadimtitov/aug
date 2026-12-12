@@ -32,7 +32,7 @@ from langchain_core.tools import BaseTool
 
 from aug.core.harness.base import Harness
 from aug.core.harness.claude_code.guard import guard_hooks
-from aug.core.harness.claude_code.login import BUNDLED_CLI, TOKEN_SECRET, current_login
+from aug.core.harness.claude_code.login import BUNDLED_CLI, TOKEN_SECRET
 from aug.core.harness.claude_code.session import ChatSession, Content
 from aug.core.harness.claude_code.tools import (
     AUG_SERVERS,
@@ -182,6 +182,13 @@ class ClaudeCodeHarness(Harness):
         self._opening: dict[str, asyncio.Lock] = {}
         self._early: dict[str, list[Content]] = {}  # injected before the session took it
         self._limits: dict[str, LimitUsage] = {}  # the plan's usage windows, latest seen
+        # Bumped by login_renewed(): a warm process from before restarts at its next turn.
+        self._login_generation = 0
+
+    def login_renewed(self) -> None:
+        """A new Claude login was stored (/claude_login): each warm process restarts
+        with it at its next turn, never mid-turn."""
+        self._login_generation += 1
 
     # -- Harness -----------------------------------------------------------------------
 
@@ -453,8 +460,8 @@ class ClaudeCodeHarness(Harness):
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
             # A new login (/claude_login) restarts the process with the new token.
-            # Read from memory: the database is never awaited on the turn path.
-            "login": issued.isoformat() if (issued := current_login.issued_at) else "",
+            # Kept in memory: the database is never awaited on the turn path.
+            "login": self._login_generation,
         }
         return hashlib.sha256(json.dumps(setup, sort_keys=True).encode()).hexdigest()
 

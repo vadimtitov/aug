@@ -13,7 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from aug.core.harness.codex.runtime import CodexRuntime, codex_runtime
+from aug.core.harness.codex.runtime import CodexRuntime
 from aug.utils.codex_app_server import AppServerClosed, CodexRpcError
 
 logger = logging.getLogger(__name__)
@@ -72,13 +72,13 @@ class LoginAttempt:
             self._finished.set_result("cancelled")
 
 
-async def login_status(runtime: CodexRuntime = codex_runtime) -> CodexAccount | None:
+async def login_status(runtime: CodexRuntime) -> CodexAccount | None:
     """Who Codex is signed in as; None when nobody is."""
     result = await runtime.request("account/read", {"refreshToken": False})
     return _account(result.get("account"))
 
 
-async def start_login(runtime: CodexRuntime = codex_runtime) -> LoginAttempt:
+async def start_login(runtime: CodexRuntime) -> LoginAttempt:
     """Start a ChatGPT sign-in by device code.  Raises CodexRpcError, AppServerClosed,
     TimeoutError or OSError when Codex won't."""
     result = await runtime.request("account/login/start", {"type": "chatgptDeviceCode"})

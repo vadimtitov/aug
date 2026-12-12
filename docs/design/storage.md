@@ -247,7 +247,7 @@ docstring:
 | `job:<name>` | `{"finished_at": iso}` | `aug/core/jobs.py` |
 | `mcp_operation:<id>` | an `McpOperation` | `aug/core/mcp/manager.py` |
 | `mcp_install_plan:<thread_id>` | an `McpInstallPlan` | `aug/core/mcp/install.py` |
-| `claude_login` | `{"issued_at": iso}` | `aug/core/harness/claude_code/login.py` (read once at startup, then kept in memory) |
+| `claude_login` | `{"issued_at": iso}` | `aug/core/harness/claude_code/login.py` (written by a completed `/claude_login`, read for its status line) |
 
 Values are plain JSON in and out; the owners validate them with their own pydantic
 models. `get`, `put` (an upsert), `delete`, `entries(prefix)` (in `created_at` order,

@@ -44,7 +44,6 @@ from aug.config import get_settings
 from aug.core import transcript
 from aug.core.browser_view import BrowserViewHub
 from aug.core.dispatch import broadcast, deliver_unsolicited, fire_push
-from aug.core.harness.claude_code.login import current_login
 from aug.core.jobs import job_runner
 from aug.core.mcp.manager import McpBootSnapshot, MCPManager
 from aug.core.mcp.manager import set_manager as set_mcp_manager
@@ -189,10 +188,6 @@ async def lifespan(app: FastAPI):
 
             # Before Telegram starts polling, so no message reaches a deleted agent version.
             await migrate_conversations()
-
-            # The Claude login, kept in memory from here on: turns never read it from
-            # the database.  A failed read logs a warning and counts as no login.
-            await current_login.load()
 
             # Before Telegram starts polling, so the first message already finds a harness.
             # Agents rebuilt by configure_mcp_tools() below get fresh harnesses on first use.
