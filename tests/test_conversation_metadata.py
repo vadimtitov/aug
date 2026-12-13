@@ -15,6 +15,7 @@ from telegram import (
     User,
 )
 from telegram import Message as TgMessage
+from telegram.error import BadRequest, RetryAfter, TimedOut
 
 import aug.api.interfaces.telegram.interface as tg_module
 from aug.api.interfaces.base import (
@@ -54,6 +55,19 @@ _GROUP = -1001234567890
 _TOPIC = 7
 _TOPIC_CONTEXT = f"tg-{_GROUP}-topic-{_TOPIC}"
 _USER = 42
+_NOT_MODIFIED = BadRequest("Message is not modified")
+
+
+@pytest.fixture()
+def flood_sleep():
+    """The waits Telegram's flood control makes the retrying sends and edits take."""
+    sleep = AsyncMock()
+    with (
+        patch.object(tg_module._send_with_retry.retry, "sleep", sleep),
+        patch.object(tg_module._edit_with_retry.retry, "sleep", sleep),
+        patch.object(tg_module._reply_text_with_retry.retry, "sleep", sleep),
+    ):
+        yield sleep
 
 
 @pytest.fixture()
@@ -471,6 +485,210 @@ async def test_a_failing_delivered_write_never_breaks_delivery(tg, caplog) -> No
     assert "delivered not recorded" in caplog.text
 
 
+@pytest.mark.parametrize("path", ["interactive", "push"])
+async def test_a_reply_already_shown_is_not_sent_again(tg, path) -> None:
+    """A short reply's HTML equals its plain preview: Telegram calls the final edit
+    "not modified", and the message already shows the text."""
+    chat = _NoDraftChat(tg, path, final_edit=_NOT_MODIFIED)
+
+    await chat.stream(_short_reply())
+
+    assert chat.texts == ["Yes."]
+    assert await _delivered("tg-7") == [("tg-7-0", ["300"])]
+
+
+@pytest.mark.parametrize("path", ["interactive", "push"])
+async def test_a_reply_whose_preview_is_gone_is_sent_anew(tg, path) -> None:
+    chat = _NoDraftChat(tg, path, final_edit=BadRequest("Message to edit not found"))
+
+    await chat.stream(_short_reply())
+
+    assert chat.texts == ["Yes.", "Yes."]  # the preview, then the reply
+    assert chat.send.await_args.kwargs["parse_mode"] == "HTML"
+    assert await _delivered("tg-7") == [("tg-7-0", ["300", "301"])]
+
+
+@pytest.mark.parametrize("path", ["interactive", "push"])
+async def test_a_final_edit_waits_out_flood_control(tg, flood_sleep, path) -> None:
+    chat = _NoDraftChat(tg, path, final_edit=[RetryAfter(13), None])
+
+    await chat.stream(_short_reply())
+
+    flood_sleep.assert_awaited_once_with(13)
+    assert chat.preview.edit_text.await_count == 2
+    assert chat.texts == ["Yes."]  # the preview, edited into the reply
+    assert await _delivered("tg-7") == [("tg-7-0", ["300"])]
+
+
+@pytest.mark.parametrize("path", ["interactive", "push"])
+@pytest.mark.parametrize("failure", [RetryAfter(13), TimedOut()])
+async def test_a_failed_final_edit_keeps_a_preview_that_shows_the_whole_reply(
+    tg, flood_sleep, path, failure
+) -> None:
+    chat = _NoDraftChat(tg, path, final_edit=failure)
+
+    await chat.stream(_short_reply())
+
+    assert chat.texts == ["Yes."]  # the preview already shows it all
+    assert chat.preview.edit_text.await_count == (3 if isinstance(failure, RetryAfter) else 1)
+    assert await _delivered("tg-7") == [("tg-7-0", ["300"])]
+
+
+@pytest.mark.parametrize("path", ["interactive", "push"])
+@pytest.mark.parametrize("failure", [RetryAfter(13), TimedOut()])
+async def test_a_failed_final_edit_of_a_stale_preview_sends_the_whole_reply(
+    tg, flood_sleep, path, failure
+) -> None:
+    """The preview was throttled after the first words: it must not stand for the reply."""
+    chat = _NoDraftChat(tg, path, final_edit=failure)
+
+    await chat.stream(_reply("Hello", " world, all of it."))
+
+    assert chat.texts == ["Hello", "Hello world, all of it."]
+    assert await _delivered("tg-7") == [("tg-7-0", ["300", "301"])]
+
+
+@pytest.mark.parametrize("path", ["interactive", "push"])
+async def test_a_failed_final_edit_of_a_long_reply_sends_every_chunk_once(tg, path) -> None:
+    """A long reply's preview holds only its tail: the beginning still goes out."""
+    head, tail = "A" * 3000, "B" * 3000
+    chat = _NoDraftChat(tg, path, final_edit=TimedOut())
+
+    await chat.stream(_reply(f"{head}\n\n{tail}"))
+
+    preview, *reply = chat.texts
+    assert preview.startswith("…") and preview.endswith(tail)
+    assert reply == [head, tail]
+    assert await _delivered("tg-7") == [("tg-7-0", ["300", "301", "302"])]
+
+
+async def test_a_push_whose_preview_times_out_still_delivers_the_reply(tg) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = [TimedOut(), MagicMock(message_id=301)]
+    tg._bot_app = MagicMock(bot=bot)
+
+    with patch.object(tg_module, "_no_draft_chats", {7}):
+        await tg.send_proactive_stream("tg-7-0", _short_reply())
+
+    assert bot.send_message.await_count == 2  # the timed-out preview, then the reply
+    assert bot.send_message.await_args.kwargs["parse_mode"] == "HTML"
+    assert await _delivered("tg-7") == [("tg-7-0", ["301"])]
+
+
+async def test_a_push_whose_preview_hits_flood_control_still_delivers_once(tg, flood_sleep) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = [RetryAfter(30), MagicMock(message_id=301)]
+    tg._bot_app = MagicMock(bot=bot)
+
+    with patch.object(tg_module, "_no_draft_chats", {7}):
+        await tg.send_proactive_stream("tg-7-0", _short_reply())
+
+    assert bot.send_message.await_count == 2  # the refused preview, then the reply
+    assert bot.send_message.await_args.kwargs["parse_mode"] == "HTML"
+    flood_sleep.assert_not_awaited()  # a preview skips its update rather than waiting
+    assert await _delivered("tg-7") == [("tg-7-0", ["301"])]
+
+
+async def test_a_push_chunk_waits_out_flood_control_without_a_plain_duplicate(
+    tg, flood_sleep
+) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = [RetryAfter(13), MagicMock(message_id=301)]
+    tg._bot_app = MagicMock(bot=bot)
+
+    await tg.send_proactive_stream("tg-7-0", _short_reply())
+
+    flood_sleep.assert_awaited_once_with(13)
+    assert bot.send_message.await_count == 2
+    assert all(c.kwargs["parse_mode"] == "HTML" for c in bot.send_message.await_args_list)
+    assert await _delivered("tg-7") == [("tg-7-0", ["301"])]
+
+
+async def test_a_push_chunk_still_flood_controlled_is_skipped_after_three_tries(
+    tg, flood_sleep, caplog
+) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = RetryAfter(13)
+    tg._bot_app = MagicMock(bot=bot)
+
+    await tg.send_proactive_stream("tg-7-0", _short_reply())
+
+    assert bot.send_message.await_count == 3  # no plain-text attempt after flood control
+    assert flood_sleep.await_args_list == [((13,),), ((13,),)]
+    assert any(
+        r.levelname == "ERROR" and "chat_id=7" in r.message and "chunk 0 skipped" in r.message
+        for r in caplog.records
+    )
+    assert await _delivered("tg-7") == []
+
+
+async def test_a_push_chunk_that_timed_out_is_not_resent(tg) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = TimedOut()  # it may have arrived all the same
+    tg._bot_app = MagicMock(bot=bot)
+
+    await tg.send_proactive_stream("tg-7-0", _short_reply())
+
+    bot.send_message.assert_awaited_once()
+
+
+async def test_an_interactive_reply_that_timed_out_is_not_resent(tg, flood_sleep) -> None:
+    context, _bot, msg = _live_chat(chat_id=7)
+    msg.reply_text.side_effect = TimedOut()
+
+    with pytest.raises(TimedOut):
+        await tg.send_stream(_short_reply(), context)
+
+    msg.reply_text.assert_awaited_once()
+    flood_sleep.assert_not_awaited()
+
+
+async def test_an_interactive_reply_refused_is_sent_plain_not_retried(tg, flood_sleep) -> None:
+    context, _bot, msg = _live_chat(chat_id=7)
+    msg.reply_text.side_effect = [BadRequest("Can't parse entities"), MagicMock(message_id=101)]
+
+    await tg.send_stream(_short_reply(), context)
+
+    assert msg.reply_text.await_count == 2  # the HTML once, then plain
+    assert "parse_mode" not in msg.reply_text.await_args.kwargs
+    flood_sleep.assert_not_awaited()
+    assert await _delivered("tg-7") == [("tg-7-0", ["101"])]
+
+
+async def test_a_forward_push_waits_out_flood_control(tg, flood_sleep) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = [RetryAfter(13), MagicMock(message_id=301)]
+    tg._bot_app = MagicMock(bot=bot)
+
+    await tg.send_proactive("tg-7-0", "Reminder: stand-up")
+
+    flood_sleep.assert_awaited_once_with(13)
+    assert bot.send_message.await_count == 2
+
+
+async def test_a_forward_push_gives_up_after_three_flood_waits(tg, flood_sleep) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = RetryAfter(13)
+    tg._bot_app = MagicMock(bot=bot)
+
+    with pytest.raises(RetryAfter):
+        await tg.send_proactive("tg-7-0", "Reminder: stand-up")
+
+    assert bot.send_message.await_count == 3
+    assert flood_sleep.await_args_list == [((13,),), ((13,),)]
+
+
+async def test_a_forward_push_does_not_resend_a_timed_out_message(tg) -> None:
+    bot = _push_bot()
+    bot.send_message.side_effect = TimedOut()
+    tg._bot_app = MagicMock(bot=bot)
+
+    with pytest.raises(TimedOut):
+        await tg.send_proactive("tg-7-0", "Reminder: stand-up")
+
+    bot.send_message.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------
 # conversation_info
 # ---------------------------------------------------------------------------
@@ -587,6 +805,52 @@ def _push_bot() -> MagicMock:
     bot.send_message = AsyncMock(return_value=MagicMock(message_id=300))
     bot.send_document = AsyncMock(return_value=MagicMock(message_id=200))
     return bot
+
+
+class _NoDraftChat:
+    """A chat without drafts, where a reply streams into a preview (message 300) that
+    the final edit (*final_edit*: its side effect) turns into the reply; later messages
+    are 301, 302… *path* is the interactive turn or a push."""
+
+    def __init__(self, tg, path: str, *, final_edit) -> None:
+        self.preview = MagicMock(message_id=300)
+        self.preview.edit_text = AsyncMock(side_effect=final_edit)
+        ids = iter(range(301, 400))
+        self.send = AsyncMock(
+            side_effect=lambda *a, **k: (
+                self.preview if self.send.await_count == 1 else MagicMock(message_id=next(ids))
+            )
+        )
+        self._tg, self._path = tg, path
+
+    @property
+    def texts(self) -> list[str]:
+        """The text of every message sent, in order."""
+        return [c.args[0] if c.args else c.kwargs["text"] for c in self.send.await_args_list]
+
+    async def stream(self, events) -> None:
+        with patch.object(tg_module, "_no_draft_chats", {7}):
+            if self._path == "push":
+                self._tg._bot_app = MagicMock(bot=_push_bot())
+                self._tg._bot_app.bot.send_message = self.send
+                await self._tg.send_proactive_stream("tg-7-0", events)
+            else:
+                context, _bot, msg = _live_chat(chat_id=7)
+                msg.reply_text = self.send
+                await self._tg.send_stream(events, context)
+
+
+async def _reply(*deltas: str):
+    yield TurnStarted(context_id="tg-7-0")
+    for delta in deltas:
+        yield TextDelta(text=delta)
+    yield TurnEnded()
+
+
+async def _short_reply():
+    yield TurnStarted(context_id="tg-7-0")
+    yield TextDelta(text="Yes.")
+    yield TurnEnded()
 
 
 def _file(tmp_path: Path) -> Path:
