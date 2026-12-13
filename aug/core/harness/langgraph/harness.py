@@ -109,7 +109,7 @@ class LangGraphHarness(Harness):
             _config(context_id), {"messages": [HumanMessage(content=text)]}, self._checkpointer
         )
 
-    async def inject(self, message: Message, context_id: str) -> bool:
+    async def _inject(self, message: Message, context_id: str) -> bool:
         run = self._active_run(context_id)
         if run is None or not run.accepting:
             return False

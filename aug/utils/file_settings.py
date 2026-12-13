@@ -160,6 +160,16 @@ class ReflexSettings(BaseModel):
     homeassistant: HomeAssistantReflexSettings = HomeAssistantReflexSettings()
 
 
+class ChatSearchSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # Snowball stemmers (names as PyStemmer's algorithms() lists them) that search_chats
+    # matches word forms with: every word is indexed as itself plus its stem in each.
+    # A word in any other language still matches its exact form.  Read at startup: a
+    # change takes effect on the next restart.
+    languages: list[str] = ["english"]
+
+
 class AppSettings(BaseModel):
     # hide_input_in_errors: a nested McpServerConfig's own validators
     # deliberately never echo a rejected env/header value (see its docstring),
@@ -171,6 +181,7 @@ class AppSettings(BaseModel):
     tools: ToolSettings = ToolSettings()
     reflexes: ReflexSettings = ReflexSettings()
     mcp_servers: list[McpServerConfig] = []
+    chat_search: ChatSearchSettings = ChatSearchSettings()
 
     @field_validator("mcp_servers")
     @classmethod

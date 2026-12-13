@@ -33,6 +33,8 @@ aug/
 │   │   ├── run.py              ← run_registry: per-context run lock, routing lock, LangGraph AgentRuns
 │   │   ├── dispatch.py         ← fire_task / fire_push / broadcast — pushes run through the harness
 │   │   ├── transcript.py       ← AUG's own append-only turn log (the `events` table); never fails a turn
+│   │   ├── chat_search/        ← Past chats from `events`: ChatSearch protocol, in-memory BM25 index
+│   │   │                          (tantivy, rebuilt at startup), read_conversation() paging from the DB
 │   │   ├── mcp/                ← MCP servers: manager (sessions → tools), install plans, restart flow
 │   │   ├── agents/
 │   │   │   ├── base_agent.py   ← BaseAgent ABC with agentic loop in build()
@@ -44,6 +46,7 @@ aug/
 │   │       ├── web_fetch.py    ← WebFetch's contract: url + prompt → a small model's answer
 │   │       ├── run_bash.py     ← Shell access with secret injection + blocklist
 │   │       ├── note.py         ← Mid-conversation memory capture
+│   │       ├── chats.py        ← search_chats / read_chat: the agent's other chats
 │   │       └── memory.py       ← Legacy key-value memory tools (remember/recall/forget)
 │   ├── api/
 │   │   ├── security.py         ← require_api_key FastAPI dependency

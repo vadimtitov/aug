@@ -16,6 +16,7 @@ REST threads), is never stored: every function that writes an agent version stor
 ``None`` for it.
 """
 
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,6 +30,13 @@ from aug.storage.timestamps import now, utc
 
 # The old "no selection" value; written as None.
 _NO_SELECTION = "default"
+
+logger = logging.getLogger(__name__)
+
+# Called with a conversation's id after a write that may have changed its title, once
+# committed (``add_title_listener``).
+TitleListener = Callable[[str], None]
+_title_listeners: list[TitleListener] = []
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,29 @@ async def get_many(conversation_ids: Iterable[str]) -> dict[str, Conversation]:
     async with get_database().session() as session:
         rows = await session.scalars(sa.select(table).where(table.conversation_id.in_(ids)))
         return {row.conversation_id: _record(row) for row in rows}
+
+
+async def titles() -> dict[str, str]:
+    """Every conversation that has a title, by id: its title."""
+    table = schema.Conversation
+    statement = sa.select(table.conversation_id, table.title).where(table.title.is_not(None))
+    async with get_database().session() as session:
+        return {row.conversation_id: row.title for row in await session.execute(statement)}
+
+
+def add_title_listener(listener: TitleListener) -> None:
+    """Call ``listener`` with the conversation's id after every write that may have
+    changed its title, in this process, after its commit.  Concurrent writes may reach
+    it in any order, so it says only which title to read again (``get``), never what it
+    is.  It runs inside the write, so it must only take note; what it raises is logged,
+    never the write's."""
+    _title_listeners.append(listener)
+
+
+def remove_title_listener(listener: TitleListener) -> None:
+    """Stop calling ``listener``; nothing if it is not registered."""
+    if listener in _title_listeners:
+        _title_listeners.remove(listener)
 
 
 async def list_ids(interface: str) -> list[str]:
@@ -153,8 +184,10 @@ async def set_title(
             index_elements=[table.conversation_id],
             set_={"title": statement.excluded.title, "updated_at": stamp},
             where=None if overwrite else table.title.is_(None),
-        )
-        await session.execute(statement)
+        ).returning(table.title)
+        written = (await session.execute(statement)).first() is not None
+    if written:
+        _notify_title(conversation_id)
 
 
 async def bump_session(conversation_id: str, interface: str) -> int:
@@ -189,7 +222,10 @@ async def delete(conversation_id: str) -> bool:
             .returning(table.conversation_id),
             execution_options={"synchronize_session": False},
         )
-        return result.first() is not None
+        deleted = result.first() is not None
+    if deleted:
+        _notify_title(conversation_id)
+    return deleted
 
 
 async def reassign_agents(target: Callable[[str], str | None]) -> list[Reassignment]:
@@ -229,6 +265,14 @@ async def reassign_agents(target: Callable[[str], str | None]) -> list[Reassignm
             if result.first() is not None:
                 moves.append(move)
     return moves
+
+
+def _notify_title(conversation_id: str) -> None:
+    for listener in list(_title_listeners):
+        try:
+            listener(conversation_id)
+        except Exception:
+            logger.warning("title listener failed", exc_info=True)
 
 
 def _record(row: schema.Conversation) -> Conversation:

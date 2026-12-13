@@ -271,6 +271,25 @@ def _subagent_of(agent: AugAgent) -> AugAgent:
     return inspect.getclosurevars(run_subagent.coroutine).nonlocals["subagent"]
 
 
+def test_every_profile_and_subagent_can_search_and_read_chats():
+    configure_mcp_tools([])
+    names = base_tool_names()
+
+    for profile in registry.list_agents():
+        agent = get_agent(profile)
+        tools = {t.name for t in agent.tools} if hasattr(agent, "tools") else set()
+        if not tools:
+            continue
+        assert {"search_chats", "read_chat"} <= tools, profile
+        if isinstance(agent, (ClaudeCodeProfile, CodexProfile)):
+            assert "search_chats" not in agent.always_loaded, profile  # a rare need
+    for profile in PROFILES:
+        assert {"search_chats", "read_chat"} <= {
+            t.name for t in _subagent_of(get_agent(profile)).tools
+        }
+    assert {"search_chats", "read_chat"} <= names  # no MCP server may shadow them
+
+
 def test_the_claude_code_profile_runs_on_claude_code_with_its_own_tools():
     configure_harnesses(MemorySaver())
     harness = get_harness("v14_claude_code")

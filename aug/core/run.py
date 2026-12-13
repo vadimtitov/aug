@@ -41,6 +41,9 @@ class AgentRun:
     owner                    — the harness that started the run: /stop and injected
                                messages go to it.  None for a run no harness started
                                (tests); nothing stops or injects into it.
+    conversation_id          — the conversation the turn belongs to: where a message
+                               injected into it is recorded.  "" for a run no harness
+                               started.
     """
 
     id: str = field(default_factory=lambda: str(uuid4())[:8])
@@ -49,6 +52,7 @@ class AgentRun:
     active: bool = True
     accepts_injection: bool = True
     owner: Harness | None = None
+    conversation_id: str = ""
 
     def inject_message(self, content: MessageContent) -> None:
         """Queue user content for injection at the next agent pause point."""

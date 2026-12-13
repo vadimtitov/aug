@@ -43,6 +43,7 @@ from aug.api.routers import (
 from aug.config import get_settings
 from aug.core import transcript
 from aug.core.browser_view import BrowserViewHub
+from aug.core.chat_search.bm25 import BM25ChatSearch
 from aug.core.dispatch import broadcast, deliver_unsolicited, fire_push
 from aug.core.jobs import job_runner
 from aug.core.mcp.manager import McpBootSnapshot, MCPManager
@@ -59,6 +60,7 @@ from aug.core.skill_deps import warm_all_skills
 from aug.core.workspace import init_workspace
 from aug.storage import Database, get_database, open_database, set_database
 from aug.utils.app_ref import set_app
+from aug.utils.file_settings import load_settings
 from aug.utils.logging import configure_logging, set_correlation_id
 from aug.utils.ratelimit import RateLimiter
 from aug.utils.scheduler import start_scheduler, stop_scheduler
@@ -161,11 +163,20 @@ async def lifespan(app: FastAPI):
 
     # Database — migrated before anything reads or writes it. A failed migration
     # raises MigrationError and stops the boot.
+    chat_search = BM25ChatSearch(
+        load_settings().chat_search.languages, link=lambda name, cid: _chat_link(app, name, cid)
+    )
+
     database = await open_database(get_settings().DATABASE_URL)
     set_database(database)
 
     # The engine is disposed however startup or shutdown ends.
     try:
+        # Chat search — listens to the event writes from now on and builds its index in
+        # the background; search_chats says it is still building until then.
+        await chat_search.start()
+        app.state.chat_search = chat_search
+
         # LangGraph Postgres checkpointer
         # Strip the +asyncpg driver suffix — psycopg expects a plain postgres:// URI.
         dsn = re.sub(r"^postgresql\+asyncpg://", "postgresql://", get_settings().DATABASE_URL)
@@ -259,7 +270,10 @@ async def lifespan(app: FastAPI):
             await app.state.browser_view_hub.aclose()
             await mcp_manager.aclose()
     finally:
-        await _close_storage(database)
+        try:
+            await chat_search.close()
+        finally:
+            await _close_storage(database)
     logger.info("AUG shutdown complete.")
 
 
@@ -314,6 +328,14 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+async def _chat_link(app: FastAPI, interface: str, conversation_id: str) -> str | None:
+    """The link to a chat on its platform, from the interface that has it; None when
+    that interface is not running."""
+    registered = getattr(app.state, "interfaces", None) or {}
+    found = registered.get(interface)
+    return (await found.conversation_info(conversation_id)).link if found is not None else None
 
 
 async def _close_storage(database: Database) -> None:

@@ -29,6 +29,9 @@ _FLUSH_SECONDS = 1.0
 # How long close() waits for the queue to be written, and then for the writer to stop.
 _CLOSE_SECONDS = 5.0
 _STOP_SECONDS = 1.0
+# How long file_record() may take to read a file's size and hash.  A timed-out read
+# keeps its thread until the read returns.
+_HASH_SECONDS = 3.0
 # How often at most dropped records are logged, for each reason.
 _DROPPED_WARNING_SECONDS = 60.0
 
@@ -89,7 +92,7 @@ class Transcripts:
         self.dropped = 0  # records dropped without being tried, ever
         self._queue: asyncio.Queue[tuple[int, NewEvent]] = asyncio.Queue(_QUEUE_SIZE)
         self._writer: asyncio.Task[None] | None = None
-        self._stuck: asyncio.Task[None] | None = None  # a timed-out INSERT still running
+        self._stuck: asyncio.Task[list[Event]] | None = None  # a timed-out INSERT still running
         self._closing = False
         self._stopped = False  # close() cancelled the writer; add() clears it
         self._queued = 0
@@ -247,11 +250,13 @@ class Transcripts:
                 exc_info=insert.exception(),
             )
 
-    def _leave_stuck(self, insert: asyncio.Task[None], count: int, conversations: str) -> None:
+    def _leave_stuck(
+        self, insert: asyncio.Task[list[Event]], count: int, conversations: str
+    ) -> None:
         insert.cancel()
         self._stuck = insert
 
-        def finished(task: asyncio.Task[None]) -> None:
+        def finished(task: asyncio.Task[list[Event]]) -> None:
             self._stuck = None
             if not task.cancelled() and task.exception() is not None:
                 logger.warning(
@@ -321,10 +326,13 @@ transcripts = Transcripts()
 
 
 async def file_record(path: Path, media_type: str, filename: str) -> dict[str, Any]:
-    """How a file appears in the transcript: never its bytes."""
+    """How a file appears in the transcript: never its bytes.  No size or hash when
+    the file can't be read within ``_HASH_SECONDS``."""
     try:
-        size, sha256 = await asyncio.to_thread(lambda: (path.stat().st_size, file_sha256(path)))
-    except OSError:
+        size, sha256 = await asyncio.wait_for(
+            asyncio.to_thread(lambda: (path.stat().st_size, file_sha256(path))), _HASH_SECONDS
+        )
+    except (OSError, TimeoutError):
         size, sha256 = None, None
     return {
         "path": str(path),

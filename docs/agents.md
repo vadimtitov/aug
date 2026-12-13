@@ -15,7 +15,7 @@ Each chat runs one agent; `/version` switches it. Memory, skills, files and secr
 The official CLI, through the Claude Agent SDK, pinned in the image.
 
 - **Its own tools:** Bash, Read, Write, Edit, WebSearch, subagents, Monitor, Skill. No approval prompts: the container is the sandbox. Everything else is refused, including tools a future version adds.
-- **Plus AUG's:** memory notes, files, tasks, Gmail, SSH, images, Portainer, MCP, and `web_fetch`, which gets past bot protection.
+- **Plus AUG's:** memory notes, files, tasks, Gmail, SSH, images, Portainer, MCP, search and reading of past chats (`search_chats`, `read_chat`), and `web_fetch`, which gets past bot protection.
 - **Each chat is a session** that survives restarts. It stays warm for an hour, as long as the prompt cache lives.
 - **Sign-in:** a one-year token from `claude setup-token`. Renew with `/claude_login`.
 
@@ -31,7 +31,7 @@ The official binary's app-server, pinned in the image.
 
 ## Kimi and GLM
 
-AUG's own LangGraph loop, for open-weight models. AUG supplies everything: shell, search, page reading, compaction, subagents. Point `LLM_BASE_URL` at [Fireworks](https://fireworks.ai) or a [LiteLLM](https://github.com/BerriAI/litellm) proxy serving `kimi-k3`, `glm-5p3` and `glm-5p3-flash`. Billed per token.
+AUG's own LangGraph loop, for open-weight models. AUG supplies everything: shell, search, page reading, past chats, compaction, subagents. Point `LLM_BASE_URL` at [Fireworks](https://fireworks.ai) or a [LiteLLM](https://github.com/BerriAI/litellm) proxy serving `kimi-k3`, `glm-5p3` and `glm-5p3-flash`. Billed per token.
 
 ## Background work
 
