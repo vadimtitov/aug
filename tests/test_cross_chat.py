@@ -752,24 +752,24 @@ def _restricted(*, is_member: bool, can_manage_topics: bool = False) -> ChatMemb
 
 
 @pytest.mark.parametrize(
-    ("me", "group_allows", "can_create"),
+    ("me", "can_create"),
     [
-        (ChatMemberMember(user=User(_BOT, "bot", True)), True, True),
-        (ChatMemberMember(user=User(_BOT, "bot", True)), False, False),
-        (_restricted(is_member=True, can_manage_topics=True), False, True),
-        (_restricted(is_member=True, can_manage_topics=False), True, False),
-        (_restricted(is_member=False, can_manage_topics=True), True, False),
+        (ChatMemberMember(user=User(_BOT, "bot", True)), False),
+        (_restricted(is_member=True, can_manage_topics=True), False),
+        (_admin(can_manage_topics=True), True),
+        (_admin(can_manage_topics=False), False),
     ],
 )
-async def test_telegram_bot_as_a_member_creates_topics_when_allowed(
-    tg, me, group_allows, can_create
+async def test_telegram_bot_creates_topics_only_as_an_admin_with_the_right(
+    tg, me, can_create
 ) -> None:
+    """createForumTopic needs the bot to be an admin, even where members may create."""
     bot = tg._bot_app.bot
     bot.get_chat = AsyncMock(
         return_value=SimpleNamespace(
             is_forum=True,
             title="Family",
-            permissions=ChatPermissions(can_manage_topics=group_allows),
+            permissions=ChatPermissions(can_manage_topics=True),
         )
     )
     bot.get_chat_member = AsyncMock(return_value=me)

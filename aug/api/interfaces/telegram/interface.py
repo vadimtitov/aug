@@ -25,10 +25,8 @@ from typing import Any
 
 import markdown as md
 from telegram import (
-    ChatFullInfo,
     ChatMember,
     ChatMemberAdministrator,
-    ChatMemberMember,
     ChatMemberOwner,
     ChatMemberRestricted,
     InlineKeyboardButton,
@@ -343,6 +341,7 @@ class TelegramInterface(
         use_draft = chat_id not in _no_draft_chats
         last_text_draft_time = 0.0
         stream_msg = None  # non-None only in editMessageText fallback mode
+        preview_text = ""  # what stream_msg was last confirmed to show
         last_stream_edit = 0.0
 
         stream_completed_normally = False
@@ -482,9 +481,10 @@ class TelegramInterface(
                                             exc_info=True,
                                         )
                                     use_draft = False
+                                    preview_text = _draft_preview(accumulated_text)
                                     stream_msg = await _reply_text_with_retry(
                                         msg,  # type: ignore[arg-type]
-                                        _draft_preview(accumulated_text),
+                                        preview_text,
                                         link_preview_options=_NO_PREVIEW,
                                         disable_notification=True,
                                     )
@@ -496,9 +496,10 @@ class TelegramInterface(
                             # ~1 msg/3s).  On RetryAfter we back off, so a truly flooded chat
                             # naturally falls back to showing the full answer at the end.
                             if stream_msg is None:
+                                preview_text = _draft_preview(accumulated_text)
                                 stream_msg = await _reply_text_with_retry(
                                     msg,  # type: ignore[arg-type]
-                                    _draft_preview(accumulated_text),
+                                    preview_text,
                                     link_preview_options=_NO_PREVIEW,
                                     disable_notification=True,
                                 )
@@ -510,6 +511,7 @@ class TelegramInterface(
                                         _draft_preview(accumulated_text),
                                         link_preview_options=_NO_PREVIEW,
                                     )
+                                    preview_text = _draft_preview(accumulated_text)
                                     last_stream_edit = now
                                 except RetryAfter as e:
                                     last_stream_edit = now + e.retry_after
@@ -634,43 +636,12 @@ class TelegramInterface(
                     html = _to_html(chunk)
                     is_last = i == len(chunks) - 1
                     if i == 0 and stream_msg is not None:
-                        try:
-                            await stream_msg.edit_text(  # type: ignore[union-attr]
-                                html,
-                                parse_mode="HTML",
-                                link_preview_options=_NO_PREVIEW,
-                            )
-                            stream_msg = None
-                            continue
-                        except RetryAfter as e:
-                            logger.warning(
-                                "Final edit hit flood control, retrying after %ss", e.retry_after
-                            )
-                            await asyncio.sleep(e.retry_after)
-                            try:
-                                await stream_msg.edit_text(  # type: ignore[union-attr]
-                                    html,
-                                    parse_mode="HTML",
-                                    link_preview_options=_NO_PREVIEW,
-                                )
-                                stream_msg = None
-                                continue
-                            except Exception:
-                                logger.debug(
-                                    "Final edit retry failed, falling back to new message",
-                                    exc_info=True,
-                                )
-                        except BadRequest:
-                            logger.warning(
-                                "Final edit failed, falling back to plain", exc_info=True
-                            )
-                            try:
-                                await stream_msg.edit_text(chunk, link_preview_options=_NO_PREVIEW)  # type: ignore[union-attr]
-                                stream_msg = None
-                                continue
-                            except Exception:
-                                logger.debug("Final plain edit also failed", exc_info=True)
+                        shown = await _finish_preview(
+                            stream_msg, html, chunk, shows_all=preview_text == accumulated_text
+                        )
                         stream_msg = None
+                        if shown:
+                            continue
                     try:
                         sent.add(
                             await _reply_text_with_retry(
@@ -833,7 +804,8 @@ class TelegramInterface(
             raise RuntimeError("Telegram bot is not running")
         chat_id, topic_id = _parse_context_id(context_id)
         for chunk in _chunk(text):
-            await self._bot_app.bot.send_message(
+            await _send_with_retry(
+                self._bot_app.bot,
                 chat_id=chat_id,
                 text=chunk,
                 message_thread_id=topic_id,
@@ -869,6 +841,7 @@ class TelegramInterface(
         use_draft = chat_id not in _no_draft_chats
         last_draft_time = 0.0
         stream_msg = None
+        preview_text = ""  # what stream_msg was last confirmed to show
         last_stream_edit = 0.0
         # The session the turn ran in (an isolated push runs in one of its own) and the
         # messages its reply went out as.
@@ -907,32 +880,38 @@ class TelegramInterface(
                                             exc_info=True,
                                         )
                                     use_draft = False
-                                    stream_msg = await bot.send_message(
-                                        chat_id=chat_id,
-                                        text=_draft_preview(accumulated_text),
-                                        message_thread_id=topic_id,
-                                        disable_notification=True,
-                                        link_preview_options=_NO_PREVIEW,
-                                    )
-                                    sent.add(stream_msg)
-                                    last_stream_edit = asyncio.get_running_loop().time()
-                        else:
+                        if not use_draft:
                             if stream_msg is None:
-                                stream_msg = await bot.send_message(
-                                    chat_id=chat_id,
-                                    text=_draft_preview(accumulated_text),
-                                    message_thread_id=topic_id,
-                                    disable_notification=True,
-                                    link_preview_options=_NO_PREVIEW,
-                                )
-                                sent.add(stream_msg)
-                                last_stream_edit = now
+                                if now >= last_stream_edit:
+                                    try:
+                                        preview = _draft_preview(accumulated_text)
+                                        stream_msg = await bot.send_message(
+                                            chat_id=chat_id,
+                                            text=preview,
+                                            message_thread_id=topic_id,
+                                            disable_notification=True,
+                                            link_preview_options=_NO_PREVIEW,
+                                        )
+                                        sent.add(stream_msg)
+                                        preview_text = preview
+                                        last_stream_edit = now
+                                    except RetryAfter as e:
+                                        # No preview for now; the final text still goes out.
+                                        last_stream_edit = now + e.retry_after
+                                    except NetworkError:  # TimedOut too: skip this update
+                                        logger.warning(
+                                            "proactive preview send failed chat_id=%d",
+                                            chat_id,
+                                            exc_info=True,
+                                        )
+                                        last_stream_edit = now + _ANSWER_EDIT_THROTTLE
                             elif now - last_stream_edit >= _ANSWER_EDIT_THROTTLE:
                                 try:
+                                    preview = _draft_preview(accumulated_text)
                                     await stream_msg.edit_text(
-                                        _draft_preview(accumulated_text),
-                                        link_preview_options=_NO_PREVIEW,
+                                        preview, link_preview_options=_NO_PREVIEW
                                     )
+                                    preview_text = preview
                                     last_stream_edit = now
                                 except RetryAfter as e:
                                     last_stream_edit = now + e.retry_after
@@ -945,18 +924,16 @@ class TelegramInterface(
                 for i, chunk in enumerate(_chunk(accumulated_text)):
                     html = _to_html(chunk)
                     if i == 0 and stream_msg is not None:
-                        try:
-                            await stream_msg.edit_text(
-                                html, parse_mode="HTML", link_preview_options=_NO_PREVIEW
-                            )
-                            stream_msg = None
-                            continue
-                        except Exception:
-                            logger.debug("proactive final edit failed, sending new", exc_info=True)
+                        shown = await _finish_preview(
+                            stream_msg, html, chunk, shows_all=preview_text == accumulated_text
+                        )
                         stream_msg = None
+                        if shown:
+                            continue
                     try:
                         sent.add(
-                            await bot.send_message(
+                            await _send_with_retry(
+                                bot,
                                 chat_id=chat_id,
                                 text=html,
                                 parse_mode="HTML",
@@ -964,7 +941,14 @@ class TelegramInterface(
                                 link_preview_options=_NO_PREVIEW,
                             )
                         )
-                    except Exception:
+                    except RetryAfter:
+                        logger.exception(
+                            "send_proactive_stream still flood-controlled chat_id=%d,"
+                            " chunk %d skipped",
+                            chat_id,
+                            i,
+                        )
+                    except BadRequest:  # refused, e.g. the HTML: nothing arrived
                         logger.warning(
                             "send_proactive_stream HTML failed chat_id=%d, retrying plain",
                             chat_id,
@@ -972,7 +956,8 @@ class TelegramInterface(
                         )
                         try:
                             sent.add(
-                                await bot.send_message(
+                                await _send_with_retry(
+                                    bot,
                                     chat_id=chat_id,
                                     text=chunk,
                                     message_thread_id=topic_id,
@@ -981,9 +966,17 @@ class TelegramInterface(
                         except Exception:
                             logger.exception(
                                 "send_proactive_stream plain fallback failed chat_id=%d,"
-                                " chunk skipped",
+                                " chunk %d skipped",
                                 chat_id,
+                                i,
                             )
+                    except Exception:  # timed out, network: it may have arrived, not resent
+                        logger.warning(
+                            "send_proactive_stream send failed chat_id=%d chunk %d, not resent",
+                            chat_id,
+                            i,
+                            exc_info=True,
+                        )
 
             # After the text: a push reads as a message with its files attached.
             for file in files:
@@ -1263,7 +1256,7 @@ class TelegramInterface(
             if not chat.is_forum:
                 return None
             me = await bot.get_chat_member(chat_id, bot.id)
-            can_create = _can_create_topics(me, chat)
+            can_create = _can_create_topics(me)
             private = user is not None and await self._only_members(chat_id, user)
         except Exception as e:
             logger.warning("chat space dropped chat=%s: %r", chat_id, e)
@@ -1744,7 +1737,9 @@ def _flood_wait(retry_state: RetryCallState) -> float:
 
 
 @retry(
-    retry=retry_if_exception_type((RetryAfter, TimedOut, NetworkError)),
+    # As _upload: never resend what Telegram refused, nor what timed out (it may have arrived).
+    retry=retry_if_exception_type((RetryAfter, NetworkError))
+    & retry_if_not_exception_type((BadRequest, TimedOut)),
     stop=stop_after_attempt(3),
     wait=_flood_wait,
     reraise=True,
@@ -1752,6 +1747,49 @@ def _flood_wait(retry_state: RetryCallState) -> float:
 async def _reply_text_with_retry(msg: Message, text: str, **kwargs) -> Message:
     """Send a reply with automatic retry on transient Telegram errors."""
     return await msg.reply_text(text, do_quote=False, **kwargs)
+
+
+@retry(
+    # Flood control only: a timed-out send may have arrived, and resending duplicates it.
+    retry=retry_if_exception_type(RetryAfter),
+    stop=stop_after_attempt(3),
+    wait=_flood_wait,
+    reraise=True,
+)
+async def _send_with_retry(bot, **kwargs) -> Message:
+    """``bot.send_message``, waiting out the flood control Telegram asks for."""
+    return await bot.send_message(**kwargs)
+
+
+@retry(
+    retry=retry_if_exception_type(RetryAfter),
+    stop=stop_after_attempt(3),
+    wait=_flood_wait,
+    reraise=True,
+)
+async def _edit_with_retry(message: Message, text: str, **kwargs) -> None:
+    """``message.edit_text``, waiting out the flood control Telegram asks for."""
+    await message.edit_text(text, **kwargs)
+
+
+async def _finish_preview(preview: Message, html: str, plain: str, *, shows_all: bool) -> bool:
+    """Edit the streamed *preview* into its final *html* (*plain* if Telegram refuses the
+    formatting). True when the preview now holds that text: the edit went through, or
+    Telegram calls it "not modified". After any other failure the preview may be stale
+    (a throttled one holds the beginning, a long one only the tail), so the text must be
+    sent anew, unless the preview already shows the whole reply (*shows_all*)."""
+    for text, formatting in ((html, {"parse_mode": "HTML"}), (plain, {})):
+        try:
+            await _edit_with_retry(preview, text, link_preview_options=_NO_PREVIEW, **formatting)
+            return True
+        except BadRequest as e:
+            if "message is not modified" in str(e).lower():  # it already shows this text
+                return True
+            logger.warning("Final edit refused", exc_info=True)
+        except Exception:  # timed out, network, flood control outlasting the retries
+            logger.warning("Final edit failed, preview shows all: %s", shows_all, exc_info=True)
+            return shows_all
+    return False
 
 
 async def _close_approval_prompt(prompt: Message, text: str) -> None:
@@ -2079,18 +2117,13 @@ async def _download(media: _Media) -> ContentPart:
     return await store_file(data, media.filename, media.mime_type, transcribe=media.transcribe)
 
 
-def _can_create_topics(me: ChatMember, chat: ChatFullInfo) -> bool:
-    """Whether the bot, a member *me* of the forum *chat*, may create topics there: as
-    its owner, as an admin with the right, or as a member the group (or, restricted,
-    its own rights) lets manage topics."""
+def _can_create_topics(me: ChatMember) -> bool:
+    """Whether the bot, as *me* in a forum, may create topics there: createForumTopic
+    needs its owner or an admin with the right, whatever members may do."""
     if isinstance(me, ChatMemberOwner):
         return True
     if isinstance(me, ChatMemberAdministrator):
         return bool(me.can_manage_topics)
-    if isinstance(me, ChatMemberRestricted):
-        return me.is_member and bool(me.can_manage_topics)
-    if isinstance(me, ChatMemberMember):
-        return chat.permissions is not None and bool(chat.permissions.can_manage_topics)
     return False
 
 
