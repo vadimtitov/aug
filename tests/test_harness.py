@@ -972,6 +972,7 @@ async def test_a_push_that_hangs_is_stopped_and_not_retried() -> None:
 
     harness, _ = _harness(_call("stubborn", {"seconds": 5}), AIMessage(content="never"))
     iface = MagicMock()
+    iface.name = "telegram"
     iface.resolve_context = AsyncMock(return_value="tg-1-0")
     iface.get_agent_version = AsyncMock(return_value="v")
     iface.conversation_id = MagicMock(return_value="tg-1")

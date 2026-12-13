@@ -62,6 +62,40 @@ CHAT_READ_FAILED = "read_chat failed: {error}"
 # Ends a message too long for one page of read_chat.
 CHAT_MESSAGE_TRUNCATED = "… [message truncated: too long for one page]"
 
+# new_chat and send_to_chat: what the target chat shows, what its agent reads, and what
+# the tools answer when they cannot.
+CHAT_RELAY_VISIBLE = "📨 From «{source}»: {text}"
+CHAT_RELAY_PROMPT = (
+    "[Message from the agent in chat «{source}» (chat_id {chat_id}), not from the user]\n{text}"
+)
+CHAT_RELAY_TURN_FAILED = "⚠️ The agent could not answer the message from «{source}»."
+CHAT_RELAY_UNAVAILABLE = "{tool} is not available here: it runs only in a chat's turn."
+CHAT_RELAY_UNATTENDED = (
+    "new_chat/send_to_chat only work in a turn the user is present in; reply in this chat instead."
+)
+CHAT_SEND_EMPTY_TEXT = "text is empty: say what to send."
+CHAT_SEND_CURRENT = "chat_id {chat_id!r} is this chat: answer here instead."
+CHAT_SEND_UNKNOWN = "No chat has id {chat_id!r}. Use a chat_id search_chats or new_chat returned."
+CHAT_SEND_CANNOT_POST = (
+    "Chat {chat_id!r} can't receive messages: its app ({interface}) is not running or "
+    "cannot post into a chat by itself."
+)
+CHAT_SEND_FAILED = "Sending to chat {chat_id!r} failed: {error}"
+NEW_CHAT_EMPTY_TITLE = "title is empty: give the new chat a title."
+NEW_CHAT_NO_SPACE = (
+    "No place to create a new chat from this chat: the bot can create chats in none of "
+    "the places it knows. Ask the user to create the chat themselves."
+)
+NEW_CHAT_SEVERAL_SPACES = (
+    "Several places could hold the new chat, and this chat is in none of them. Ask the "
+    "user to ask for it from a chat in the one they want:\n{spaces}"
+)
+NEW_CHAT_FAILED = "Creating the chat failed: {error}"
+NEW_CHAT_NOT_DELIVERED = (
+    "The chat was created, but text was not delivered: {error}. Deliver it with "
+    "send_to_chat to this chat_id; do not create another chat."
+)
+
 # The environment's last line when the session has an id: the context_id /hooks/push
 # takes to deliver to this conversation.
 CURRENT_CONVERSATION_ID = (

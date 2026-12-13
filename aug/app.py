@@ -44,6 +44,7 @@ from aug.config import get_settings
 from aug.core import transcript
 from aug.core.browser_view import BrowserViewHub
 from aug.core.chat_search.bm25 import BM25ChatSearch
+from aug.core.cross_chat import CrossChat
 from aug.core.dispatch import broadcast, deliver_unsolicited, fire_push
 from aug.core.jobs import job_runner
 from aug.core.mcp.manager import McpBootSnapshot, MCPManager
@@ -193,6 +194,8 @@ async def lifespan(app: FastAPI):
 
             # Interface registry — keyed by interface name, used for proactive notifications
             app.state.interfaces = {}
+            # new_chat and send_to_chat: deliver to the chats of those interfaces.
+            app.state.cross_chat = CrossChat(app.state.interfaces)
 
             # Live browser view — lazy; the screencast only runs while someone watches.
             app.state.browser_view_hub = BrowserViewHub(get_settings().BROWSER_CDP_URL)
@@ -259,6 +262,7 @@ async def lifespan(app: FastAPI):
             )
             yield
 
+            await app.state.cross_chat.stop()
             gateway_task.cancel()
             announce_task.cancel()
             await job_runner.stop()
