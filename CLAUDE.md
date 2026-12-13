@@ -354,7 +354,11 @@ LLM model selection is behaviour: when a model becomes configurable, it goes in
 
 ## Key rules
 
-- **Version** — every pull request to `main` raises `__version__` in `aug/__init__.py` (the only place it is set; `pyproject.toml` reads it). Semver: MAJOR for breaking changes, MINOR for features, PATCH for fixes. CI's `version` job fails a PR that doesn't.
+- **Nothing user-specific** — AUG is a product anyone can install. Code must work for every user out of the box: any language, locale, platform, setup. One user's case (their language, chats, ids, services, names, units) goes into their `settings.json`, never into code defaults, hardcoded logic, tests or comments; when a value must be configurable, its default is sensible for a stranger. User-facing strings are English, in `prompts.py`. Tests use made-up ids.
+- **Platform-neutral core** — `aug/core` speaks of conversations, spaces and direct chats. Platform words (topic, forum, group, chat id formats) stay inside the interface that owns them (`aug/api/interfaces/<platform>/`); core never parses platform ids.
+- **Minimal diffs** — a pull request does one agreed thing. No drive-by refactors, renames or new abstractions beyond its scope; a bug found on the way is reported, not fixed in passing.
+- **Public repository** — code, tests, comments, commit messages and PR descriptions carry the technical problem and fix only: no hostnames, IPs, emails, account or chat ids, or details about the people who run AUG.
+- **Version** — every pull request to `main` raises `__version__` in `aug/__init__.py` (the only place it is set; `pyproject.toml` reads it). Semver: MAJOR for breaking changes, MINOR for features, PATCH for fixes. CI's `version` job fails a PR that doesn't. After bumping it, reinstall the package (`uv sync --reinstall-package aug`) or the version test still sees the old one.
 - **LLM access** — always via `build_chat_model()` in `aug/core/llm.py`. Never instantiate `ChatOpenAI` directly.
 - **Settings** — always via `get_settings()` from `aug/config.py`. Never import `settings` at module level.
 - **Prompts** — all hardcoded strings passed to an LLM (system prompts, tool instructions, consolidation prompts, format instructions) must be defined as named constants in `aug/core/prompts.py`. Never define prompt strings inline in other modules.
