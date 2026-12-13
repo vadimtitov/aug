@@ -65,6 +65,7 @@ from aug.core.run import AgentRun, run_registry
 from aug.core.tools.context import current_tool_context
 from aug.storage import service_state
 from aug.utils.hushed import HushedError, hushed_command
+from tests.fixtures.storage import transcript_records
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 ADDR = Address(interface="rest_api", conversation_id="chat", chat_id="chat")
@@ -566,6 +567,9 @@ async def test_a_message_injected_before_the_process_is_up_reaches_the_turn(harn
 
     texts = [q["message"]["content"][1]["text"] for q in fake_client.instances[0].queries]
     assert texts == ["first", "second"]
+    records = [(r["event"], r.get("text")) for r in await transcript_records("chat")]
+    assert records[:2] == [("turn_started", "first"), ("injected", "second")]
+    assert records[-1][0] == "turn_ended"
 
 
 # -- self-started turns -------------------------------------------------------------
@@ -708,6 +712,9 @@ async def test_inject_reaches_the_turn_in_flight_only(harness, fake_client):
 
     texts = [q["message"]["content"][1]["text"] for q in fake_client.instances[0].queries]
     assert texts == ["first", "second"]
+    records = [(r["event"], r.get("text")) for r in await transcript_records("chat")]
+    assert records[:2] == [("turn_started", "first"), ("injected", "second")]
+    assert records[-1][0] == "turn_ended"
 
 
 async def test_cancel_interrupts_and_ends_cancelled(harness, fake_client):

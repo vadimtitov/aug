@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -183,6 +184,112 @@ async def test_transcript_logs_files_both_ways_without_their_bytes(tmp_path) -> 
     }
     assert (file_sent["filename"], file_sent["size"]) == ("chart.png", 9)
     assert "jpeg bytes" not in raw and "png bytes" not in raw
+
+
+async def _inject_while_running(message: Message, accept_inject: bool = True) -> bool:
+    harness = ScriptedHarness([TextDelta(text="answered")], accept_inject=accept_inject)
+    stream = harness.run(_msg("first"), "tg-1-0", TURN)
+    assert isinstance(await anext(stream), TurnStarted)
+    accepted = await harness.inject(message, "tg-1-0")
+    await _collect(stream)
+    return accepted
+
+
+async def test_an_injected_message_is_recorded_like_a_turns_message(tmp_path) -> None:
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"jpeg bytes")
+    message = Message(
+        parts=[
+            TextPart(text="and this"),
+            FilePart(path=photo, media_type="image/jpeg", filename="photo.jpg"),
+        ],
+        sender=SENDER,
+        message_ids=["41", "42"],
+    )
+
+    assert await _inject_while_running(message)
+
+    records = await transcript_records("tg-1")
+    assert [r["event"] for r in records] == ["turn_started", "injected", "turn_ended"]
+    injected = records[1]
+    assert injected["context_id"] == "tg-1-0"
+    assert {k: injected[k] for k in ("text", "user_id", "message_ids")} == {
+        "text": "and this",
+        "user_id": "1",
+        "message_ids": ["41", "42"],
+    }
+    assert [f["filename"] for f in injected["files"]] == ["photo.jpg"]
+    assert set(injected) - {"at", "event", "context_id"} == set(records[0]) - {
+        "at",
+        "event",
+        "context_id",
+        "interface",
+        "attended",
+        "follow_up",
+    }
+
+
+def _with_photo(text: str, photo) -> Message:
+    return Message(
+        parts=[
+            TextPart(text=text),
+            FilePart(path=photo, media_type="image/jpeg", filename="p.jpg"),
+        ],
+        sender=SENDER,
+    )
+
+
+async def test_a_stalled_file_read_gives_up_on_its_hash(tmp_path, monkeypatch) -> None:
+    """A file that cannot be read in time is recorded without its size and hash:
+    neither the turn nor an injection waits for it longer, and the records keep their
+    order."""
+    photo = tmp_path / "p.jpg"
+    photo.write_bytes(b"jpeg bytes")
+    stalled = threading.Event()
+    monkeypatch.setattr(transcript, "_HASH_SECONDS", 0.05)
+    monkeypatch.setattr(transcript, "file_sha256", lambda path: stalled.wait(5) and "late")
+    harness = ScriptedHarness([TextDelta(text="answered")], accept_inject=True)
+    stream = harness.run(_with_photo("first", photo), "tg-1-0", TURN)
+    try:
+        assert isinstance(await asyncio.wait_for(anext(stream), 1), TurnStarted)
+        assert await asyncio.wait_for(harness.inject(_with_photo("and this", photo), "tg-1-0"), 1)
+    finally:
+        stalled.set()
+    await _collect(stream)
+
+    records = await transcript_records("tg-1")
+    assert [r["event"] for r in records] == ["turn_started", "injected", "turn_ended"]
+    assert [(r["files"][0]["size"], r["files"][0]["sha256"]) for r in records[:2]] == [
+        (None, None),
+        (None, None),
+    ]
+
+
+async def test_a_refused_injection_is_not_recorded() -> None:
+    assert not await _inject_while_running(_msg("not taken"), accept_inject=False)
+    await ScriptedHarness(accept_inject=True).inject(_msg("no turn"), "tg-1-0")  # no run
+
+    assert [r["event"] for r in await transcript_records("tg-1")] == [
+        "turn_started",
+        "turn_ended",
+    ]
+
+
+async def test_a_failed_injected_write_never_fails_the_injection(monkeypatch) -> None:
+    async def broken(*_: object) -> None:
+        raise StorageError("database is down")
+
+    monkeypatch.setattr("aug.storage.events.insert", broken)
+
+    assert await _inject_while_running(_msg("still joins"))
+
+
+async def test_a_follow_up_turn_is_marked_as_one() -> None:
+    harness = ScriptedHarness([TextDelta(text="ok")])
+    await _collect(harness.run(_msg("leftover"), "tg-1-0", replace(TURN, follow_up=True)))
+
+    [started, _] = await transcript_records("tg-1")
+    assert started["follow_up"] is True
 
 
 async def test_a_failing_transcript_never_fails_the_turn(
@@ -420,6 +527,12 @@ async def test_injection_lands_at_the_next_tool_round() -> None:
     assert injected is True
     assert agent.seen[1][-1].content == MID_RUN_INJECTION_PREFIX + "also this"
     assert events[-1].unconsumed == []
+    records = [r for r in await transcript_records("tg-1") if r["event"] != "tool_started"]
+    assert [(r["event"], r["text"]) for r in records][:2] == [
+        ("turn_started", "start"),
+        ("injected", "also this"),
+    ]
+    assert [r["event"] for r in records][2:] == ["turn_ended"]
 
 
 async def test_a_late_injection_comes_back_unconsumed() -> None:

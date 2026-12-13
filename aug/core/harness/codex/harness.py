@@ -171,7 +171,7 @@ class CodexHarness(Harness):
                     event = replace(event, unconsumed=[*event.unconsumed, *refused])
                 yield event
 
-    async def inject(self, message: Message, context_id: str) -> bool:
+    async def _inject(self, message: Message, context_id: str) -> bool:
         run = self._active_run(context_id)
         if run is None or not run.accepting:
             return False

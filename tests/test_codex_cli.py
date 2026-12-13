@@ -47,6 +47,7 @@ from tests.codex_fake_api import (
     message,
     said,
 )
+from tests.fixtures.storage import transcript_records
 
 try:
     codex_cli_bin.bundled_codex_path()
@@ -275,6 +276,12 @@ async def test_a_message_sent_mid_turn_joins_it(harness, api):
         await harness.cancel("ctx")
         events = await turn
     assert isinstance(events[-1], TurnEnded) and events[-1].cancelled
+    records = [(r["event"], r.get("text")) for r in await transcript_records("chat")]
+    assert [r for r in records if r[0] != "tool_started"] == [
+        ("turn_started", "MARK:slow"),
+        ("injected", "also this"),
+        ("turn_ended", records[-1][1]),
+    ]
 
 
 async def test_stop_ends_the_turn_and_its_tool(harness):

@@ -136,7 +136,7 @@ by `Harness.run()` through `aug/core/transcript.py` — one row per record:
 | `id` | big integer, autoincrement primary key: append order |
 | `conversation_id` | `BaseInterface.conversation_id`; no foreign key (most conversations have no `conversations` row) |
 | `context_id` | the session the record belongs to |
-| `kind` | `turn_started`, `turn_ended`, `tool_started`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed`, `delivered` |
+| `kind` | `turn_started`, `turn_ended`, `tool_started`, `injected`, `approval_requested`, `approval_resolved`, `file_sent`, `reflexed`, `delivered` |
 | `at` | when the record was made (appended, not inserted: see below) |
 | `data` | the record's other fields, JSON (JSONB on PostgreSQL), as `json.dumps(..., default=str)` writes them |
 
@@ -149,15 +149,30 @@ scheduled tasks, unsolicited turns — has `message_ids`: the messages the reply
 out as, text chunks and files, a message streamed by edits once; not typing, tool
 status, approval prompts or error notes. It is recorded under the session the turn ran
 in, in the conversation it was delivered to (an isolated push's session is its own).
-A forward push (no turn) writes none. Messages injected into a running turn are not
-recorded at all; those left over become a follow-up turn's `turn_started`.
+A forward push (no turn) writes none.
+
+A message the user sends while a turn is running joins that turn (`Harness.inject`)
+and is then recorded as `injected` under the running turn's conversation and session,
+with a `turn_started` message's fields: `text`, `user_id`, `message_ids`, `files`.
+Injected messages a turn left unconsumed get a follow-up turn whose `turn_started` has
+`follow_up: true`: it repeats those `injected` records, so readers of messages skip it.
+Older records have neither: there the leftovers are the follow-up's `turn_started` and
+consumed injections are not recorded. `injected` is queued once the harness has taken
+the message, so it may land after the turn's `turn_ended`, or be lost if its caller is
+cancelled meanwhile: both accepted. Files' size and SHA-256 are given up on after 3 s.
+
+`events.add_listener` and `conversations.add_title_listener` register in-process
+callbacks run after a write commits (the stored rows; a conversation whose title may
+have changed). The chat search index (`docs/design/chat-search.md`) keeps up through
+them. What a listener raises is logged, never the write's.
 
 One index, `(conversation_id, id)`: a conversation's events in order, and its last
 ones (the B-tree scanned backwards). That is all the reflexes' read needs:
 `recent_messages` takes the conversation's last `RECENT_WINDOW` (400) records — every
-session's, every kind — and picks from them the session's last *n* messages of turns
-someone was there for, as the old reader took the conversation file's last 256 KB and
-then filtered it by session. So a long history costs no more than a short one, and a
+session's, every kind — and picks from them the session's last *n* messages
+(`turn_started`, `injected`, `turn_ended`) of turns someone was there for, as the old
+reader took the conversation file's last 256 KB and then filtered it by session. So a
+long history costs no more than a short one, and a
 session the conversation has long moved on from finds nothing, as before. The window
 counts records where the old one counted bytes: 400 records is about what 256 KB held
 at the ~700 bytes a production record averages; through bigger records it reaches

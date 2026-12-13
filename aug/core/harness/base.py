@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
+from typing import Any
 
 from aug.core.harness.types import (
     Address,
@@ -102,9 +103,24 @@ class Harness(ABC):
     ) -> AsyncIterator[HarnessEvent]:
         """The harness's own turn.  May raise; may end with its own TurnEnded."""
 
-    @abstractmethod
     async def inject(self, message: Message, context_id: str) -> bool:
-        """Add *message* to the turn in flight.  False if nothing is running."""
+        """Add *message* to the turn in flight.  False if nothing is running.  Once it
+        joined, the transcript records it (``injected``) in the turn's conversation."""
+        run = self._active_run(context_id)
+        fields = await _message_fields(message)
+        # Benign races, accepted: _inject() awaits delivery, so the turn may end
+        # meanwhile and this record land after its turn_ended; and a cancellation
+        # while it waits may lose the record of a message that did join.
+        if not await self._inject(message, context_id):
+            return False
+        if run is not None and run.conversation_id:
+            Transcript(run.conversation_id).append("injected", context_id, **fields)
+        return True
+
+    @abstractmethod
+    async def _inject(self, message: Message, context_id: str) -> bool:
+        """The harness's own inject(): add *message* to the turn in flight.  False if
+        nothing is running."""
 
     @abstractmethod
     async def cancel(self, context_id: str) -> bool:
@@ -167,7 +183,7 @@ class Harness(ABC):
             return []
         records = await transcript.recent(context_id, REFLEX_HISTORY)
         history = [
-            Exchange(role="user" if r.kind == "turn_started" else "assistant", text=r.data["text"])
+            Exchange(role="assistant" if r.kind == "turn_ended" else "user", text=r.data["text"])
             for r in records
         ]
         return await run_reflexes(self.reflexes, message.text, history)
@@ -242,27 +258,23 @@ class Harness(ABC):
         try:
             if run is not None:
                 self._open_turn(context_id, turn)
-            yield TurnStarted(context_id=context_id)
             logger.info(
                 "turn_start context=%s interface=%s attended=%s",
                 context_id,
                 turn.reply_to.interface,
                 turn.attended,
             )
+            # Queued before TurnStarted: from there on a message may be injected, and
+            # its record comes after the turn's.
             transcript.append(
                 "turn_started",
                 context_id,
                 interface=turn.reply_to.interface,
                 attended=turn.attended,
-                user_id=message.sender.user_id,
-                text=message.text,
-                message_ids=message.message_ids,
-                files=[
-                    await file_record(p.path, p.media_type, p.filename)
-                    for p in message.parts
-                    if isinstance(p, FilePart)
-                ],
+                follow_up=turn.follow_up,
+                **await _message_fields(message),
             )
+            yield TurnStarted(context_id=context_id)
             if reflexed:
                 transcript.append("reflexed", context_id, notes=[r.note for r in reflexed])
             for r in reflexed:
@@ -365,11 +377,31 @@ def _log_tool_end(name: str, error: bool, started: float | None) -> None:
         logger.info("tool_end tool=%s duration=%.2fs", name, elapsed)
 
 
+async def _message_fields(message: Message) -> dict[str, Any]:
+    """What the transcript records of a user's message (``turn_started``,
+    ``injected``): who sent it, its text, its platform ids, its files (never their
+    bytes)."""
+    return {
+        "user_id": message.sender.user_id,
+        "text": message.text,
+        "message_ids": message.message_ids,
+        "files": [
+            await file_record(p.path, p.media_type, p.filename)
+            for p in message.parts
+            if isinstance(p, FilePart)
+        ],
+    }
+
+
 def _register_run(context_id: str, turn: TurnContext, owner: Harness) -> AgentRun:
     existing = run_registry.get(context_id)
     if existing is not None and existing.active:
         existing.request_stop()  # the run lock should rule this out; never leave two
-    run = AgentRun(accepts_injection=turn.attended, owner=owner)
+    run = AgentRun(
+        accepts_injection=turn.attended,
+        owner=owner,
+        conversation_id=turn.reply_to.conversation_id,
+    )
     run_registry.set(context_id, run)
     return run
 

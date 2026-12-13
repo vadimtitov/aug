@@ -40,9 +40,27 @@ Secrets: `hushed list` names the stored secrets; each reaches shell commands as 
 and their values are redacted from output.
 Connected accounts (OAuth): call http://127.0.0.1:8799/<provider>/<api path> from the \
 shell and the gateway adds the account's token.
+Past chats: when the user refers to something discussed before or in another chat, or \
+you lack context you may have had earlier, search them with search_chats before saying \
+you don't know or asking the user to repeat it.
 
 This prompt is fixed for the session: edits to these files show from the next session \
 (after /clear)."""
+
+# search_chats and read_chat: what they answer when they cannot.
+CHAT_SEARCH_BUILDING = "The chat index is still building, try again in a few seconds."
+CHAT_SEARCH_UNAVAILABLE = "Chat search is not available: AUG has not started it."
+CHAT_SEARCH_BAD_DATE = "Bad {name} {value!r}: use YYYY-MM-DD, e.g. 2026-12-01."
+CHAT_SEARCH_DATES_REVERSED = "start_date {start} is after end_date {end}."
+CHAT_SEARCH_FAILED = "search_chats failed: {error}"
+CHAT_READ_UNKNOWN = "No chat has id {chat_id!r}. Use a chat_id search_chats returned."
+CHAT_READ_BAD_TOKEN = (
+    "Bad page_token: {reason}. Use a page_token from search_chats or read_chat for this "
+    "chat, or none for the chat's last page."
+)
+CHAT_READ_FAILED = "read_chat failed: {error}"
+# Ends a message too long for one page of read_chat.
+CHAT_MESSAGE_TRUNCATED = "… [message truncated: too long for one page]"
 
 # The environment's last line when the session has an id: the context_id /hooks/push
 # takes to deliver to this conversation.

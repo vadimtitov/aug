@@ -42,7 +42,7 @@ class ScriptedHarness(Harness):
         for event in self.events:
             yield event
 
-    async def inject(self, message: Message, context_id: str) -> bool:
+    async def _inject(self, message: Message, context_id: str) -> bool:
         if self.accept_inject:
             self.injected.append((message, context_id))
         return self.accept_inject

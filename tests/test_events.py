@@ -122,6 +122,27 @@ async def test_recent_messages_returns_the_sessions_last_messages_oldest_first(
     assert [r["text"] for r in found] == ["a2", "q3", "a3"]
 
 
+async def test_recent_messages_includes_injected_messages_once(store: Database) -> None:
+    """An injected message is the user's; the follow-up turn its leftovers start
+    repeats it, so that turn's own record is left out."""
+    await events.append("tg-1", "s1", "turn_started", {"text": "q1", "attended": True})
+    await events.append("tg-1", "s1", "injected", {"text": "also", "files": []})
+    await events.append("tg-1", "s1", "turn_ended", {"text": "a1"})
+    await events.append(
+        "tg-1", "s1", "turn_started", {"text": "also", "attended": True, "follow_up": True}
+    )
+    await events.append("tg-1", "s1", "turn_ended", {"text": "a2"})
+
+    found = await events.recent_messages("tg-1", "s1", 10)
+
+    assert [(r.kind, r.data["text"]) for r in found] == [
+        ("turn_started", "q1"),
+        ("injected", "also"),
+        ("turn_ended", "a1"),
+        ("turn_ended", "a2"),
+    ]
+
+
 @pytest.mark.parametrize("n", [0, -1])
 async def test_recent_messages_of_none_is_empty(store: Database, n: int) -> None:
     await events.append("tg-1", "s1", "turn_started", {"text": "q"})
@@ -336,3 +357,33 @@ def _parse(line: str) -> dict[str, Any]:
     record = json.loads(line)
     del record["at"]
     return record
+
+
+async def test_insert_returns_each_event_with_its_own_id_in_one_statement(
+    store: Database,
+) -> None:
+    """A batch is one INSERT on either dialect (no row-at-a-time RETURNING), and each
+    id comes back with its own row, whatever order the database returns them in."""
+    records = [
+        events.prepare(f"tg-{n % 3}", f"s{n % 2}", "turn_started", {"text": f"m{n}", "n": n})
+        for n in range(100)
+    ]
+    inserts: list[str] = []
+
+    def count(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().upper().startswith("INSERT"):
+            inserts.append(statement)
+
+    engine = store.engine.sync_engine
+    sa.event.listen(engine, "before_cursor_execute", count)
+    try:
+        stored = await events.insert(records)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", count)
+
+    assert len(inserts) == 1
+    assert [e.data["n"] for e in stored] == list(range(100))
+    assert [e.id for e in stored] == sorted(e.id for e in stored)
+    by_id = {e.id: e for e in await events.get_many([e.id for e in stored])}
+    for event in stored:
+        assert by_id[event.id] == event

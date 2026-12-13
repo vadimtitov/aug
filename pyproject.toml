@@ -44,6 +44,8 @@ dependencies = [
     "markdownify>=1.2",
     "sqlalchemy[asyncio]>=2.1",
     "alembic>=1.13",
+    "tantivy>=0.27.0",
+    "pystemmer>=3.2.1",
 ]
 
 [project.optional-dependencies]
