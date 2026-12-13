@@ -25,6 +25,12 @@ from typing import Any
 
 import markdown as md
 from telegram import (
+    ChatFullInfo,
+    ChatMember,
+    ChatMemberAdministrator,
+    ChatMemberMember,
+    ChatMemberOwner,
+    ChatMemberRestricted,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -35,7 +41,7 @@ from telegram import (
     MessageOriginUser,
     Update,
 )
-from telegram.constants import ChatAction, MessageLimit
+from telegram.constants import ChatAction, ChatMemberStatus, ForumTopicLimit, MessageLimit
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
@@ -58,6 +64,7 @@ from tenacity import (
 
 from aug.api.interfaces.base import (
     BaseInterface,
+    ChatSpace,
     ContentPart,
     ConversationInfo,
     IncomingMessage,
@@ -246,6 +253,7 @@ class TelegramInterface(
     _SshMixin, _ClaudeLoginMixin, _CodexLoginMixin, _StatusMixin, BaseInterface[Update]
 ):
     name = "telegram"
+    can_post = True
     _debounce_window = 0.1  # 100ms — collects rapid-fire forwarded messages into one run
 
     def __init__(self) -> None:
@@ -748,11 +756,8 @@ class TelegramInterface(
         if context_id == "new":
             if chat_id is None:
                 raise ValueError("chat_id is required when context_id='new'")
-            if not self._bot_app:
-                raise RuntimeError("Telegram bot is not running")
             name = topic_name or "New Topic"
-            topic = await self._bot_app.bot.create_forum_topic(chat_id=chat_id, name=name)
-            context_id = await get_context_id(chat_id, topic_id=topic.message_thread_id)
+            context_id = await self._create_topic(chat_id, name)
             self._write_title_soon(context_id, name)
             return context_id
 
@@ -760,6 +765,47 @@ class TelegramInterface(
 
     def conversation_id(self, context_id: str) -> str:
         return get_conversation_id(context_id)
+
+    async def current_context_id(self, conversation_id: str) -> str:
+        """A topic's thread never changes; a plain chat's ends in its session counter."""
+        topic = parse_topic_conversation(conversation_id)
+        if topic is not None:
+            return await get_context_id(*topic)
+        chat_id = parse_chat_conversation(conversation_id)
+        if chat_id is None:
+            raise ValueError(f"Not a Telegram conversation: {conversation_id!r}")
+        return await get_context_id(chat_id, None)
+
+    async def chat_spaces(self, conversation_id: str) -> list[ChatSpace]:
+        """Forum groups: from a group or one of its topics, that group; from a DM, every
+        group the bot knows of (it has a conversation there), ``private`` when the DM's
+        user and the bot are its only members.  The bot has no API to list its chats.
+        A group whose API calls fail (the bot left it, no access) is left out."""
+        if not self._bot_app:
+            return []
+        chat_id = parse_chat_conversation(
+            get_parent_conversation_id(conversation_id) or conversation_id
+        )
+        if chat_id is None:
+            return []
+        if chat_id < 0:
+            groups, user = {chat_id}, None
+        else:  # a DM: its chat id is its user's id
+            groups, user = await self._known_groups(), chat_id
+        spaces = await asyncio.gather(*(self._chat_space(group, user) for group in groups))
+        return [space for space in spaces if space is not None]
+
+    async def create_chat(self, space_id: str, title: str) -> str:
+        """Create a forum topic in the group *space_id*; the title is cut to Telegram's
+        limit."""
+        chat_id = parse_chat_conversation(space_id)
+        if chat_id is None:
+            raise ValueError(f"Not a Telegram group: {space_id!r}")
+        title = title[: ForumTopicLimit.MAX_NAME_LENGTH]
+        conversation_id = self.conversation_id(await self._create_topic(chat_id, title))
+        # Its row, so send_to_chat knows it; a failed write raises.
+        await conversations.set_title(conversation_id, self.name, title)
+        return conversation_id
 
     def parent_conversation_id(self, conversation_id: str) -> str | None:
         return get_parent_conversation_id(conversation_id)
@@ -1191,6 +1237,50 @@ class TelegramInterface(
             return
         context_id = await get_context_id(update.effective_chat.id, topic_id=topic_id)
         await self._record_title(context_id, name)
+
+    async def _create_topic(self, chat_id: int, name: str) -> str:
+        """Create a forum topic named *name* in *chat_id*; its thread ID.  The caller
+        records its title."""
+        if not self._bot_app:
+            raise RuntimeError("Telegram bot is not running")
+        topic = await self._bot_app.bot.create_forum_topic(chat_id=chat_id, name=name)
+        return await get_context_id(chat_id, topic_id=topic.message_thread_id)
+
+    async def _known_groups(self) -> set[int]:
+        """Group chat ids the bot has a conversation in (the group's or a topic's)."""
+        chat_ids = {
+            parse_chat_conversation(get_parent_conversation_id(c) or c)
+            for c in await conversations.list_ids(self.name)
+        }
+        return {chat_id for chat_id in chat_ids if chat_id is not None and chat_id < 0}
+
+    async def _chat_space(self, chat_id: int, user: int | None) -> ChatSpace | None:
+        """The forum group *chat_id* as a space (``private`` for *user*), or None when
+        it is not a forum or the API fails for it."""
+        bot = self._bot_app.bot  # type: ignore[union-attr]
+        try:
+            chat = await bot.get_chat(chat_id)
+            if not chat.is_forum:
+                return None
+            me = await bot.get_chat_member(chat_id, bot.id)
+            can_create = _can_create_topics(me, chat)
+            private = user is not None and await self._only_members(chat_id, user)
+        except Exception as e:
+            logger.warning("chat space dropped chat=%s: %r", chat_id, e)
+            return None
+        return ChatSpace(
+            id=chat_conversation_id(chat_id),
+            title=chat.title,
+            private=private,
+            can_create=can_create,
+        )
+
+    async def _only_members(self, chat_id: int, user: int) -> bool:
+        """Whether *user* and the bot are the only members of *chat_id*."""
+        bot = self._bot_app.bot  # type: ignore[union-attr]
+        if await bot.get_chat_member_count(chat_id) != 2:
+            return False
+        return _is_member(await bot.get_chat_member(chat_id, user))
 
     async def _record_title(self, context_id: str, title: str, *, overwrite: bool = True) -> None:
         """Store *title* as the name of *context_id*'s conversation (with
@@ -1987,3 +2077,29 @@ async def _download(media: _Media) -> ContentPart:
         return TextContent(text=USER_FILE_TOO_LARGE.format(filename=media.filename))
     data = await tg_file.download_as_bytearray()  # bytes-like; no second copy
     return await store_file(data, media.filename, media.mime_type, transcribe=media.transcribe)
+
+
+def _can_create_topics(me: ChatMember, chat: ChatFullInfo) -> bool:
+    """Whether the bot, a member *me* of the forum *chat*, may create topics there: as
+    its owner, as an admin with the right, or as a member the group (or, restricted,
+    its own rights) lets manage topics."""
+    if isinstance(me, ChatMemberOwner):
+        return True
+    if isinstance(me, ChatMemberAdministrator):
+        return bool(me.can_manage_topics)
+    if isinstance(me, ChatMemberRestricted):
+        return me.is_member and bool(me.can_manage_topics)
+    if isinstance(me, ChatMemberMember):
+        return chat.permissions is not None and bool(chat.permissions.can_manage_topics)
+    return False
+
+
+def _is_member(member: ChatMember) -> bool:
+    """Whether *member* is in the chat now: a restricted user only while ``is_member``."""
+    if isinstance(member, ChatMemberRestricted):
+        return member.is_member
+    return member.status in (
+        ChatMemberStatus.OWNER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.MEMBER,
+    )

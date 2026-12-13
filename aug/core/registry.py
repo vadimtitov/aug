@@ -26,7 +26,7 @@ from aug.core.harness.types import ModelTier
 from aug.core.reflexes import Reflex
 from aug.core.reflexes.homeassistant import HomeAssistantReflex
 from aug.core.tools.brave_search import brave_search
-from aug.core.tools.chats import read_chat, search_chats
+from aug.core.tools.chats import new_chat, read_chat, search_chats, send_to_chat
 from aug.core.tools.fetch_page import fetch_page
 from aug.core.tools.gmail import gmail_draft, gmail_read_thread, gmail_search, gmail_send
 from aug.core.tools.image_gen import edit_image, generate_image
@@ -115,6 +115,8 @@ _TOOLS = [
     upload_ssh_file,
     search_chats,
     read_chat,
+    new_chat,
+    send_to_chat,
 ]
 # The agent CLIs' profiles (Claude Code, Codex): AUG's tools except those the CLI has
 # its own of (run_bash: its shell, brave_search: its web search, get_skill: its skills).

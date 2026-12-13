@@ -28,12 +28,13 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import FastAPI
 
 from aug.core.harness import (
     Address,
+    Harness,
     HarnessEvent,
     Message,
     Sender,
@@ -49,6 +50,9 @@ from aug.core.run import ISOLATED_CONTEXT_PREFIX, run_registry
 from aug.storage import tasks
 from aug.storage.tasks import ScheduledTask
 from aug.utils.app_ref import get_app
+
+if TYPE_CHECKING:
+    from aug.api.interfaces.base import BaseInterface
 
 InterfaceName = Literal["telegram", "rest_api"]
 
@@ -177,15 +181,33 @@ async def fire_push(
         if push_type == "agent_isolated"
         else actual_context_id
     )
+    await run_push_turn(
+        iface, harness, context_id=actual_context_id, run_context_id=run_context_id, message=message
+    )
+
+
+async def run_push_turn(
+    iface: "BaseInterface",
+    harness: Harness,
+    *,
+    context_id: str,
+    run_context_id: str,
+    message: str,
+) -> None:
+    """Run *message* as an unattended agent turn (an ``agent`` push) in *run_context_id*
+    under its run lock and deliver the reply to *context_id*.  Timeout and step limit
+    are told in the chat; any other error raises ``PushTurnFailed``."""
     turn = TurnContext(
         reply_to=Address(
-            interface=interface,
-            conversation_id=iface.conversation_id(actual_context_id),
-            chat_id=_extract_chat_id(actual_context_id) or "",
+            interface=iface.name,
+            conversation_id=iface.conversation_id(context_id),
+            chat_id=_extract_chat_id(context_id) or "",
         ),
         attended=False,
     )
-    prompt = Message(parts=[TextPart(text=message)], sender=Sender(interface=interface, user_id=""))
+    prompt = Message(
+        parts=[TextPart(text=message)], sender=Sender(interface=iface.name, user_id="")
+    )
     ended: TurnEnded | None = None
 
     async def events(stream: AsyncIterator[HarnessEvent]) -> AsyncIterator[HarnessEvent]:
@@ -205,7 +227,7 @@ async def fire_push(
         try:
             async with timeout:
                 async with aclosing(harness.run(prompt, run_context_id, turn)) as stream:
-                    await iface.send_proactive_stream(actual_context_id, events(stream))
+                    await iface.send_proactive_stream(context_id, events(stream))
         except TimeoutError:
             if not timeout.expired():
                 raise  # a timeout inside delivery, not ours: fire_task retries it
@@ -213,12 +235,12 @@ async def fire_push(
             logger.warning("push turn timed out context=%s", run_context_id)
             minutes = UNATTENDED_TIMEOUT_SECONDS // 60
             await iface.send_proactive(
-                actual_context_id, UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=minutes)
+                context_id, UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=minutes)
             )
             return
 
     if ended is not None and ended.error is not None:  # step_limit: retrying won't help
-        await iface.send_proactive(actual_context_id, error_text(ended.error))
+        await iface.send_proactive(context_id, error_text(ended.error))
 
 
 async def deliver_unsolicited(

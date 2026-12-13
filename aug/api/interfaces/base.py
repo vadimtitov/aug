@@ -142,6 +142,20 @@ class ConversationInfo(BaseModel, frozen=True):
     direct: bool
 
 
+class ChatSpace(BaseModel, frozen=True):
+    """A place on a platform where chats can be created (a Telegram forum group).
+
+    id:         its conversation id.
+    private:    only the user of the direct chat asked about and the bot are in it.
+    can_create: the bot may create chats there.
+    """
+
+    id: str
+    title: str | None
+    private: bool
+    can_create: bool
+
+
 class IncomingMessage(BaseModel):
     """Incoming message after translation from platform-specific input."""
 
@@ -186,6 +200,9 @@ class BaseInterface[ContextT](ABC):
     # Whether to tell the user in the chat when the context crosses a warning level.
     # An interface whose clients read the context themselves turns it off.
     _warns_context: bool = True
+    # Whether send_proactive reaches the user: the interface can post into a chat on
+    # its own, with nobody waiting on a request.
+    can_post: ClassVar[bool] = False
 
     def __init__(self) -> None:
         self._debounce_buf: dict[str, list[tuple[IncomingMessage, Message]]] = {}
@@ -282,6 +299,18 @@ class BaseInterface[ContextT](ABC):
 
         Must be implemented if send_stream is not overridden.
         """
+        raise NotImplementedError
+
+    async def current_context_id(self, conversation_id: str) -> str:
+        """The thread *conversation_id* talks in now (a reset may change it)."""
+        raise NotImplementedError
+
+    async def chat_spaces(self, conversation_id: str) -> list[ChatSpace]:
+        """Where a chat created from *conversation_id* could go; default: nowhere."""
+        return []
+
+    async def create_chat(self, space_id: str, title: str) -> str:
+        """Create a chat titled *title* in *space_id*; its conversation id."""
         raise NotImplementedError
 
     def parent_conversation_id(self, conversation_id: str) -> str | None:
