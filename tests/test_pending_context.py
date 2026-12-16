@@ -528,9 +528,7 @@ async def test_a_turn_that_ends_as_the_timeout_expires_is_timed_out(db) -> None:
 
     notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=0.2 // 60)
     iface.send_proactive.assert_awaited_once_with(CHAT, notice)
-    assert await _texts() == [
-        f"(Automatic run; timed out, prompt: check)\nWorking on it.\n\n{notice}"
-    ]
+    assert await _texts() == [f"(Automatic run; timed out, prompt: check)\n{notice}"]
 
 
 async def test_a_stalled_record_releases_the_chat_within_the_bound(db, slow_close) -> None:
@@ -572,6 +570,44 @@ async def test_telegram_timeout_records_only_the_notice(db) -> None:
 
     notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=0.2 // 60)
     assert await _texts(TG_CHAT) == [f"(Automatic run; timed out, prompt: check)\n{notice}"]
+
+
+async def test_telegram_turn_ended_after_the_timeout_never_bypasses_the_chat_lock(db) -> None:
+    """A harness that catches the timeout's cancellation and ends its turn: the user's
+    next turn gets the chat only once the record is in, and the reply is never sent."""
+    ended = asyncio.Event()
+
+    class EndsWhenCancelled(ScriptedHarness):
+        async def _run(self, message, context_id, turn) -> AsyncIterator[HarnessEvent]:
+            yield TextDelta(text="Working on it.")
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                ended.set()
+                yield TurnEnded(cancelled=True)
+
+    seen: list[list[str]] = []
+
+    async def user_turn() -> None:
+        await ended.wait()
+        async with run_registry.run_lock(TG_CHAT):
+            seen.append(await _texts(TG_CHAT))
+
+    async def slow_send(**_kwargs) -> MagicMock:
+        await asyncio.sleep(0.01)  # a real send: the user's turn gets to run meanwhile
+        return MagicMock()
+
+    tg = _telegram()
+    tg._bot_app.bot.send_message.side_effect = slow_send
+    user = asyncio.create_task(user_turn())
+    with patch("aug.core.dispatch.UNATTENDED_TIMEOUT_SECONDS", 0.2):
+        await _push_via(EndsWhenCancelled(), tg, "telegram")
+    await asyncio.wait_for(user, 2)
+
+    notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=0.2 // 60)
+    assert seen == [[f"(Automatic run; timed out, prompt: check)\n{notice}"]]
+    sent = [c.kwargs["text"] for c in tg._bot_app.bot.send_message.await_args_list]
+    assert sent == [notice]
 
 
 async def test_telegram_records_only_the_chunks_that_were_sent(db) -> None:

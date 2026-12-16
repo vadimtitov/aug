@@ -245,13 +245,16 @@ async def run_push_turn(
             async for event in stream:
                 if isinstance(event, TurnEnded):
                     ended = event
+                    # Both raised inside the stream, before the interface sends the text
+                    # it collected.
+                    if timeout.expired():
+                        # The harness caught our cancellation and ended the turn.
+                        raise TimeoutError
                     if event.error is not None and event.error.kind != "step_limit":
-                        # Raised inside the stream, before the interface sends the text it
-                        # collected: fire_task retries the whole turn, so a partial reply
-                        # now would reach the user twice.
+                        # fire_task retries the whole turn, so a partial reply now would
+                        # reach the user twice.
                         raise PushTurnFailed(f"push turn failed: {event.error.kind}")
-                    # Already expired: handled as timed out below.
-                    if isolated and not timeout.expired():
+                    if isolated:
                         # The generation is over: waiting for the chat is not a hang.
                         timeout.reschedule(None)
                         await lock_chat()
