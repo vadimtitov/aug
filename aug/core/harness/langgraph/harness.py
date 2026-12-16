@@ -103,13 +103,7 @@ class LangGraphHarness(Harness):
         )
         return self._stream(graph_input, message, context_id, turn)
 
-    async def add_context(self, text: str, context_id: str) -> None:
-        """Append *text* to an idle session's history without running a turn."""
-        await self.agent.aupdate_state(
-            _config(context_id), {"messages": [HumanMessage(content=text)]}, self._checkpointer
-        )
-
-    async def _inject(self, message: Message, context_id: str) -> bool:
+    async def _inject_user_message(self, message: Message, context_id: str) -> bool:
         run = self._active_run(context_id)
         if run is None or not run.accepting:
             return False

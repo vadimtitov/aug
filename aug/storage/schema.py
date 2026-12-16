@@ -155,6 +155,22 @@ class Event(Base):
     )
 
 
+class PendingContext(Base):
+    """Context queued for a session, shown at the start of its next turn
+    (``aug/storage/pending_context.py``); ids never reused."""
+
+    __tablename__ = "pending_context"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True
+    )
+    context_id: Mapped[str] = mapped_column(index=True)
+    author: Mapped[str]
+    text: Mapped[str]
+    created_at: Mapped[datetime]
+
+
 class Reminder(Base):
     """Legacy one-shot reminders. Nothing writes here any more (scheduled_tasks
     replaced them); kept so existing databases keep their rows."""

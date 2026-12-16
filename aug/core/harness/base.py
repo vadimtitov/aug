@@ -17,6 +17,7 @@ from aug.core.harness.types import (
     Address,
     ApprovalRequested,
     ApprovalResolved,
+    ContextAuthor,
     ContextUsage,
     FileEmitted,
     FilePart,
@@ -41,13 +42,22 @@ from aug.core.prompts import (
     HARNESS_ERROR_MESSAGES,
     HARNESS_LOGIN_MESSAGES,
     HARNESS_RETRY_AT_SUFFIX,
+    PENDING_CONTEXT_AGENT,
+    PENDING_CONTEXT_DROPPED,
+    PENDING_CONTEXT_EXTERNAL,
     REFLEX_NOTE,
 )
 from aug.core.reflexes import Exchange, Reflex, ReflexOutput, run_reflexes
 from aug.core.run import AgentRun, run_registry
 from aug.core.transcript import Transcript, file_record
+from aug.storage import pending_context
+from aug.utils.bounded import bounded
 
 logger = logging.getLogger(__name__)
+
+# How long a turn waits to read or clear its queued context, and an isolated push to
+# queue its record, before going on without.
+PENDING_CONTEXT_DB_TIMEOUT_SECONDS = 5
 
 # How long reading the context after a turn may hold the turn's end back.
 CONTEXT_AFTER_TURN_SECONDS = 10
@@ -71,8 +81,9 @@ class Harness(ABC):
     ) -> AsyncIterator[HarnessEvent]:
         """One agent turn.  Never raises.
 
-        The first event is TurnStarted, yielded once the turn can take inject(); the
-        last is always TurnEnded, carrying any error and how full the context now is.
+        The first event is TurnStarted, yielded once the turn can take
+        inject_user_message(); the last is always TurnEnded, carrying any error and how
+        full the context now is.
         The turn is logged and written to AUG's transcript here, so every harness
         records it the same way.  A tool whose approval was not granted ends with
         ``ToolEnded(error=True)``.
@@ -80,16 +91,26 @@ class Harness(ABC):
         The profile's reflexes run first, on a turn someone is there for (not a push,
         a job or a follow-up of leftover messages): what they did is added to the
         message the harness's agent sees, and their display text follows TurnStarted.
+
+        The context queued for *context_id* (inject_context) goes before the message's
+        own parts in the message the agent sees, never in the transcript; it is deleted
+        once the turn ends without an error, and shown again by the next turn otherwise.
         """
         transcript = Transcript(turn.reply_to.conversation_id)
         reflexed = await self._run_reflexes(message, context_id, turn, transcript)
+        queued = await _queued_context(context_id)
         seen = message
+        if queued.entries:
+            seen = replace(seen, parts=[TextPart(text=_render_queued(queued)), *seen.parts])
         if reflexed:
             notes = [TextPart(text=REFLEX_NOTE.format(note=r.note)) for r in reflexed]
-            seen = replace(message, parts=[*message.parts, *notes])
+            seen = replace(seen, parts=[*seen.parts, *notes])
         async for event in self._turn(
             message, context_id, turn, self._run(seen, context_id, turn), reflexed=reflexed
         ):
+            if isinstance(event, TurnEnded) and event.error is None and queued.ids:
+                # Before TurnEnded is yielded: the caller may stop reading at it.
+                await _forget_queued(context_id, queued)
             yield event
 
     @property
@@ -103,24 +124,33 @@ class Harness(ABC):
     ) -> AsyncIterator[HarnessEvent]:
         """The harness's own turn.  May raise; may end with its own TurnEnded."""
 
-    async def inject(self, message: Message, context_id: str) -> bool:
-        """Add *message* to the turn in flight.  False if nothing is running.  Once it
-        joined, the transcript records it (``injected``) in the turn's conversation."""
+    async def inject_user_message(self, message: Message, context_id: str) -> bool:
+        """Add the user's *message* to the turn in flight in *context_id*.  False if
+        nothing is running (or the turn does not accept injection); the caller then
+        starts a new turn.  Once it joined, the transcript records it (``injected``) in
+        the turn's conversation."""
         run = self._active_run(context_id)
         fields = await _message_fields(message)
-        # Benign races, accepted: _inject() awaits delivery, so the turn may end
-        # meanwhile and this record land after its turn_ended; and a cancellation
+        # Benign races, accepted: _inject_user_message() awaits delivery, so the turn may
+        # end meanwhile and this record land after its turn_ended; and a cancellation
         # while it waits may lose the record of a message that did join.
-        if not await self._inject(message, context_id):
+        if not await self._inject_user_message(message, context_id):
             return False
         if run is not None and run.conversation_id:
             Transcript(run.conversation_id).append("injected", context_id, **fields)
         return True
 
     @abstractmethod
-    async def _inject(self, message: Message, context_id: str) -> bool:
-        """The harness's own inject(): add *message* to the turn in flight.  False if
-        nothing is running."""
+    async def _inject_user_message(self, message: Message, context_id: str) -> bool:
+        """The harness's own inject_user_message(): add *message* to the turn in
+        flight.  False if nothing is running."""
+
+    async def inject_context(self, text: str, context_id: str, *, author: ContextAuthor) -> None:
+        """Queue *text* for *context_id*: it starts no turn; the model sees it at the
+        start of the next turn that runs in *context_id* (whoever starts it), inside
+        that turn's user-role message, labelled by *author*.  Raises only if storage
+        fails."""
+        await pending_context.add(context_id, author, text)
 
     @abstractmethod
     async def cancel(self, context_id: str) -> bool:
@@ -190,7 +220,7 @@ class Harness(ABC):
 
     def _open_turn(self, context_id: str, turn: TurnContext) -> None:  # noqa: B027 — optional hook
         """Called before TurnStarted, once the turn's AgentRun is registered: from here
-        on inject() must reach this turn.  Not called for an unsolicited turn."""
+        on inject_user_message() must reach this turn.  Not called for an unsolicited turn."""
 
     def _close_turn(self, context_id: str) -> None:  # noqa: B027 — optional hook
         """Called once the turn is over, however it ended, before its AgentRun goes."""
@@ -245,9 +275,9 @@ class Harness(ABC):
         """Wrap a harness's own event stream in the run() contract.  *reflexed*: what
         the reflexes did before the turn, shown and recorded once it starts.
 
-        The turn registers an AgentRun for its context (what /stop and inject() find),
-        unless *unsolicited*: a turn the agent started by itself, which nobody asked
-        for and nobody can inject into."""
+        The turn registers an AgentRun for its context (what /stop and
+        inject_user_message() find), unless *unsolicited*: a turn the agent started by
+        itself, which nobody asked for and nobody can inject into."""
         transcript = Transcript(turn.reply_to.conversation_id)
         started = time.monotonic()
         tool_started: dict[str, float] = {}
@@ -367,6 +397,43 @@ async def _prepend(
     yield first
     async for event in rest:
         yield event
+
+
+async def _queued_context(context_id: str) -> pending_context.Pending:
+    """The context queued for *context_id*; none if it can't be read (logged)."""
+    try:
+        return await bounded(
+            pending_context.pending(context_id),
+            PENDING_CONTEXT_DB_TIMEOUT_SECONDS,
+            f"reading queued context context={context_id}",
+        )
+    except Exception as e:  # TimeoutError too
+        logger.warning("queued context unreadable context=%s: %r", context_id, e)
+        return pending_context.Pending(entries=[], dropped_ids=[])
+
+
+async def _forget_queued(context_id: str, queued: pending_context.Pending) -> None:
+    """Delete the rows *queued* came from (shown and dropped); a failure is logged and
+    they stay."""
+    try:
+        await bounded(
+            pending_context.delete(context_id, queued.ids),
+            PENDING_CONTEXT_DB_TIMEOUT_SECONDS,
+            f"deleting queued context context={context_id}",
+        )
+    except Exception as e:  # TimeoutError too
+        logger.warning("queued context not deleted context=%s: %r", context_id, e)
+
+
+def _render_queued(queued: pending_context.Pending) -> str:
+    """The block a turn's message starts with: each entry labelled by its author."""
+    dropped = len(queued.dropped_ids)
+    blocks = [PENDING_CONTEXT_DROPPED.format(count=dropped)] if dropped else []
+    for entry in queued.entries:
+        template = PENDING_CONTEXT_AGENT if entry.author == "agent" else PENDING_CONTEXT_EXTERNAL
+        time = entry.created_at.strftime("%Y-%m-%d %H:%M UTC")
+        blocks.append(template.format(time=time, text=entry.text))
+    return "\n\n".join(blocks)
 
 
 def _log_tool_end(name: str, error: bool, started: float | None) -> None:

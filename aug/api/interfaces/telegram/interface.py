@@ -823,13 +823,16 @@ class TelegramInterface(
 
     async def send_proactive_stream(
         self, context_id: str, stream: AsyncIterator[HarnessEvent]
-    ) -> None:
+    ) -> str:
         """Stream the agent response to *context_id* using draft updates, then send final message.
 
         Uses sendMessageDraft to show tokens as they arrive (same as interactive chat).
         Falls back to send-then-edit if drafts are unsupported. Tool call messages are
         suppressed; only the final text and attachments are delivered.
         Used for ``type="agent"`` pushes and scheduled tasks.
+
+        Returns the text of the chunks Telegram confirmed, in order (a cancelled stream
+        returns nothing).
         """
         if not self._bot_app:
             raise RuntimeError("Telegram bot is not running")
@@ -847,6 +850,7 @@ class TelegramInterface(
         # messages its reply went out as.
         turn_context_id = context_id
         sent = _SentMessages()
+        delivered: list[str] = []
 
         try:
             async for event in stream:
@@ -929,6 +933,7 @@ class TelegramInterface(
                         )
                         stream_msg = None
                         if shown:
+                            delivered.append(chunk)
                             continue
                     try:
                         sent.add(
@@ -941,6 +946,7 @@ class TelegramInterface(
                                 link_preview_options=_NO_PREVIEW,
                             )
                         )
+                        delivered.append(chunk)
                     except RetryAfter:
                         logger.exception(
                             "send_proactive_stream still flood-controlled chat_id=%d,"
@@ -963,6 +969,7 @@ class TelegramInterface(
                                     message_thread_id=topic_id,
                                 )
                             )
+                            delivered.append(chunk)
                         except Exception:
                             logger.exception(
                                 "send_proactive_stream plain fallback failed chat_id=%d,"
@@ -983,6 +990,7 @@ class TelegramInterface(
                 sent.add(await _deliver_file(bot, chat_id, topic_id, file, silent=False))
         finally:
             self._record_delivered(context_id, turn_context_id, sent)
+        return "\n\n".join(delivered)
 
     async def _send_approval_prompt(
         self, msg: Message, approval_id: str, request: ApprovalRequest

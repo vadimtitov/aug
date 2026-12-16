@@ -219,7 +219,7 @@ class ClaudeCodeHarness(Harness):
             self._early.pop(context_id, None)
             await self._mark_started(context_id)
 
-    async def _inject(self, message: Message, context_id: str) -> bool:
+    async def _inject_user_message(self, message: Message, context_id: str) -> bool:
         run = self._active_run(context_id)
         if run is None or not run.accepting:
             return False
@@ -363,7 +363,7 @@ class ClaudeCodeHarness(Harness):
         return context
 
     def _open_turn(self, context_id: str, turn: TurnContext) -> None:
-        self._early[context_id] = []  # inject() works from TurnStarted on
+        self._early[context_id] = []  # inject_user_message() works from TurnStarted on
 
     def _close_turn(self, context_id: str) -> None:
         self._early.pop(context_id, None)

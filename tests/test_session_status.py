@@ -70,8 +70,8 @@ class _Interface(BaseInterface[list[str]]):
     async def announcement_threads(self) -> list[str]:
         return []
 
-    async def send_proactive_stream(self, context_id, stream) -> None:
-        pass
+    async def send_proactive_stream(self, context_id, stream) -> str:
+        return ""
 
 
 async def _turns(*contexts: ContextUsage | None) -> list[list[str]]:

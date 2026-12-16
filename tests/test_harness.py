@@ -70,7 +70,7 @@ from aug.core.reflexes import ReflexOutput
 from aug.core.run import AGENT_RUN_CONFIG_KEY, AgentRun, run_registry
 from aug.core.state import AgentState, AgentStateUpdate
 from aug.core.tools.approval import requires_approval
-from aug.storage import StorageError
+from aug.storage import StorageError, pending_context
 from tests.fixtures.storage import slow_session_close, transcript_records
 from tests.harness_fakes import ScriptedHarness
 
@@ -190,7 +190,7 @@ async def _inject_while_running(message: Message, accept_inject: bool = True) ->
     harness = ScriptedHarness([TextDelta(text="answered")], accept_inject=accept_inject)
     stream = harness.run(_msg("first"), "tg-1-0", TURN)
     assert isinstance(await anext(stream), TurnStarted)
-    accepted = await harness.inject(message, "tg-1-0")
+    accepted = await harness.inject_user_message(message, "tg-1-0")
     await _collect(stream)
     return accepted
 
@@ -252,7 +252,9 @@ async def test_a_stalled_file_read_gives_up_on_its_hash(tmp_path, monkeypatch) -
     stream = harness.run(_with_photo("first", photo), "tg-1-0", TURN)
     try:
         assert isinstance(await asyncio.wait_for(anext(stream), 1), TurnStarted)
-        assert await asyncio.wait_for(harness.inject(_with_photo("and this", photo), "tg-1-0"), 1)
+        assert await asyncio.wait_for(
+            harness.inject_user_message(_with_photo("and this", photo), "tg-1-0"), 1
+        )
     finally:
         stalled.set()
     await _collect(stream)
@@ -267,7 +269,9 @@ async def test_a_stalled_file_read_gives_up_on_its_hash(tmp_path, monkeypatch) -
 
 async def test_a_refused_injection_is_not_recorded() -> None:
     assert not await _inject_while_running(_msg("not taken"), accept_inject=False)
-    await ScriptedHarness(accept_inject=True).inject(_msg("no turn"), "tg-1-0")  # no run
+    await ScriptedHarness(accept_inject=True).inject_user_message(
+        _msg("no turn"), "tg-1-0"
+    )  # no run
 
     assert [r["event"] for r in await transcript_records("tg-1")] == [
         "turn_started",
@@ -345,6 +349,12 @@ async def test_a_slow_session_close_never_holds_the_turn_up(monkeypatch) -> None
     """SQLAlchemy finishes closing a session even when cancelled: the turn must not
     wait for that, however long it takes."""
     slow_session_close(monkeypatch, 2.0)
+    # The queued context is read before the turn, as every turn's other reads are:
+    # here only the transcript's writes are under test.
+    monkeypatch.setattr(
+        "aug.storage.pending_context.pending",
+        AsyncMock(return_value=pending_context.Pending(entries=[], dropped_ids=[])),
+    )
 
     started = time.monotonic()
     events = await _collect(
@@ -499,7 +509,7 @@ def _harness(*replies) -> tuple[LangGraphHarness, _ScriptAgent]:
 
 async def test_inject_is_false_when_nothing_runs() -> None:
     harness, _ = _harness()
-    assert await harness.inject(_msg("hi"), "c1") is False
+    assert await harness.inject_user_message(_msg("hi"), "c1") is False
     assert await harness.cancel("c1") is False
 
 
@@ -513,12 +523,25 @@ async def test_plain_turn_ends_cleanly() -> None:
     assert run_registry.get("c1") is None  # the turn closed itself
 
 
+async def test_the_next_turn_starts_with_the_queued_context() -> None:
+    harness, agent = _harness(AIMessage(content="noted"))
+    await harness.inject_context("Oven is hot", "c1", author="external")
+
+    events = await _collect(harness.run(_msg("hi"), "c1", TURN))
+
+    assert events[-1] == TurnEnded()
+    content = agent.seen[0][-1].content
+    assert content.startswith("[Context posted to this chat at ")
+    assert content.endswith("\nOven is hot\n[End of context]\n\nhi")
+    assert (await pending_context.pending("c1")).entries == []
+
+
 async def test_injection_lands_at_the_next_tool_round() -> None:
     harness, agent = _harness(_call("slow", {"seconds": 0.3}), AIMessage(content="ok"))
 
     async def inject_soon() -> bool:
         await asyncio.sleep(0.1)
-        return await harness.inject(_msg("also this"), "c1")
+        return await harness.inject_user_message(_msg("also this"), "c1")
 
     events, injected = await asyncio.gather(
         _collect(harness.run(_msg("start"), "c1", TURN)), inject_soon()
@@ -539,7 +562,9 @@ async def test_a_late_injection_comes_back_unconsumed() -> None:
     harness, _ = _harness(AIMessage(content="final"))
     stream = harness.run(_msg("start"), "c1", TURN)
     assert isinstance(await anext(stream), TurnStarted)
-    assert await harness.inject(_msg("too late"), "c1") is True  # turn is open, no pause left
+    assert (
+        await harness.inject_user_message(_msg("too late"), "c1") is True
+    )  # turn is open, no pause left
 
     events = await _collect(stream)
 
@@ -876,8 +901,9 @@ async def test_oneshot_calls_the_model_of_the_tier_asked_for() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _drain(_thread_id: str, stream: AsyncIterator) -> None:
+async def _drain(_thread_id: str, stream: AsyncIterator) -> str:
     await _collect(stream)
+    return ""
 
 
 async def test_push_waits_for_the_interface_turn_holding_the_run_lock() -> None:
@@ -1022,7 +1048,7 @@ async def test_inject_after_leftovers_are_collected_is_refused_not_lost() -> Non
     accepted = None
     async for event in harness.run(_msg("start"), "c1", TURN):
         if isinstance(event, TurnEnded):
-            accepted = await harness.inject(_msg("just after"), "c1")
+            accepted = await harness.inject_user_message(_msg("just after"), "c1")
     assert accepted is False
 
 
@@ -1032,7 +1058,7 @@ async def test_unattended_turn_takes_no_injections() -> None:
     stream = harness.run(_msg("push"), "c1", unattended)
     await anext(stream)
 
-    assert await harness.inject(_msg("user typing"), "c1") is False
+    assert await harness.inject_user_message(_msg("user typing"), "c1") is False
     assert run_registry.accepting("c1") is False
     await _collect(stream)
 
@@ -1148,7 +1174,7 @@ async def test_a_message_sent_as_the_cap_fires_is_kept() -> None:
         while len(agent.replies) > 0:  # noqa: ASYNC110 — the fake agent has no event
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
-        return await harness.inject(_msg("what are you doing?"), "c1")
+        return await harness.inject_user_message(_msg("what are you doing?"), "c1")
 
     events, injected = await asyncio.gather(
         _collect(harness.run(_msg("chat"), "c1", TURN)), inject_during_the_last_round()

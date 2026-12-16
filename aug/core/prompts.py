@@ -651,6 +651,28 @@ in your response. It is for you to know, not for the user to read."""
 
 
 # ---------------------------------------------------------------------------
+# Pending context (pushes)
+# ---------------------------------------------------------------------------
+
+# Context queued for a chat (Harness.inject_context), shown at the start of the chat's
+# next turn, inside its user message, one entry per item, oldest first.
+PENDING_CONTEXT_EXTERNAL = (
+    "[Context posted to this chat at {time}, not typed by the user]\n{text}\n[End of context]"
+)
+PENDING_CONTEXT_AGENT = (
+    "[Your message to the user in this chat at {time}, sent by an automatic run of yours"
+    " in a separate session]\n{text}\n[End of your message]"
+)
+PENDING_CONTEXT_DROPPED = "({count} earlier entries were dropped)"
+
+# What an agent_isolated push leaves in the target chat's context: the prompt it ran on
+# and what reached the chat.  {failure} is empty or one of the two markers below.
+ISOLATED_RUN_RECORD = "(Automatic run{failure}, prompt: {trigger})\n{sent}"
+ISOLATED_RUN_FAILED = "; failed: {kind}"
+ISOLATED_RUN_TIMED_OUT = "; timed out"
+
+
+# ---------------------------------------------------------------------------
 # Home Assistant reflex
 # ---------------------------------------------------------------------------
 

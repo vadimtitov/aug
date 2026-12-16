@@ -36,6 +36,7 @@ from aug.core.harness.codex.runtime import CodexRuntime
 from aug.core.harness.codex.tools import AUG_NAMESPACE
 from aug.core.run import run_registry
 from aug.core.tools.context import current_tool_context
+from aug.storage import pending_context
 from tests.codex_fake_api import (
     FAKE_MODEL,
     ApiError,
@@ -272,7 +273,7 @@ async def test_a_message_sent_mid_turn_joins_it(harness, api):
 
     async with harness.running(sink):
         turn = await _slow_turn(harness)
-        assert await harness.inject(_message("also this"), "ctx")
+        assert await harness.inject_user_message(_message("also this"), "ctx")
         await harness.cancel("ctx")
         events = await turn
     assert isinstance(events[-1], TurnEnded) and events[-1].cancelled
@@ -360,3 +361,17 @@ async def test_commands_never_learn_where_the_login_is(harness):
     (events,) = await _in(harness, "MARK:home")
     (ended,) = [e for e in events if isinstance(e, ToolEnded)]
     assert "HOME_IS=unset" in ended.output
+
+
+async def test_the_next_turn_starts_with_the_queued_context(harness, api):
+    await harness.inject_context("Oven is hot", "ctx", author="external")
+
+    (events,) = await _in(harness, "hi")
+
+    assert events[-1].error is None
+    user = [i for i in _calls(api)[-1]["input"] if i.get("role") == "user"][-1]
+    texts = [c["text"] for c in user["content"] if "text" in c]
+    assert texts[-1] == "hi"
+    assert texts[-2].startswith("[Context posted to this chat at ")
+    assert "\nOven is hot\n[End of context]" in texts[-2]
+    assert (await pending_context.pending("ctx")).entries == []

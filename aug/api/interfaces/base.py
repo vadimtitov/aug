@@ -274,12 +274,15 @@ class BaseInterface[ContextT](ABC):
     @abstractmethod
     async def send_proactive_stream(
         self, context_id: str, stream: AsyncIterator[HarnessEvent]
-    ) -> None:
+    ) -> str:
         """Consume an agent event stream and deliver the final response to *context_id*.
 
         Only the accumulated final text and any tool output attachments are
         sent — intermediate streaming updates and tool call messages are
         suppressed.  Used for ``type="agent"`` pushes and scheduled tasks.
+
+        Returns the text that reached the chat: only what the platform confirmed, ``""``
+        for an interface that has no chat to send to.
         """
 
     async def send_stream(self, stream: AsyncIterator[HarnessEvent], context: ContextT) -> None:
@@ -471,7 +474,7 @@ class BaseInterface[ContextT](ABC):
             if (
                 run is not None
                 and run.owner is not None
-                and await run.owner.inject(message, incoming.context_id)
+                and await run.owner.inject_user_message(message, incoming.context_id)
             ):
                 return
 

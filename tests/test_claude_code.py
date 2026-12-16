@@ -556,7 +556,7 @@ async def test_a_message_injected_before_the_process_is_up_reaches_the_turn(harn
     async with run_registry.run_lock("ctx"):
         stream = harness.run(message, "ctx", TurnContext(reply_to=ADDR, attended=True))
         assert isinstance(await anext(stream), TurnStarted)
-        assert await harness.inject(_message("second"), "ctx")  # no process yet
+        assert await harness.inject_user_message(_message("second"), "ctx")  # no process yet
         rest = asyncio.create_task(_collect(stream))
         for _ in range(50):
             if fake_client.instances and len(fake_client.instances[0].queries) == 2:
@@ -694,7 +694,7 @@ async def test_only_the_idle_cap_is_kept_warm(harness, fake_client):
 
 
 async def test_inject_reaches_the_turn_in_flight_only(harness, fake_client):
-    assert not await harness.inject(_message("late"), "ctx")
+    assert not await harness.inject_user_message(_message("late"), "ctx")
 
     def answer(client: FakeClient, messages: list[dict]) -> None:
         if messages[0]["message"]["content"][1]["text"] == "first":
@@ -706,7 +706,7 @@ async def test_inject_reaches_the_turn_in_flight_only(harness, fake_client):
         if fake_client.instances and fake_client.instances[0].queries:
             break
         await asyncio.sleep(0.01)
-    assert await harness.inject(_message("second"), "ctx")
+    assert await harness.inject_user_message(_message("second"), "ctx")
     fake_client.instances[0].send(_result(), _state("idle"))
     await turn
 
@@ -788,7 +788,7 @@ async def test_another_harness_cannot_take_a_message_for_this_turn(harness, fake
     langgraph = LangGraphHarness(MagicMock(), MagicMock())
     turn = await _claude_turn_running(harness, fake_client)
 
-    assert not await langgraph.inject(_message("lost"), "ctx")
+    assert not await langgraph.inject_user_message(_message("lost"), "ctx")
 
     await harness.cancel("ctx")
     await turn

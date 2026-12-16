@@ -172,10 +172,12 @@ class RestApiInterface(BaseInterface[_RestContext]):
 
     async def send_proactive_stream(
         self, context_id: str, stream: AsyncIterator[HarnessEvent]
-    ) -> None:
-        """Consume and discard the stream; REST has no push channel."""
+    ) -> str:
+        """Consume and discard the stream; REST has no push channel, so nothing reached
+        a chat."""
         async for _ in stream:
             pass
+        return ""
 
     async def invoke(self, request: ChatRequest, agent_version: str) -> tuple[str, list[ChatFile]]:
         """Run the full pipeline and return the complete response text and its files."""

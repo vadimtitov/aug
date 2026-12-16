@@ -83,6 +83,13 @@ ErrorKind = Literal[
 # The logins a ``login`` error can name: the subscription an agent CLI runs on.
 LoginKind = Literal["claude", "codex"]
 
+ContextAuthor = Literal["agent", "external"]
+"""Who a piece of injected context comes from.
+"agent":    a message the agent itself sent to this chat from another session (an
+            agent_isolated push): the next turn is told it wrote it.
+"external": information from outside (an inject push): not typed by the user, not
+            written by the agent."""
+
 
 @dataclass(frozen=True)
 class HarnessError:

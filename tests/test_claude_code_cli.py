@@ -26,6 +26,7 @@ from aug.core.harness.claude_code import harness as cc
 from aug.core.harness.claude_code.harness import ClaudeCodeHarness, ClaudeCodeProfile
 from aug.core.run import run_registry
 from aug.core.tools.context import current_tool_context
+from aug.storage import pending_context
 from aug.utils.hushed import HushedError
 from tests.claude_fake_api import ApiError, FakeAnthropicAPI, last_user_content, text, tool_use
 
@@ -224,3 +225,20 @@ async def test_a_revoked_login_tells_the_user_to_sign_in(harness, monkeypatch):
 def _calls(api: FakeAnthropicAPI) -> list[dict[str, Any]]:
     """The model calls the CLI made; not its token counts for a context report."""
     return [r for r in api.requests if "max_tokens" in r]
+
+
+async def test_the_next_turn_starts_with_the_queued_context(harness, api):
+    await harness.inject_context("Oven is hot", "ctx", author="external")
+
+    (events,) = await _in(harness, "hi")
+
+    assert events[-1].error is None
+    request = next(r for r in api.requests if _texts(last_user_content(r))[-1:] == ["hi"])
+    texts = _texts(last_user_content(request))
+    assert texts[-2].startswith("[Context posted to this chat at ")
+    assert "\nOven is hot\n[End of context]" in texts[-2]
+    assert (await pending_context.pending("ctx")).entries == []
+
+
+def _texts(blocks: list[dict[str, Any]]) -> list[str]:
+    return [b["text"] for b in blocks if b.get("type") == "text"]

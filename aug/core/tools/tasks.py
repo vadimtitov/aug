@@ -61,10 +61,12 @@ async def create_task(
                                            status report, smart reminder with context).
                          "forward"        — message delivered as-is, no agent reply. Best for
                                            simple text reminders ("⏰ take your meds").
-                         "inject"         — message shown in chat and added to context, no
-                                           reply. Best for nudges you may want to respond to
-                                           ("are you ready to leave work?").
-                         "agent_isolated" — agent runs in a fresh session, no shared history.
+                         "inject"         — message shown in the chat and added to the
+                                           chat's context; the agent sees it on its next
+                                           turn; no reply. Best for nudges you may want to
+                                           respond to ("are you ready to leave work?").
+                         "agent_isolated" — agent runs in a fresh session, no shared history;
+                                           its reply is added to the chat's context too.
     """
     configurable = config.get("configurable") or {}
     raw_thread_id: str = configurable.get("thread_id", "")

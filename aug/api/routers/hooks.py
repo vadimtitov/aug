@@ -2,16 +2,24 @@
 
 POST /hooks/push
 
-Supports two delivery types:
+Supports four delivery types:
 
   type="forward"
       The message is relayed to the target thread as plain text — no agent
       processing.  Returns 200 when delivery is confirmed.
 
+  type="inject"
+      The message is shown in the chat and added to the chat's context; the agent
+      sees it on its next turn; no reply.  Returns 200 when delivery is confirmed.
+
   type="agent"
       An agent run is launched in a background task with a constrained
       recursion limit.  Returns 202 immediately; the result is delivered to
       the target thread when the run completes.
+
+  type="agent_isolated"
+      As "agent", but the run has a throwaway session of its own (no history
+      shared); what it sent is then added to the chat's context.
 
 Authentication: standard X-API-Key / Bearer JWT (same as all other routes).
 
@@ -59,7 +67,8 @@ class PushRequest(BaseModel):
     ``"forward"``        — relay message as-is, no agent run.
     ``"agent"``          — agent run in the thread's existing history.
     ``"agent_isolated"`` — agent run in a throwaway session (no history shared).
-    ``"inject"``         — write message to context + forward to chat, no reply.
+    ``"inject"``         — shown in the chat and added to the chat's context; the
+                           agent sees it on its next turn; no reply.
     """
 
     topic_name: str | None = None
@@ -77,8 +86,8 @@ async def push(
 ):
     """Deliver a message to a target thread via the specified interface.
 
-    Returns 200 for ``type="forward"`` (synchronous delivery) and 202 for
-    ``type="agent"`` (async, fire-and-forget).
+    Returns 200 for ``type="forward"`` and ``"inject"`` (synchronous delivery) and 202
+    for ``type="agent"`` and ``"agent_isolated"`` (async, fire-and-forget).
     """
     interfaces = getattr(request.app.state, "interfaces", {})
     if payload.interface not in interfaces:

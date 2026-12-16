@@ -538,7 +538,9 @@ async def test_active_run_takes_an_unthrottled_update_and_it_is_stamped_once(
     with (
         patch("aug.api.interfaces.base._geocode", new=AsyncMock(return_value=_GEOCODED)),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
-        patch.object(langgraph_harness, "inject", wraps=langgraph_harness.inject) as inject,
+        patch.object(
+            langgraph_harness, "inject_user_message", wraps=langgraph_harness.inject_user_message
+        ) as inject,
         patch.object(locations, "claim_run", wraps=locations.claim_run) as claim,
         patch.object(locations, "stamp_run", wraps=locations.stamp_run) as stamp,
     ):
@@ -842,7 +844,9 @@ async def test_a_run_that_finishes_after_the_claim_gets_a_new_turn(
     with (
         patch("aug.api.interfaces.base._geocode", new=paused_geocode),
         patch.object(telegram_interface, "_converse", new=AsyncMock()) as execute,
-        patch.object(langgraph_harness, "inject", wraps=langgraph_harness.inject) as inject,
+        patch.object(
+            langgraph_harness, "inject_user_message", wraps=langgraph_harness.inject_user_message
+        ) as inject,
         patch.object(locations, "claim_run", wraps=locations.claim_run) as claim,
         patch.object(locations, "stamp_run", wraps=locations.stamp_run) as stamp,
     ):
