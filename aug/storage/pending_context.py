@@ -41,10 +41,6 @@ class Pending:
     dropped_ids: list[int]
 
     @property
-    def dropped(self) -> int:
-        return len(self.dropped_ids)
-
-    @property
     def ids(self) -> list[int]:
         """Every row read: what to delete once the turn that read them succeeded."""
         return [*self.dropped_ids, *(entry.id for entry in self.entries)]
@@ -99,8 +95,6 @@ async def pending(context_id: str) -> Pending:
 
 async def delete(context_id: str, ids: Sequence[int]) -> None:
     """Delete the rows ``ids`` of ``context_id`` (those already gone are skipped)."""
-    if not ids:
-        return
     table = schema.PendingContext
     async with get_database().session() as session, session.begin():
         await session.execute(

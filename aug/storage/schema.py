@@ -156,11 +156,8 @@ class Event(Base):
 
 
 class PendingContext(Base):
-    """Context queued for a session (``aug/storage/pending_context.py``), shown to the
-    model at the start of the session's next turn, then deleted: a message the agent
-    sent from another session (``author`` ``"agent"``) or information from outside
-    (``"external"``), oldest first (``id``, never reused, so a late delete of read rows
-    can't hit newer ones)."""
+    """Context queued for a session, shown at the start of its next turn
+    (``aug/storage/pending_context.py``); ids never reused."""
 
     __tablename__ = "pending_context"
     __table_args__ = {"sqlite_autoincrement": True}

@@ -523,21 +523,9 @@ async def test_plain_turn_ends_cleanly() -> None:
     assert run_registry.get("c1") is None  # the turn closed itself
 
 
-async def test_an_inject_push_is_queued_and_the_next_turn_starts_with_it() -> None:
-    from aug.core.dispatch import fire_push
-
+async def test_the_next_turn_starts_with_the_queued_context() -> None:
     harness, agent = _harness(AIMessage(content="noted"))
-    iface = MagicMock()
-    iface.resolve_context = AsyncMock(return_value="c1")
-    iface.get_agent_version = AsyncMock(return_value="v")
-    iface.send_proactive = AsyncMock()
-    app = MagicMock()
-    app.state.interfaces = {"telegram": iface}
-    with patch("aug.core.dispatch.get_harness", return_value=harness):
-        await fire_push(
-            app, interface="telegram", context_id="c1", message="Oven is hot", push_type="inject"
-        )
-    iface.send_proactive.assert_awaited_once_with("c1", "Oven is hot")
+    await harness.inject_context("Oven is hot", "c1", author="external")
 
     events = await _collect(harness.run(_msg("hi"), "c1", TURN))
 

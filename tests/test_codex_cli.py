@@ -10,13 +10,11 @@ import asyncio
 import json
 import sys
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import codex_cli_bin
 import pytest
 from langchain_core.tools import tool
 
-from aug.core.dispatch import fire_push
 from aug.core.harness import (
     Address,
     Message,
@@ -365,14 +363,8 @@ async def test_commands_never_learn_where_the_login_is(harness):
     assert "HOME_IS=unset" in ended.output
 
 
-async def test_an_inject_push_is_queued_and_the_next_turn_starts_with_it(harness, api):
-    app = _push_app()
-    with patch("aug.core.dispatch.get_harness", return_value=harness):
-        await fire_push(
-            app, interface="rest_api", context_id="ctx", message="Oven is hot", push_type="inject"
-        )
-    app.state.interfaces["rest_api"].send_proactive.assert_awaited_once_with("ctx", "Oven is hot")
-    assert [e.text for e in (await pending_context.pending("ctx")).entries] == ["Oven is hot"]
+async def test_the_next_turn_starts_with_the_queued_context(harness, api):
+    await harness.inject_context("Oven is hot", "ctx", author="external")
 
     (events,) = await _in(harness, "hi")
 
@@ -383,13 +375,3 @@ async def test_an_inject_push_is_queued_and_the_next_turn_starts_with_it(harness
     assert texts[-2].startswith("[Context posted to this chat at ")
     assert "\nOven is hot\n[End of context]" in texts[-2]
     assert (await pending_context.pending("ctx")).entries == []
-
-
-def _push_app() -> MagicMock:
-    iface = MagicMock()
-    iface.resolve_context = AsyncMock(return_value="ctx")
-    iface.get_agent_version = AsyncMock(return_value="v")
-    iface.send_proactive = AsyncMock()
-    app = MagicMock()
-    app.state.interfaces = {"rest_api": iface}
-    return app

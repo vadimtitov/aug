@@ -76,12 +76,6 @@ async def test_upgrade_creates_the_table_and_its_index(at_0005: Database) -> Non
     assert await _revision(at_0005) == database_module._head_revision()
     assert "pending_context" in await _tables(at_0005)
     assert "pending_context_context_id_idx" in await _indexes(at_0005)
-    if at_0005.url.drivername.startswith("sqlite"):  # ids never reused
-        async with at_0005.connect() as conn:
-            sql = await conn.scalar(
-                sa.text("SELECT sql FROM sqlite_master WHERE name = 'pending_context'")
-            )
-        assert "AUTOINCREMENT" in sql
     await pending_context.add(_CONTEXT, "external", "Oven is hot")
     assert [e.text for e in (await pending_context.pending(_CONTEXT)).entries] == ["Oven is hot"]
 

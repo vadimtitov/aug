@@ -51,10 +51,12 @@ from aug.core.reflexes import Exchange, Reflex, ReflexOutput, run_reflexes
 from aug.core.run import AgentRun, run_registry
 from aug.core.transcript import Transcript, file_record
 from aug.storage import pending_context
+from aug.utils.bounded import bounded
 
 logger = logging.getLogger(__name__)
 
-# How long a turn waits to read or clear its queued context before going on without.
+# How long a turn waits to read or clear its queued context, and an isolated push to
+# queue its record, before going on without.
 PENDING_CONTEXT_DB_TIMEOUT_SECONDS = 5
 
 # How long reading the context after a turn may hold the turn's end back.
@@ -400,10 +402,11 @@ async def _prepend(
 async def _queued_context(context_id: str) -> pending_context.Pending:
     """The context queued for *context_id*; none if it can't be read (logged)."""
     try:
-        async with asyncio.timeout(PENDING_CONTEXT_DB_TIMEOUT_SECONDS):
-            return await pending_context.pending(context_id)
-    except asyncio.CancelledError:
-        raise
+        return await bounded(
+            pending_context.pending(context_id),
+            PENDING_CONTEXT_DB_TIMEOUT_SECONDS,
+            f"reading queued context context={context_id}",
+        )
     except Exception as e:  # TimeoutError too
         logger.warning("queued context unreadable context=%s: %r", context_id, e)
         return pending_context.Pending(entries=[], dropped_ids=[])
@@ -413,17 +416,19 @@ async def _forget_queued(context_id: str, queued: pending_context.Pending) -> No
     """Delete the rows *queued* came from (shown and dropped); a failure is logged and
     they stay."""
     try:
-        async with asyncio.timeout(PENDING_CONTEXT_DB_TIMEOUT_SECONDS):
-            await pending_context.delete(context_id, queued.ids)
-    except asyncio.CancelledError:
-        raise
+        await bounded(
+            pending_context.delete(context_id, queued.ids),
+            PENDING_CONTEXT_DB_TIMEOUT_SECONDS,
+            f"deleting queued context context={context_id}",
+        )
     except Exception as e:  # TimeoutError too
         logger.warning("queued context not deleted context=%s: %r", context_id, e)
 
 
 def _render_queued(queued: pending_context.Pending) -> str:
     """The block a turn's message starts with: each entry labelled by its author."""
-    blocks = [PENDING_CONTEXT_DROPPED.format(count=queued.dropped)] if queued.dropped else []
+    dropped = len(queued.dropped_ids)
+    blocks = [PENDING_CONTEXT_DROPPED.format(count=dropped)] if dropped else []
     for entry in queued.entries:
         template = PENDING_CONTEXT_AGENT if entry.author == "agent" else PENDING_CONTEXT_EXTERNAL
         time = entry.created_at.strftime("%Y-%m-%d %H:%M UTC")

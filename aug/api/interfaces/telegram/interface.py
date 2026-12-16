@@ -850,7 +850,7 @@ class TelegramInterface(
         # messages its reply went out as.
         turn_context_id = context_id
         sent = _SentMessages()
-        delivered: list[str] = []  # the chunks confirmed sent
+        delivered: list[str] = []
 
         try:
             async for event in stream:
