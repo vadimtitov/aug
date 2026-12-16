@@ -1,11 +1,11 @@
 """Pending context: text queued for a session (``pending_context``), shown to the model
 at the start of the session's next turn (``Harness.inject_context``).
 
-A session keeps at most ``PENDING_CONTEXT_MAX_ENTRIES`` rows: an ``add`` past that
-deletes the oldest, and the oldest row left counts them (its ``dropped``), so the next
-turn can say how many it never saw. Rows are read with ``pending`` and deleted, once
-the turn that showed them succeeded, with ``delete``: only those, so rows added while
-the turn ran stay for the next one.
+A turn reads the queue with ``pending``: the newest ``PENDING_CONTEXT_MAX_ENTRIES`` rows
+are shown, every older row counts as dropped. Once the turn succeeded, ``delete`` removes
+exactly the rows it read (shown and dropped), so rows added while it ran stay for the
+next one. ``add`` keeps at most ``PENDING_CONTEXT_MAX_STORED`` rows per session, a
+storage bound only (not exact under concurrent adds; never what decides what is shown).
 """
 
 from collections.abc import Sequence
@@ -19,6 +19,7 @@ from aug.storage.database import get_database
 from aug.storage.timestamps import now, utc
 
 PENDING_CONTEXT_MAX_ENTRIES = 20
+PENDING_CONTEXT_MAX_STORED = 200
 
 
 @dataclass(frozen=True)
@@ -33,74 +34,78 @@ class Entry:
 
 @dataclass(frozen=True)
 class Pending:
-    """A session's queued context, oldest first, and how many older entries were
-    dropped before it."""
+    """A session's queued context: the entries to show, oldest first, and the ids of
+    the older rows that are not shown (dropped)."""
 
     entries: list[Entry]
-    dropped: int
+    dropped_ids: list[int]
+
+    @property
+    def dropped(self) -> int:
+        return len(self.dropped_ids)
+
+    @property
+    def ids(self) -> list[int]:
+        """Every row read: what to delete once the turn that read them succeeded."""
+        return [*self.dropped_ids, *(entry.id for entry in self.entries)]
 
 
 async def add(context_id: str, author: str, text: str) -> None:
-    """Queue ``text`` for ``context_id``; past the cap, the oldest rows go."""
+    """Queue ``text`` for ``context_id``; past ``PENDING_CONTEXT_MAX_STORED``, the oldest
+    rows go."""
     table = schema.PendingContext
     stored_id = storable.text(context_id)
     async with get_database().session() as session, session.begin():
-        stamp = await now(session)
         await session.execute(
             sa.insert(table).values(
                 context_id=stored_id,
                 author=author,
                 text=storable.text(text),
-                created_at=stamp,
+                created_at=await now(session),
             )
         )
-        rows = (
-            await session.execute(
-                sa.select(table.id, table.dropped)
-                .where(table.context_id == stored_id)
-                .order_by(table.id)
-                .with_for_update()
-            )
-        ).all()
-        excess = len(rows) - PENDING_CONTEXT_MAX_ENTRIES
-        if excess <= 0:
-            return
-        gone, oldest = rows[:excess], rows[excess]
-        await session.execute(
-            sa.delete(table).where(table.id.in_([r.id for r in gone])),
-            execution_options={"synchronize_session": False},
+        # The oldest row to keep; none (NULL, nothing deleted) while under the bound.
+        floor = (
+            sa.select(table.id)
+            .where(table.context_id == stored_id)
+            .order_by(table.id.desc())
+            .offset(PENDING_CONTEXT_MAX_STORED - 1)
+            .limit(1)
+            .scalar_subquery()
         )
         await session.execute(
-            sa.update(table)
-            .where(table.id == oldest.id)
-            .values(dropped=table.dropped + excess + sum(r.dropped for r in gone)),
+            sa.delete(table).where(table.context_id == stored_id, table.id < floor),
             execution_options={"synchronize_session": False},
         )
 
 
 async def pending(context_id: str) -> Pending:
-    """What is queued for ``context_id``, oldest first. Nothing is deleted."""
+    """What is queued for ``context_id``. Nothing is deleted."""
     table = schema.PendingContext
     statement = (
         sa.select(table).where(table.context_id == storable.text(context_id)).order_by(table.id)
     )
     async with get_database().session() as session:
         rows = list(await session.scalars(statement))
+    shown, older = rows[-PENDING_CONTEXT_MAX_ENTRIES:], rows[:-PENDING_CONTEXT_MAX_ENTRIES]
     return Pending(
         entries=[
-            Entry(id=r.id, author=r.author, text=r.text, created_at=utc(r.created_at)) for r in rows
+            Entry(id=r.id, author=r.author, text=r.text, created_at=utc(r.created_at))
+            for r in shown
         ],
-        dropped=sum(r.dropped for r in rows),
+        dropped_ids=[r.id for r in older],
     )
 
 
-async def delete(ids: Sequence[int]) -> None:
-    """Delete the rows ``ids`` (those already gone are skipped)."""
+async def delete(context_id: str, ids: Sequence[int]) -> None:
+    """Delete the rows ``ids`` of ``context_id`` (those already gone are skipped)."""
     if not ids:
         return
     table = schema.PendingContext
     async with get_database().session() as session, session.begin():
         await session.execute(
-            sa.delete(table).where(table.id.in_(list(ids))),
+            sa.delete(table).where(
+                table.context_id == storable.text(context_id), table.id.in_(list(ids))
+            ),
             execution_options={"synchronize_session": False},
         )

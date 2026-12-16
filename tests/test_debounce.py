@@ -104,9 +104,10 @@ def interface(isolated_registry, harness):
         async def announcement_threads(self) -> list[str]:
             return []
 
-        async def send_proactive_stream(self, context_id, stream) -> None:
+        async def send_proactive_stream(self, context_id, stream) -> str:
             async for _ in stream:
                 pass
+            return ""
 
     iface = _TestInterface()
     iface._converse = AsyncMock()

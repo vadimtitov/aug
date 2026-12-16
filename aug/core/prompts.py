@@ -651,10 +651,9 @@ in your response. It is for you to know, not for the user to read."""
 
 
 # ---------------------------------------------------------------------------
-# Home Assistant reflex
+# Pending context (pushes)
 # ---------------------------------------------------------------------------
 
-# Added to the user's message when a reflex already acted on it, before the agent's turn.
 # Context queued for a chat (Harness.inject_context), shown at the start of the chat's
 # next turn, inside its user message, one entry per item, oldest first.
 PENDING_CONTEXT_EXTERNAL = (
@@ -672,6 +671,12 @@ ISOLATED_RUN_RECORD = "(Automatic run{failure}, prompt: {trigger})\n{sent}"
 ISOLATED_RUN_FAILED = "; failed: {kind}"
 ISOLATED_RUN_TIMED_OUT = "; timed out"
 
+
+# ---------------------------------------------------------------------------
+# Home Assistant reflex
+# ---------------------------------------------------------------------------
+
+# Added to the user's message when a reflex already acted on it, before the agent's turn.
 REFLEX_NOTE = "[An automatic reflex acted on this message before it reached you:\n{note}]"
 
 # Layer 1: asked of every message someone is there for.  Has to keep away from anything

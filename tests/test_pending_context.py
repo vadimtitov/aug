@@ -8,7 +8,10 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telegram.error import TimedOut
 
+from aug.api.interfaces.rest import RestApiInterface
+from aug.api.interfaces.telegram.interface import _TG_MAX_LEN, TelegramInterface
 from aug.core.dispatch import PushTurnFailed, fire_push, run_push_turn
 from aug.core.harness import (
     Address,
@@ -22,6 +25,7 @@ from aug.core.harness import (
     TurnEnded,
     error_text,
 )
+from aug.core.harness import base as base_module
 from aug.core.prompts import UNATTENDED_TIMED_OUT_MESSAGE
 from aug.core.run import ISOLATED_CONTEXT_PREFIX, run_registry
 from aug.storage import pending_context
@@ -30,6 +34,7 @@ from tests.fixtures.storage import transcript_records
 from tests.harness_fakes import ScriptedHarness
 
 CHAT = "tg-1-0"
+TG_CHAT = "tg-12345-0"
 TURN = TurnContext(
     reply_to=Address(interface="telegram", conversation_id="tg-1", chat_id="1"), attended=True
 )
@@ -84,28 +89,70 @@ async def test_past_the_cap_the_oldest_go_and_are_counted(store) -> None:
     assert queued.dropped == 3
 
 
-async def test_the_dropped_count_goes_with_the_rows_that_were_shown(store) -> None:
-    for i in range(PENDING_CONTEXT_MAX_ENTRIES + 2):
+async def test_drops_are_counted_once_even_when_the_queue_overflows_mid_turn(store) -> None:
+    for i in range(PENDING_CONTEXT_MAX_ENTRIES + 3):
         await pending_context.add(CHAT, "external", f"n{i}")
-    shown = await pending_context.pending(CHAT)
-    await pending_context.add(CHAT, "external", "while the turn ran")  # drops one more
+    read = await pending_context.pending(CHAT)
+    assert read.dropped == 3
+    for i in range(PENDING_CONTEXT_MAX_ENTRIES + 1):  # while the turn runs
+        await pending_context.add(CHAT, "external", f"m{i}")
 
-    await pending_context.delete([e.id for e in shown.entries])
+    await pending_context.delete(CHAT, read.ids)
 
     after = await pending_context.pending(CHAT)
-    assert [e.text for e in after.entries] == ["while the turn ran"]
-    assert after.dropped == 0
+    assert [e.text for e in after.entries] == [
+        f"m{i}" for i in range(1, PENDING_CONTEXT_MAX_ENTRIES + 1)
+    ]
+    assert after.dropped == 1  # m0: never shown, not the 3 nor the 20 already read
 
 
-async def test_delete_takes_only_the_rows_named(store) -> None:
+async def test_delete_takes_only_the_rows_named_of_that_context(store) -> None:
     await pending_context.add(CHAT, "external", "shown")
-    shown = await pending_context.pending(CHAT)
+    await pending_context.add("tg-2-0", "external", "elsewhere")
+    read = await pending_context.pending(CHAT)
     await pending_context.add(CHAT, "external", "later")
+    others = (await pending_context.pending("tg-2-0")).ids
 
-    await pending_context.delete([e.id for e in shown.entries])
-    await pending_context.delete([e.id for e in shown.entries])  # gone already: no error
+    await pending_context.delete(CHAT, others)  # not this context's rows: kept
+    await pending_context.delete(CHAT, read.ids)
+    await pending_context.delete(CHAT, read.ids)  # gone already: no error
 
     assert await _texts() == ["later"]
+    assert await _texts("tg-2-0") == ["elsewhere"]
+
+
+async def test_ids_are_never_reused(store) -> None:
+    """A repeated (late) delete of rows already gone never hits a newer row."""
+    await pending_context.add(CHAT, "external", "old")
+    read = await pending_context.pending(CHAT)
+    await pending_context.delete(CHAT, read.ids)
+    await pending_context.add(CHAT, "external", "new")  # SQLite would reuse the old id
+
+    await pending_context.delete(CHAT, read.ids)
+
+    assert await _texts() == ["new"]
+
+
+async def test_a_session_keeps_at_most_the_storage_bound(store, monkeypatch) -> None:
+    monkeypatch.setattr(pending_context, "PENDING_CONTEXT_MAX_STORED", 25)
+    for i in range(30):
+        await pending_context.add(CHAT, "external", f"n{i}")
+
+    queued = await pending_context.pending(CHAT)
+
+    assert [e.text for e in queued.entries] == [f"n{i}" for i in range(10, 30)]
+    assert queued.dropped == 5
+
+
+async def test_concurrent_adds_never_break_what_is_shown(store) -> None:
+    await asyncio.gather(*(pending_context.add(CHAT, "external", f"n{i}") for i in range(30)))
+
+    queued = await pending_context.pending(CHAT)
+
+    assert len(queued.entries) == PENDING_CONTEXT_MAX_ENTRIES
+    assert queued.dropped == 10
+    assert len({e.text for e in queued.entries}) == PENDING_CONTEXT_MAX_ENTRIES
+    assert [e.id for e in queued.entries] == sorted(e.id for e in queued.entries)
 
 
 # -- the next turn -------------------------------------------------------------------
@@ -139,7 +186,7 @@ async def test_entries_are_rendered_by_author_in_order(monkeypatch) -> None:
             Entry(1, "agent", "Rain at five.", datetime(2026, 12, 15, 17, 20, 59, tzinfo=UTC)),
             Entry(2, "external", "Oven is hot", datetime(2026, 12, 15, 18, 0, tzinfo=UTC)),
         ],
-        dropped=4,
+        dropped_ids=[7, 8, 9, 10],
     )
     monkeypatch.setattr(pending_context, "pending", AsyncMock(return_value=queued))
     monkeypatch.setattr(pending_context, "delete", AsyncMock())
@@ -154,7 +201,7 @@ async def test_entries_are_rendered_by_author_in_order(monkeypatch) -> None:
         "[Context posted to this chat at 2026-12-15 18:00 UTC, not typed by the user]\n"
         "Oven is hot\n[End of context]"
     )
-    pending_context.delete.assert_awaited_once_with([1, 2])
+    pending_context.delete.assert_awaited_once_with(CHAT, [7, 8, 9, 10, 1, 2])
 
 
 async def test_a_turn_that_fails_leaves_the_queue_for_the_next(db) -> None:
@@ -215,6 +262,50 @@ async def test_a_queue_that_cannot_be_cleared_never_fails_the_turn(db, monkeypat
     assert await _texts() == ["Oven is hot"]  # shown again next time
 
 
+async def test_a_turn_shows_the_newest_and_clears_every_row_it_read(db) -> None:
+    harness = ScriptedHarness([TextDelta(text="ok")])
+    for i in range(PENDING_CONTEXT_MAX_ENTRIES + 3):
+        await harness.inject_context(f"n{i}", CHAT, author="external")
+
+    await _turn(harness)
+
+    block = harness.turns[0][0].parts[0].text
+    assert block.startswith("(3 earlier entries were dropped)\n\n")
+    assert "\nn2\n" not in block and "\nn3\n" in block
+    assert await _texts() == []
+
+
+async def test_a_stalled_read_never_holds_the_turn(db, monkeypatch) -> None:
+    async def stalled(_context_id: str) -> Pending:
+        await asyncio.sleep(3600)
+        raise AssertionError
+
+    monkeypatch.setattr(pending_context, "pending", stalled)
+    monkeypatch.setattr(base_module, "PENDING_CONTEXT_DB_TIMEOUT_SECONDS", 0.1)
+    harness = ScriptedHarness([TextDelta(text="ok")])
+
+    events = await asyncio.wait_for(_turn(harness, "hi"), 2)
+
+    assert events[-1] == TurnEnded()
+    assert harness.turns[0][0] == _msg("hi")
+
+
+async def test_a_stalled_delete_never_holds_the_turn(db, monkeypatch) -> None:
+    harness = ScriptedHarness([TextDelta(text="ok")])
+    await harness.inject_context("Oven is hot", CHAT, author="external")
+
+    async def stalled(_context_id: str, _ids) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(pending_context, "delete", stalled)
+    monkeypatch.setattr(base_module, "PENDING_CONTEXT_DB_TIMEOUT_SECONDS", 0.1)
+
+    events = await asyncio.wait_for(_turn(harness), 2)
+
+    assert events[-1] == TurnEnded()
+    assert await _texts() == ["Oven is hot"]  # shown again next time
+
+
 # -- pushes --------------------------------------------------------------------------
 
 
@@ -226,12 +317,15 @@ def _iface() -> MagicMock:
     iface.conversation_id = MagicMock(return_value="tg-1")
     iface.send_proactive = AsyncMock()
 
-    async def deliver(_context_id: str, stream: AsyncIterator[HarnessEvent]) -> None:
-        async for _ in stream:
-            pass
-
-    iface.send_proactive_stream = AsyncMock(side_effect=deliver)
+    iface.send_proactive_stream = AsyncMock(side_effect=_deliver)
     return iface
+
+
+async def _deliver(_context_id: str, stream: AsyncIterator[HarnessEvent]) -> str:
+    """What a chat interface sends: the top-level text, once the stream is over."""
+    return "".join(
+        [e.text async for e in stream if isinstance(e, TextDelta) and e.parent_id is None]
+    )
 
 
 async def _push(harness: ScriptedHarness, iface: MagicMock, message: str, push_type) -> None:
@@ -301,9 +395,8 @@ async def test_an_isolated_push_that_times_out_records_the_notice(db) -> None:
 
     notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=0.2 // 60)
     iface.send_proactive.assert_awaited_once_with(CHAT, notice)
-    assert await _texts() == [
-        f"(Automatic run; timed out, prompt: check)\nWorking on it.\n\n{notice}"
-    ]
+    # The stream was cancelled before its text went out: only the notice reached the chat.
+    assert await _texts() == [f"(Automatic run; timed out, prompt: check)\n{notice}"]
 
 
 async def test_an_isolated_push_that_failed_or_said_nothing_records_nothing(db) -> None:
@@ -351,6 +444,99 @@ async def test_a_turn_in_the_chats_own_session_records_nothing(db) -> None:
 
     assert harness.turns[0][1] == CHAT
     assert await _texts() == []
+
+
+async def test_a_chat_turn_right_after_an_isolated_reply_sees_it(db) -> None:
+    """The user answers the moment the reply shows up: their turn waits for the record."""
+    shown = asyncio.Event()
+
+    async def deliver(context_id: str, stream: AsyncIterator[HarnessEvent]) -> str:
+        text = await _deliver(context_id, stream)
+        shown.set()  # the final message is in the chat
+        for _ in range(10):
+            await asyncio.sleep(0)
+        return text
+
+    iface = _iface()
+    iface.send_proactive_stream = AsyncMock(side_effect=deliver)
+    chat = ScriptedHarness([TextDelta(text="Done.")])
+
+    async def user_answers() -> None:
+        await shown.wait()
+        async with run_registry.run_lock(CHAT):
+            await _turn(chat, "yes")
+
+    answer = asyncio.create_task(user_answers())
+    await _push(ScriptedHarness([TextDelta(text="Book it?")]), iface, "plan", "agent_isolated")
+    await asyncio.wait_for(answer, 2)
+
+    assert "Book it?" in chat.turns[0][0].parts[0].text
+    assert await _texts() == []
+
+
+async def test_waiting_for_a_busy_chat_is_not_a_timeout(db) -> None:
+    iface = _iface()
+    lock = run_registry.run_lock(CHAT)
+    await lock.acquire()  # a long user turn in the chat
+    asyncio.get_running_loop().call_later(0.5, lock.release)
+
+    with patch("aug.core.dispatch.UNATTENDED_TIMEOUT_SECONDS", 0.2):
+        await asyncio.wait_for(
+            _push(ScriptedHarness([TextDelta(text="ok")]), iface, "check", "agent_isolated"), 3
+        )
+
+    iface.send_proactive.assert_not_awaited()
+    assert await _texts() == ["(Automatic run, prompt: check)\nok"]
+
+
+# -- what reached the chat, through the real interfaces -------------------------------
+
+
+def _telegram() -> TelegramInterface:
+    tg = TelegramInterface()
+    tg._bot_app = MagicMock()
+    tg._bot_app.bot = AsyncMock()
+    return tg
+
+
+async def _push_via(harness: ScriptedHarness, iface, name: str) -> None:
+    app = MagicMock()
+    app.state.interfaces = {name: iface}
+    with patch("aug.core.dispatch.get_harness", return_value=harness):
+        await fire_push(
+            app, interface=name, context_id=TG_CHAT, message="check", push_type="agent_isolated"
+        )
+
+
+async def test_telegram_timeout_records_only_the_notice(db) -> None:
+    class Hanging(ScriptedHarness):
+        async def _run(self, message, context_id, turn) -> AsyncIterator[HarnessEvent]:
+            yield TextDelta(text="Working on it.")
+            await asyncio.sleep(3600)
+
+    tg = _telegram()
+    with patch("aug.core.dispatch.UNATTENDED_TIMEOUT_SECONDS", 0.2):
+        await _push_via(Hanging(), tg, "telegram")
+
+    notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=0.2 // 60)
+    assert await _texts(TG_CHAT) == [f"(Automatic run; timed out, prompt: check)\n{notice}"]
+
+
+async def test_telegram_records_only_the_chunks_that_were_sent(db) -> None:
+    first, second = "A" * (_TG_MAX_LEN - 10), "never arrived"
+    tg = _telegram()
+    tg._bot_app.bot.send_message.side_effect = [MagicMock(), TimedOut()]
+
+    await _push_via(ScriptedHarness([TextDelta(text=f"{first}\n\n{second}")]), tg, "telegram")
+
+    assert tg._bot_app.bot.send_message.await_count == 2
+    assert await _texts(TG_CHAT) == [f"(Automatic run, prompt: check)\n{first}"]
+
+
+async def test_rest_records_nothing(db) -> None:
+    await _push_via(ScriptedHarness([TextDelta(text="ok")]), RestApiInterface(), "rest_api")
+
+    assert await _texts(TG_CHAT) == []
 
 
 def _sub(text: str) -> TextDelta:

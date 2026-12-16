@@ -46,8 +46,11 @@ class Harness(ABC):
   turn (`aug/storage/pending_context.py`): an `inject` push (`author="external"`) and
   what an `agent_isolated` push sent to the chat (`author="agent"`). The base `run()`
   puts the queue, rendered as one `TextPart`, before the message's own parts in the
-  message the agent sees (never in the transcript), and deletes those rows once the
-  turn ends without an error; after an error the next turn shows them again.
+  message the agent sees (never in the transcript): the newest 20, older ones only
+  counted as dropped. Once the turn ends without an error it deletes exactly the rows
+  it read; after an error the next turn shows them again. An isolated push holds the
+  chat's run lock from the end of its generation until its record is queued, so the
+  chat's next turn always sees it.
 - The base `run()` logs every turn and tool call and appends it to AUG's own
   transcript (`aug/core/transcript.py`: the conversation's rows of the `events`
   table, `aug/storage/events.py`), the same way on every harness. Files appear in it

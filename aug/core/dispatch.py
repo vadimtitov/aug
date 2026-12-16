@@ -41,7 +41,6 @@ from aug.core.harness import (
     HarnessEvent,
     Message,
     Sender,
-    TextDelta,
     TextPart,
     TurnContext,
     TurnEnded,
@@ -211,7 +210,10 @@ async def run_push_turn(
 
     A run in a session of its own (*run_context_id* is not *context_id*: an isolated
     push) then queues what reached the chat as the chat's context, so its next turn
-    knows what the user may be answering."""
+    knows what the user may be answering.  It holds the chat's run lock from the end of
+    its generation until that is queued, so no turn of the chat starts in between.  Lock
+    order: the isolated session's, then the chat's; nothing takes them the other way."""
+    isolated = run_context_id != context_id
     turn = TurnContext(
         reply_to=Address(
             interface=iface.name,
@@ -224,29 +226,39 @@ async def run_push_turn(
         parts=[TextPart(text=message)], sender=Sender(interface=iface.name, user_id="")
     )
     ended: TurnEnded | None = None
-    reply = ""  # what the interface sends: the top-level text
+    reply = notice = failure = ""  # what reached the chat, and how the run ended
 
-    async def events(stream: AsyncIterator[HarnessEvent]) -> AsyncIterator[HarnessEvent]:
-        nonlocal ended, reply
-        async for event in stream:
-            if isinstance(event, TextDelta) and event.parent_id is None:
-                reply += event.text
-            if isinstance(event, TurnEnded):
-                ended = event
-                if event.error is not None and event.error.kind != "step_limit":
-                    # Raised inside the stream, before the interface sends the text it
-                    # collected: fire_task retries the whole turn, so a partial reply
-                    # now would reach the user twice.
-                    raise PushTurnFailed(f"push turn failed: {event.error.kind}")
-            yield event
-
-    notice = failure = ""  # what the chat was told about how the run ended
-    async with run_registry.run_lock(run_context_id):
+    async with run_registry.run_lock(run_context_id), contextlib.AsyncExitStack() as chat_lock:
         timeout = asyncio.timeout(UNATTENDED_TIMEOUT_SECONDS)
+        chat_locked = False
+
+        async def lock_chat() -> None:
+            """Take the chat's run lock (an isolated run, once), until the record is in."""
+            nonlocal chat_locked
+            if isolated and not chat_locked:
+                await chat_lock.enter_async_context(run_registry.run_lock(context_id))
+                chat_locked = True
+
+        async def events(stream: AsyncIterator[HarnessEvent]) -> AsyncIterator[HarnessEvent]:
+            nonlocal ended
+            async for event in stream:
+                if isinstance(event, TurnEnded):
+                    ended = event
+                    if event.error is not None and event.error.kind != "step_limit":
+                        # Raised inside the stream, before the interface sends the text it
+                        # collected: fire_task retries the whole turn, so a partial reply
+                        # now would reach the user twice.
+                        raise PushTurnFailed(f"push turn failed: {event.error.kind}")
+                    if isolated:
+                        # The generation is over: waiting for the chat is not a hang.
+                        timeout.reschedule(None)
+                        await lock_chat()
+                yield event
+
         try:
             async with timeout:
                 async with aclosing(harness.run(prompt, run_context_id, turn)) as stream:
-                    await iface.send_proactive_stream(context_id, events(stream))
+                    reply = await iface.send_proactive_stream(context_id, events(stream))
         except TimeoutError:
             if not timeout.expired():
                 raise  # a timeout inside delivery, not ours: fire_task retries it
@@ -254,15 +266,16 @@ async def run_push_turn(
             logger.warning("push turn timed out context=%s", run_context_id)
             minutes = UNATTENDED_TIMEOUT_SECONDS // 60
             notice = UNATTENDED_TIMED_OUT_MESSAGE.format(minutes=minutes)
+            await lock_chat()
             await iface.send_proactive(context_id, notice)
             failure = ISOLATED_RUN_TIMED_OUT
 
-    if not failure and ended is not None and ended.error is not None:
-        notice = error_text(ended.error)  # step_limit: retrying won't help
-        await iface.send_proactive(context_id, notice)
-        failure = ISOLATED_RUN_FAILED.format(kind=ended.error.kind)
-    if run_context_id != context_id:
-        await _record_isolated_run(harness, context_id, message, reply, notice, failure)
+        if not failure and ended is not None and ended.error is not None:
+            notice = error_text(ended.error)  # step_limit: retrying won't help
+            await iface.send_proactive(context_id, notice)
+            failure = ISOLATED_RUN_FAILED.format(kind=ended.error.kind)
+        if isolated:
+            await _record_isolated_run(harness, context_id, message, reply, notice, failure)
 
 
 async def deliver_unsolicited(

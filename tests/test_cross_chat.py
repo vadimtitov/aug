@@ -107,9 +107,10 @@ class _Iface(BaseInterface[None]):
 
     async def send_proactive_stream(
         self, context_id: str, stream: AsyncIterator[HarnessEvent]
-    ) -> None:
+    ) -> str:
         text = "".join([e.text async for e in stream if isinstance(e, TextDelta)])
         self.posted.append((context_id, text))
+        return text
 
     async def chat_spaces(self, conversation_id: str) -> list[ChatSpace]:
         return self.spaces
@@ -132,9 +133,10 @@ async def _settle(cross: CrossChat) -> None:
     await asyncio.gather(*cross._turns, return_exceptions=True)
 
 
-async def _drain(context_id: str, stream: AsyncIterator[HarnessEvent]) -> None:
+async def _drain(context_id: str, stream: AsyncIterator[HarnessEvent]) -> str:
     async for _ in stream:
         pass
+    return ""
 
 
 @pytest.fixture(autouse=True)

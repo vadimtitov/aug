@@ -37,8 +37,8 @@ def upgrade() -> None:
             sa.Column("author", sa.Text(), nullable=False),
             sa.Column("text", sa.Text(), nullable=False),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-            sa.Column("dropped", sa.Integer(), server_default=sa.text("0"), nullable=False),
             sa.PrimaryKeyConstraint("id", name="pending_context_pkey"),
+            sqlite_autoincrement=True,  # ids never reused
         )
         present: set[str] = set()
     else:

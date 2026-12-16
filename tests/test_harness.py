@@ -353,7 +353,7 @@ async def test_a_slow_session_close_never_holds_the_turn_up(monkeypatch) -> None
     # here only the transcript's writes are under test.
     monkeypatch.setattr(
         "aug.storage.pending_context.pending",
-        AsyncMock(return_value=pending_context.Pending(entries=[], dropped=0)),
+        AsyncMock(return_value=pending_context.Pending(entries=[], dropped_ids=[])),
     )
 
     started = time.monotonic()
@@ -913,8 +913,9 @@ async def test_oneshot_calls_the_model_of_the_tier_asked_for() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _drain(_thread_id: str, stream: AsyncIterator) -> None:
+async def _drain(_thread_id: str, stream: AsyncIterator) -> str:
     await _collect(stream)
+    return ""
 
 
 async def test_push_waits_for_the_interface_turn_holding_the_run_lock() -> None:

@@ -159,11 +159,11 @@ class PendingContext(Base):
     """Context queued for a session (``aug/storage/pending_context.py``), shown to the
     model at the start of the session's next turn, then deleted: a message the agent
     sent from another session (``author`` ``"agent"``) or information from outside
-    (``"external"``), oldest first (``id``). At most a few rows per ``context_id``;
-    ``dropped`` counts the older rows that were deleted to keep it so, before this one
-    (only the oldest row's is ever above 0)."""
+    (``"external"``), oldest first (``id``, never reused, so a late delete of read rows
+    can't hit newer ones)."""
 
     __tablename__ = "pending_context"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(
         BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True
@@ -172,7 +172,6 @@ class PendingContext(Base):
     author: Mapped[str]
     text: Mapped[str]
     created_at: Mapped[datetime]
-    dropped: Mapped[int] = mapped_column(server_default=text("0"))
 
 
 class Reminder(Base):

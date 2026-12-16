@@ -52,7 +52,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 | `events` | AUG's append-only record of every turn, per conversation | done (A3); was `data/transcripts/<conversation>.jsonl` |
 | `locations` | latest shared location per conversation and user, live-until | done (A4); was `state.json` → `locations.*.users` |
 | `service_state` | small keyed runtime state written by the app (job timestamps, MCP operations and install plans, the Claude login) | done (A4); was `state.json` → `jobs`, `mcp`, `claude_login` |
-| `pending_context` | context queued for a session (inject pushes, what isolated pushes sent), shown at the start of its next turn, at most 20 rows per session | new (0006) |
+| `pending_context` | context queued for a session (inject pushes, what isolated pushes sent), shown at the start of its next turn, at most 20 shown per turn (older ones are counted as dropped), at most 200 kept per session | new (0006) |
 | `scheduled_tasks` | scheduled pushes | unchanged |
 | `reminders` | legacy reminders, read by nothing | unchanged (kept for its rows) |
 | `oauth_start_tokens`, `oauth_states`, `oauth_tokens` | OAuth flow and encrypted tokens | unchanged |

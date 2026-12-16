@@ -54,6 +54,9 @@ from aug.storage import pending_context
 
 logger = logging.getLogger(__name__)
 
+# How long a turn waits to read or clear its queued context before going on without.
+PENDING_CONTEXT_DB_TIMEOUT_SECONDS = 5
+
 # How long reading the context after a turn may hold the turn's end back.
 CONTEXT_AFTER_TURN_SECONDS = 10
 # Earlier messages a reflex is shown, for follow-ups like "now turn it off".
@@ -103,7 +106,7 @@ class Harness(ABC):
         async for event in self._turn(
             message, context_id, turn, self._run(seen, context_id, turn), reflexed=reflexed
         ):
-            if isinstance(event, TurnEnded) and event.error is None and queued.entries:
+            if isinstance(event, TurnEnded) and event.error is None and queued.ids:
                 # Before TurnEnded is yielded: the caller may stop reading at it.
                 await _forget_queued(context_id, queued)
             yield event
@@ -397,21 +400,24 @@ async def _prepend(
 async def _queued_context(context_id: str) -> pending_context.Pending:
     """The context queued for *context_id*; none if it can't be read (logged)."""
     try:
-        return await pending_context.pending(context_id)
+        async with asyncio.timeout(PENDING_CONTEXT_DB_TIMEOUT_SECONDS):
+            return await pending_context.pending(context_id)
     except asyncio.CancelledError:
         raise
-    except Exception as e:
+    except Exception as e:  # TimeoutError too
         logger.warning("queued context unreadable context=%s: %r", context_id, e)
-        return pending_context.Pending(entries=[], dropped=0)
+        return pending_context.Pending(entries=[], dropped_ids=[])
 
 
 async def _forget_queued(context_id: str, queued: pending_context.Pending) -> None:
-    """Delete the rows *queued* came from; a failure is logged and they stay."""
+    """Delete the rows *queued* came from (shown and dropped); a failure is logged and
+    they stay."""
     try:
-        await pending_context.delete([entry.id for entry in queued.entries])
+        async with asyncio.timeout(PENDING_CONTEXT_DB_TIMEOUT_SECONDS):
+            await pending_context.delete(context_id, queued.ids)
     except asyncio.CancelledError:
         raise
-    except Exception as e:
+    except Exception as e:  # TimeoutError too
         logger.warning("queued context not deleted context=%s: %r", context_id, e)
 
 
