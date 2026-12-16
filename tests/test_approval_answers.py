@@ -120,7 +120,7 @@ async def test_an_old_style_button_is_already_handled(telegram) -> None:
 async def test_a_typed_message_answers_a_waiting_approval_and_joins_the_turn() -> None:
     iface = RestApiInterface()
     _, waiter = await _open("rest-1")
-    harness = MagicMock(inject=AsyncMock(return_value=True))
+    harness = MagicMock(inject_user_message=AsyncMock(return_value=True))
     ctx = _RestContext(
         request=ChatRequest(context_id="rest-1", message="no, wait"), agent_version="x"
     )
@@ -132,7 +132,7 @@ async def test_a_typed_message_answers_a_waiting_approval_and_joins_the_turn() -
         run_registry.pop("rest-1")
 
     assert await waiter == ApprovalDecision.REPLIED
-    harness.inject.assert_awaited_once()
+    harness.inject_user_message.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

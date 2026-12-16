@@ -10,11 +10,13 @@ import asyncio
 import json
 import sys
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import codex_cli_bin
 import pytest
 from langchain_core.tools import tool
 
+from aug.core.dispatch import fire_push
 from aug.core.harness import (
     Address,
     Message,
@@ -36,6 +38,7 @@ from aug.core.harness.codex.runtime import CodexRuntime
 from aug.core.harness.codex.tools import AUG_NAMESPACE
 from aug.core.run import run_registry
 from aug.core.tools.context import current_tool_context
+from aug.storage import pending_context
 from tests.codex_fake_api import (
     FAKE_MODEL,
     ApiError,
@@ -272,7 +275,7 @@ async def test_a_message_sent_mid_turn_joins_it(harness, api):
 
     async with harness.running(sink):
         turn = await _slow_turn(harness)
-        assert await harness.inject(_message("also this"), "ctx")
+        assert await harness.inject_user_message(_message("also this"), "ctx")
         await harness.cancel("ctx")
         events = await turn
     assert isinstance(events[-1], TurnEnded) and events[-1].cancelled
@@ -360,3 +363,33 @@ async def test_commands_never_learn_where_the_login_is(harness):
     (events,) = await _in(harness, "MARK:home")
     (ended,) = [e for e in events if isinstance(e, ToolEnded)]
     assert "HOME_IS=unset" in ended.output
+
+
+async def test_an_inject_push_is_queued_and_the_next_turn_starts_with_it(harness, api):
+    app = _push_app()
+    with patch("aug.core.dispatch.get_harness", return_value=harness):
+        await fire_push(
+            app, interface="rest_api", context_id="ctx", message="Oven is hot", push_type="inject"
+        )
+    app.state.interfaces["rest_api"].send_proactive.assert_awaited_once_with("ctx", "Oven is hot")
+    assert [e.text for e in (await pending_context.pending("ctx")).entries] == ["Oven is hot"]
+
+    (events,) = await _in(harness, "hi")
+
+    assert events[-1].error is None
+    user = [i for i in _calls(api)[-1]["input"] if i.get("role") == "user"][-1]
+    texts = [c["text"] for c in user["content"] if "text" in c]
+    assert texts[-1] == "hi"
+    assert texts[-2].startswith("[Context posted to this chat at ")
+    assert "\nOven is hot\n[End of context]" in texts[-2]
+    assert (await pending_context.pending("ctx")).entries == []
+
+
+def _push_app() -> MagicMock:
+    iface = MagicMock()
+    iface.resolve_context = AsyncMock(return_value="ctx")
+    iface.get_agent_version = AsyncMock(return_value="v")
+    iface.send_proactive = AsyncMock()
+    app = MagicMock()
+    app.state.interfaces = {"rest_api": iface}
+    return app

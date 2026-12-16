@@ -1167,7 +1167,7 @@ async def test_messages_injected_early_that_the_turn_refuses_come_back(harness, 
     early = _user("also")
 
     async def thread(context_id: str, reply_to: Address) -> Any:
-        await harness.inject(early, "ctx")  # arrives while the thread is being opened
+        await harness.inject_user_message(early, "ctx")  # arrives while the thread is being opened
         return _Refusing()
 
     monkeypatch.setattr(harness, "_thread", thread)
@@ -1190,7 +1190,7 @@ async def test_codex_refusing_the_guard_is_unavailable_and_keeps_early_messages(
     early = _user("also")
 
     async def no_guard(context_id: str, reply_to: Address) -> Any:
-        await harness.inject(early, "ctx")
+        await harness.inject_user_message(early, "ctx")
         raise CodexUnusable("codex does not run AUG's guard hook")
 
     monkeypatch.setattr(harness, "_thread", no_guard)

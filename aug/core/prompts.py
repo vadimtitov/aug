@@ -655,6 +655,23 @@ in your response. It is for you to know, not for the user to read."""
 # ---------------------------------------------------------------------------
 
 # Added to the user's message when a reflex already acted on it, before the agent's turn.
+# Context queued for a chat (Harness.inject_context), shown at the start of the chat's
+# next turn, inside its user message, one entry per item, oldest first.
+PENDING_CONTEXT_EXTERNAL = (
+    "[Context posted to this chat at {time}, not typed by the user]\n{text}\n[End of context]"
+)
+PENDING_CONTEXT_AGENT = (
+    "[Your message to the user in this chat at {time}, sent by an automatic run of yours"
+    " in a separate session]\n{text}\n[End of your message]"
+)
+PENDING_CONTEXT_DROPPED = "({count} earlier entries were dropped)"
+
+# What an agent_isolated push leaves in the target chat's context: the prompt it ran on
+# and what reached the chat.  {failure} is empty or one of the two markers below.
+ISOLATED_RUN_RECORD = "(Automatic run{failure}, prompt: {trigger})\n{sent}"
+ISOLATED_RUN_FAILED = "; failed: {kind}"
+ISOLATED_RUN_TIMED_OUT = "; timed out"
+
 REFLEX_NOTE = "[An automatic reflex acted on this message before it reached you:\n{note}]"
 
 # Layer 1: asked of every message someone is there for.  Has to keep away from anything

@@ -14,7 +14,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
   `connect()` / `begin()` (migrations), `session()` (ORM), `ping()` (`/health`). One
   per process (`open_database()` in the lifespan, `get_database()` elsewhere).
 - One module per data area — `tasks.py`, `oauth.py`, `conversations.py`, `events.py`,
-  `locations.py`, `service_state.py` — of plain async
+  `locations.py`, `service_state.py`, `pending_context.py` — of plain async
   functions, each its own short transaction (never held across network I/O), that
   return frozen dataclasses rather than ORM rows. There is no SQL anywhere else.
   An operation that must change several tables atomically is one storage function
@@ -52,6 +52,7 @@ pure configuration; `state.json` and `data/transcripts/` disappear.
 | `events` | AUG's append-only record of every turn, per conversation | done (A3); was `data/transcripts/<conversation>.jsonl` |
 | `locations` | latest shared location per conversation and user, live-until | done (A4); was `state.json` → `locations.*.users` |
 | `service_state` | small keyed runtime state written by the app (job timestamps, MCP operations and install plans, the Claude login) | done (A4); was `state.json` → `jobs`, `mcp`, `claude_login` |
+| `pending_context` | context queued for a session (inject pushes, what isolated pushes sent), shown at the start of its next turn, at most 20 rows per session | new (0006) |
 | `scheduled_tasks` | scheduled pushes | unchanged |
 | `reminders` | legacy reminders, read by nothing | unchanged (kept for its rows) |
 | `oauth_start_tokens`, `oauth_states`, `oauth_tokens` | OAuth flow and encrypted tokens | unchanged |
@@ -151,7 +152,7 @@ status, approval prompts or error notes. It is recorded under the session the tu
 in, in the conversation it was delivered to (an isolated push's session is its own).
 A forward push (no turn) writes none.
 
-A message the user sends while a turn is running joins that turn (`Harness.inject`)
+A message the user sends while a turn is running joins that turn (`Harness.inject_user_message`)
 and is then recorded as `injected` under the running turn's conversation and session,
 with a `turn_started` message's fields: `text`, `user_id`, `message_ids`, `files`.
 Injected messages a turn left unconsumed get a follow-up turn whose `turn_started` has

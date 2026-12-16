@@ -165,13 +165,13 @@ class CodexHarness(Harness):
                 injected, injected_items = early.pop(0)
                 if not await thread.steer(injected_items):
                     refused.append(injected)
-            self._early.pop(context_id, None)  # from here on inject() steers directly
+            self._early.pop(context_id, None)  # from here on inject_user_message() steers directly
             async for event in events:
                 if isinstance(event, TurnEnded) and refused:
                     event = replace(event, unconsumed=[*event.unconsumed, *refused])
                 yield event
 
-    async def _inject(self, message: Message, context_id: str) -> bool:
+    async def _inject_user_message(self, message: Message, context_id: str) -> bool:
         run = self._active_run(context_id)
         if run is None or not run.accepting:
             return False
@@ -317,7 +317,7 @@ class CodexHarness(Harness):
         return context
 
     def _open_turn(self, context_id: str, turn: TurnContext) -> None:
-        self._early[context_id] = []  # inject() works from TurnStarted on
+        self._early[context_id] = []  # inject_user_message() works from TurnStarted on
 
     def _close_turn(self, context_id: str) -> None:
         self._early.pop(context_id, None)

@@ -15,7 +15,7 @@ from aug.core.harness import (
 class ScriptedHarness(Harness):
     """Yields *events* for every turn and records what callers asked of it.
 
-    ``accept_inject`` decides what inject() answers, as if a turn were (or weren't)
+    ``accept_inject`` decides what inject_user_message() answers, as if a turn were (or weren't)
     in flight.
     """
 
@@ -42,7 +42,7 @@ class ScriptedHarness(Harness):
         for event in self.events:
             yield event
 
-    async def _inject(self, message: Message, context_id: str) -> bool:
+    async def _inject_user_message(self, message: Message, context_id: str) -> bool:
         if self.accept_inject:
             self.injected.append((message, context_id))
         return self.accept_inject

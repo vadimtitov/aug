@@ -471,7 +471,7 @@ class BaseInterface[ContextT](ABC):
             if (
                 run is not None
                 and run.owner is not None
-                and await run.owner.inject(message, incoming.context_id)
+                and await run.owner.inject_user_message(message, incoming.context_id)
             ):
                 return
 

@@ -2,7 +2,8 @@
 
 ``open_database()`` at startup; ``get_database()`` everywhere else. Each data area has
 a module of plain async functions over it (``tasks``, ``oauth``, ``conversations``,
-``events``, ``locations``, ``service_state``), which return records, never ORM rows:
+``events``, ``locations``, ``service_state``, ``pending_context``), which return
+records, never ORM rows:
 ``from aug.storage import tasks; await tasks.get(id)``.
 """
 

@@ -56,7 +56,7 @@ aug/
 │   ├── storage/                ← The database: schema.py (every AUG table), Database (engine, migrate()),
 │   │   │                          migrations/ (Alembic, numbered 0001…), one module per data area
 │   │   │                          (tasks.py, oauth.py, conversations.py, events.py, locations.py,
-│   │   │                          service_state.py) — see "Storage" below
+│   │   │                          service_state.py, pending_context.py) — see "Storage" below
 │   ├── dev/scripted.py         ← dev-only "scripted" agent for the scenario suite (SCRIPTED_AGENT)
 │   └── utils/
 │       ├── storage.py          ← File storage abstraction
@@ -257,7 +257,7 @@ Rules:
 - Every schema change is a migration — never `CREATE`/`ALTER` from application code.
 - No SQL and no database driver outside `aug/storage`. Each data area has a module
   there (`tasks.py`, `oauth.py`, `conversations.py`, `events.py`, `locations.py`,
-  `service_state.py`) of plain async functions, one short transaction each, that
+  `service_state.py`, `pending_context.py`) of plain async functions, one short transaction each, that
   return frozen dataclasses, never ORM rows; callers import the
   module (`from aug.storage import tasks` → `await tasks.get(task_id)`). They run on
   PostgreSQL and SQLite alike: "now" is computed in Python with

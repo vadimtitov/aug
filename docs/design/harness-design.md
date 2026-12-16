@@ -10,15 +10,16 @@ never to the thing that runs a turn. Three harnesses implement it: `LangGraphHar
 ```python
 class Harness(ABC):
     async def run(self, message: Message, context_id: str, turn: TurnContext) -> AsyncIterator[HarnessEvent]
-    async def inject(self, message: Message, context_id: str) -> bool   # False when idle
+    async def inject_user_message(self, message: Message, context_id: str) -> bool  # False when idle
+    async def inject_context(self, text: str, context_id: str, *, author: ContextAuthor) -> None
     async def cancel(self, context_id: str) -> bool                     # ends with TurnEnded(cancelled=True)
     async def compact(self, context_id: str) -> bool                    # caller holds the run lock
     async def oneshot(self, prompt: str, tier: ModelTier = ModelTier.STRONG, *, system: str = "") -> str
     def running(self, on_unsolicited) -> AsyncContextManager             # entered once by the lifespan
 ```
 
-- `run()` never raises. Its first event is `TurnStarted` (from then on `inject()`
-  reaches the turn), its last is always one `TurnEnded`, carrying `error:
+- `run()` never raises. Its first event is `TurnStarted` (from then on
+  `inject_user_message()` reaches the turn), its last is always one `TurnEnded`, carrying `error:
   HarnessError | None`, `cancelled` and `unconsumed` (messages injected too late,
   which the caller runs as a follow-up turn).
 - In between come harness events, the only thing interfaces render: `TextDelta`,
@@ -35,12 +36,18 @@ class Harness(ABC):
 - `oneshot()` is a bare model call (no tools, no history) for jobs. The caller asks for
   a tier; each harness maps tiers to its own models (`LangGraphHarness(models=...)`, from
   `_TIER_MODELS` in the registry).
-- The base `run()` registers each turn's `AgentRun` (what `/stop` and `inject()` find)
+- The base `run()` registers each turn's `AgentRun` (what `/stop` and `inject_user_message()` find)
   and drops it when the turn ends; a harness adds its own bookkeeping in the
   `_open_turn` / `_close_turn` hooks. A turn the agent started by itself
   (`unsolicited`) registers none. Each `AgentRun` names its `owner`, the harness
   that started it: `/stop` and a message typed mid-turn go to that harness, whichever
   agent is selected now, and a harness acts only on its own runs (`_active_run`).
+- `inject_context()` (base class only) queues text for a session without running a
+  turn (`aug/storage/pending_context.py`): an `inject` push (`author="external"`) and
+  what an `agent_isolated` push sent to the chat (`author="agent"`). The base `run()`
+  puts the queue, rendered as one `TextPart`, before the message's own parts in the
+  message the agent sees (never in the transcript), and deletes those rows once the
+  turn ends without an error; after an error the next turn shows them again.
 - The base `run()` logs every turn and tool call and appends it to AUG's own
   transcript (`aug/core/transcript.py`: the conversation's rows of the `events`
   table, `aug/storage/events.py`), the same way on every harness. Files appear in it
@@ -246,7 +253,7 @@ tool call that waits half an hour for an approval holds nothing else up.
   the `login` error kind, whose message names `/codex_login`. `/cancel` ends a sign-in
   in progress, Claude's or Codex's.
 - **Turns.** A turn is ours from the moment AUG asks for it (`thread.py`) and ends at
-  its `turn/completed`. `inject()` is `turn/steer` (a message steered in before the turn
+  its `turn/completed`. `inject_user_message()` is `turn/steer` (a message steered in before the turn
   could take it, and refused, comes back as `unconsumed`); `cancel()` is
   `turn/interrupt`, which also cancels the AUG tool running. A stop that lands before
   Codex has named the turn is sent once it does, and a stopped turn ends within ten

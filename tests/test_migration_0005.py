@@ -84,7 +84,7 @@ async def test_upgrade_adds_an_empty_title_and_keeps_the_rows(at_0004: Database)
 
     await at_0004.migrate()
 
-    assert await _revision(at_0004) == "0005"
+    assert await _revision(at_0004) == database_module._head_revision()
     assert "title" in await _columns(at_0004)
     row = await conversations.get(_TOPIC)
     assert row is not None
@@ -112,7 +112,7 @@ async def test_downgrade_drops_the_column_and_upgrade_adds_it_again(at_0004: Dat
     assert agent == "v13_kimi"
 
     await at_0004.migrate()
-    assert await _revision(at_0004) == "0005"
+    assert await _revision(at_0004) == database_module._head_revision()
     assert (await conversations.get(_TOPIC)).title is None  # type: ignore[union-attr]
 
 
@@ -124,7 +124,7 @@ async def test_upgrade_over_an_existing_title_column_is_a_no_op(at_0004: Databas
 
     await at_0004.migrate()
 
-    assert await _revision(at_0004) == "0005"
+    assert await _revision(at_0004) == database_module._head_revision()
     assert "title" in await _columns(at_0004)
 
 
