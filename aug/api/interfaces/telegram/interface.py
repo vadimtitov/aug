@@ -18,6 +18,7 @@ import re
 import subprocess
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from html.parser import HTMLParser
@@ -204,12 +205,18 @@ class _AlbumCollector:
 
     async def settled(self, context_id: str) -> None:
         """Return once every album in *context_id* has been handed on."""
-        while pending := [
+        while pending := self._pending(context_id):
+            await pending[0].done.wait()
+
+    def pending(self, context_id: str) -> bool:
+        return bool(self._pending(context_id))
+
+    def _pending(self, context_id: str) -> list[_Album]:
+        return [
             album
             for album in (*self._collecting.values(), *self._handing)
             if album.context_id == context_id
-        ]:
-            await pending[0].done.wait()
+        ]
 
     async def _fire(self, group: str, album: _Album) -> None:
         await asyncio.sleep(self._wait)
@@ -231,31 +238,46 @@ class _Arrivals:
 
     Telegram delivers a text and a photo sent together as separate updates, and the
     photo's download (and transcription, for a voice note) outlasts the debounce
-    window.  ``settled(context_id)`` lets a turn about to start there wait for them, up
-    to *cap* seconds, so they join it rather than arrive as an injection.
+    window.  ``settled(context_id, deadline)`` lets a turn about to start there wait for
+    them, up to *cap* seconds in total, so they join it rather than arrive as an
+    injection.  An input stops arriving once routed (``routed()``) or on leaving
+    ``arriving()``, whichever comes first.
     """
 
     def __init__(self, cap: float = 10.0) -> None:
-        self._cap = cap
+        self.cap = cap
         self._pending: dict[str, set[asyncio.Event]] = {}
+        self._end: ContextVar[Callable[[], None] | None] = ContextVar("arrival", default=None)
 
     @contextlib.asynccontextmanager
     async def arriving(self, context_id: str) -> AsyncIterator[None]:
         done = asyncio.Event()
         pending = self._pending.setdefault(context_id, set())
         pending.add(done)
-        try:
-            yield
-        finally:
+
+        def end() -> None:
             pending.discard(done)
             if not pending and self._pending.get(context_id) is pending:
                 del self._pending[context_id]
             done.set()
 
-    async def settled(self, context_id: str) -> None:
-        """Return once no input in *context_id* is arriving, or after the cap."""
+        token = self._end.set(end)
         try:
-            async with asyncio.timeout(self._cap):
+            yield
+        finally:
+            self._end.reset(token)
+            end()
+
+    def routed(self) -> None:
+        """The input this task is receiving has been buffered or injected."""
+        if (end := self._end.get()) is not None:
+            end()
+
+    async def settled(self, context_id: str, deadline: float) -> bool:
+        """Return once no input in *context_id* is arriving: True, or False (logged)
+        if *deadline* (loop time) passed first."""
+        try:
+            async with asyncio.timeout_at(deadline):
                 while pending := self._pending.get(context_id):
                     await next(iter(pending)).wait()
         except TimeoutError:
@@ -264,6 +286,8 @@ class _Arrivals:
                 context_id,
                 len(self._pending.get(context_id, ())),
             )
+            return False
+        return True
 
 
 class _SentMessages:
@@ -1228,9 +1252,8 @@ class TelegramInterface(
         if update.message.media_group_id:
             self._albums.add(update, context_id)
             return
-        # A turn about to start in this chat waits for it.  run() returns once the
-        # input is buffered (its own debounce fires later) or injected, so it never
-        # waits for itself.
+        # A turn about to start in this chat waits for it until handle() has buffered
+        # (its own debounce fires later) or injected it, so it never waits for itself.
         async with self._arrivals.arriving(context_id):
             await self.run(update)
 
@@ -1381,10 +1404,22 @@ class TelegramInterface(
         except Exception as e:
             logger.warning("delivered not recorded for %s: %r", turn_context_id, e)
 
+    def _routed(self) -> None:
+        # Buffered or injected: a turn waiting for this input may start now, not after
+        # the post-routing I/O (a location's stamp).
+        self._arrivals.routed()
+
     async def _before_turn(self, context_id: str) -> None:
         # A message sent with an album or a photo waits for it, so both make one turn.
-        await self._albums.settled(context_id)
-        await self._arrivals.settled(context_id)
+        # Either may start arriving while the other is awaited: check both again.
+        deadline = asyncio.get_running_loop().time() + self._arrivals.cap
+        capped = False
+        while True:
+            await self._albums.settled(context_id)
+            if not capped:
+                capped = not await self._arrivals.settled(context_id, deadline)
+            if not self._albums.pending(context_id):
+                return
 
     async def _handle_unconfigured(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram.error import BadRequest, NetworkError, TimedOut
 
-from aug.api.interfaces.base import FileContent, IncomingMessage, TextContent
+from aug.api.interfaces.base import FileContent, IncomingMessage, LocationContent, TextContent
 from aug.api.interfaces.telegram.interface import (
     TelegramInterface,
+    _Album,
     _AlbumCollector,
     _Arrivals,
     _send_file,
@@ -307,8 +308,13 @@ async def _receive(update) -> IncomingMessage:
     await asyncio.sleep(update.delay)
     if update.fails:
         raise OSError("download failed")
+    located = update.message.text == "location"
     return IncomingMessage(
-        parts=[TextContent(text=update.message.text)],
+        parts=[
+            LocationContent(latitude=1.0, longitude=2.0)
+            if located
+            else TextContent(text=update.message.text)
+        ],
         interface="telegram",
         sender_id="111",
         context_id="tg-111-0",
@@ -330,7 +336,8 @@ def chat(interface):
         registry.set("tg-111-0", AgentRun(owner=harness))
 
     async def as_message(incoming):
-        return HarnessMessage(parts=[TextPart(text=p.text) for p in incoming.parts], sender=_SENDER)
+        texts = [getattr(p, "text", "location") for p in incoming.parts]
+        return HarnessMessage(parts=[TextPart(text=t) for t in texts], sender=_SENDER)
 
     with (
         patch.object(TelegramInterface, "receive_message", new=lambda self, u: _receive(u)),
@@ -404,6 +411,44 @@ async def test_an_input_arriving_while_the_turn_waits_is_waited_for_too(chat):
     assert chat.harness.injected == []
 
 
+async def test_a_slow_location_stamp_holds_up_no_turn(chat):
+    """A location stops arriving once buffered: its stamp, after routing, may be slow."""
+    stamped = asyncio.Event()
+
+    async def stamp(self, context_id):
+        await stamped.wait()
+
+    with (
+        patch.object(TelegramInterface, "record_location", new=AsyncMock(return_value=True)),
+        patch.object(TelegramInterface, "stamp_location_run", new=stamp),
+    ):
+        location = asyncio.create_task(chat._handle_input(_slow("location"), MagicMock()))
+        await chat._handle_text(_slow("here I am"), MagicMock())
+        await asyncio.sleep(0.2)  # the debounce has fired; the stamp still blocks
+
+        assert [text for _, text in chat.turns] == ["here I am\n\nlocation"]
+        assert not location.done()
+        stamped.set()
+        await location
+
+
+async def test_an_album_started_while_the_turn_waits_is_waited_for_too(chat):
+    album_done = asyncio.Event()
+    photo = asyncio.create_task(chat._handle_input(_slow("photo", delay=0.2), MagicMock()))
+    await chat._handle_text(_slow("look at these"), MagicMock())
+    await asyncio.sleep(0.15)  # the text's turn is waiting for the photo
+    album = _Album("tg-111-0", done=album_done)
+    chat._albums._handing.add(album)
+    await photo
+    await asyncio.sleep(0.1)
+    assert chat.turns == []  # the photo is buffered, the album is not
+
+    chat._albums._handing.discard(album)
+    album_done.set()
+    await asyncio.sleep(0.01)
+    assert [text for _, text in chat.turns] == ["look at these\n\nphoto"]
+
+
 async def test_a_cancelled_input_stops_arriving():
     arrivals = _Arrivals()
 
@@ -415,7 +460,7 @@ async def test_a_cancelled_input_stops_arriving():
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    await asyncio.wait_for(arrivals.settled("tg-111-0"), 0.1)
+    assert await asyncio.wait_for(arrivals.settled("tg-111-0", deadline=10**9), 0.1)
 
 
 # ---------------------------------------------------------------------------
