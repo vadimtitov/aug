@@ -494,6 +494,7 @@ class BaseInterface[ContextT](ABC):
                         self._debounce_fire(incoming.context_id, context)
                     )
 
+        self._routed()
         if stamp:
             await self.stamp_location_run(incoming.context_id)
         if fire_inline:
@@ -510,6 +511,10 @@ class BaseInterface[ContextT](ABC):
         if not entries:
             return
         await self._converse(entries[0][0], _merge_messages([m for _, m in entries]), context)
+
+    def _routed(self) -> None:
+        """handle() has buffered its input; what follows is not receiving it.  Default: nothing."""
+        return
 
     async def _before_turn(self, context_id: str) -> None:
         """Wait for anything that should join the next turn in *context_id* before it
