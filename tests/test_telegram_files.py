@@ -374,7 +374,7 @@ async def test_a_lone_photo_does_not_wait_for_itself(chat):
 
 
 async def test_a_photo_slower_than_the_cap_follows_the_turn(chat):
-    chat._arrivals = _Arrivals(cap=0.3)
+    chat._arrivals.cap = 0.3
     start = asyncio.get_running_loop().time()
     photo = asyncio.create_task(chat._handle_input(_slow("photo", delay=0.6), MagicMock()))
     await chat._handle_text(_slow("look at this"), MagicMock())
@@ -432,6 +432,28 @@ async def test_a_slow_location_stamp_holds_up_no_turn(chat):
         await location
 
 
+async def test_a_lone_location_starts_its_turn_before_its_stamp(chat):
+    """Its debounce task inherits the location's arrival; routing ended it already."""
+    stamped = asyncio.Event()
+
+    async def stamp(self, context_id):
+        await stamped.wait()
+
+    with (
+        patch.object(TelegramInterface, "record_location", new=AsyncMock(return_value=True)),
+        patch.object(TelegramInterface, "stamp_location_run", new=stamp),
+    ):
+        location = asyncio.create_task(chat._handle_input(_slow("location"), MagicMock()))
+        await asyncio.sleep(0.2)  # the debounce has fired; the stamp still blocks
+
+        assert [text for _, text in chat.turns] == ["location"]
+        assert not location.done()
+        stamped.set()
+        await location
+
+    assert chat._arrivals._pending == {}
+
+
 async def test_an_album_started_while_the_turn_waits_is_waited_for_too(chat):
     album_done = asyncio.Event()
     photo = asyncio.create_task(chat._handle_input(_slow("photo", delay=0.2), MagicMock()))
@@ -460,7 +482,8 @@ async def test_a_cancelled_input_stops_arriving():
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert await asyncio.wait_for(arrivals.settled("tg-111-0", deadline=10**9), 0.1)
+    await asyncio.wait_for(arrivals.settled("tg-111-0", deadline=10**9), 0.1)
+    assert arrivals._pending == {}
 
 
 # ---------------------------------------------------------------------------

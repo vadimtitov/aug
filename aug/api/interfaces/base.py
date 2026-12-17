@@ -476,7 +476,6 @@ class BaseInterface[ContextT](ABC):
                 and run.owner is not None
                 and await run.owner.inject_user_message(message, incoming.context_id)
             ):
-                self._routed()
                 return
 
             # New turns stamp here, first shares included; injections returned above,
@@ -494,8 +493,8 @@ class BaseInterface[ContextT](ABC):
                     self._debounce_tasks[incoming.context_id] = asyncio.create_task(
                         self._debounce_fire(incoming.context_id, context)
                     )
-            self._routed()
 
+        self._routed()
         if stamp:
             await self.stamp_location_run(incoming.context_id)
         if fire_inline:
@@ -514,8 +513,7 @@ class BaseInterface[ContextT](ABC):
         await self._converse(entries[0][0], _merge_messages([m for _, m in entries]), context)
 
     def _routed(self) -> None:
-        """handle() has injected or buffered its input; what follows (the location
-        stamp, an inline fire) is not part of receiving it.  Default: nothing."""
+        """handle() has buffered its input; what follows is not receiving it.  Default: nothing."""
         return
 
     async def _before_turn(self, context_id: str) -> None:
