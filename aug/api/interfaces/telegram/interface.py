@@ -226,6 +226,46 @@ class _AlbumCollector:
             album.done.set()
 
 
+class _Arrivals:
+    """Single inputs (a photo, a voice note, a file) still being received in each chat.
+
+    Telegram delivers a text and a photo sent together as separate updates, and the
+    photo's download (and transcription, for a voice note) outlasts the debounce
+    window.  ``settled(context_id)`` lets a turn about to start there wait for them, up
+    to *cap* seconds, so they join it rather than arrive as an injection.
+    """
+
+    def __init__(self, cap: float = 10.0) -> None:
+        self._cap = cap
+        self._pending: dict[str, set[asyncio.Event]] = {}
+
+    @contextlib.asynccontextmanager
+    async def arriving(self, context_id: str) -> AsyncIterator[None]:
+        done = asyncio.Event()
+        pending = self._pending.setdefault(context_id, set())
+        pending.add(done)
+        try:
+            yield
+        finally:
+            pending.discard(done)
+            if not pending and self._pending.get(context_id) is pending:
+                del self._pending[context_id]
+            done.set()
+
+    async def settled(self, context_id: str) -> None:
+        """Return once no input in *context_id* is arriving, or after the cap."""
+        try:
+            async with asyncio.timeout(self._cap):
+                while pending := self._pending.get(context_id):
+                    await next(iter(pending)).wait()
+        except TimeoutError:
+            logger.info(
+                "arrivals_cap context=%s still_arriving=%d",
+                context_id,
+                len(self._pending.get(context_id, ())),
+            )
+
+
 class _SentMessages:
     """The ids of the messages a turn's reply went out as, in the order sent; a message
     edited in place (a streamed answer) counts once."""
@@ -258,6 +298,7 @@ class TelegramInterface(
         super().__init__()
         self._bot_app = None
         self._albums = _AlbumCollector(self._handle_album)
+        self._arrivals = _Arrivals()
         # Topic conversations known to have a title, most recent last: the backfill
         # skips them.  Forgetting one only costs a write the database ignores.
         self._titled: OrderedDict[str, None] = OrderedDict()
@@ -1180,14 +1221,18 @@ class TelegramInterface(
     async def _handle_input(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
+        context_id = await get_context_id(
+            update.effective_chat.id,  # type: ignore[union-attr]
+            topic_id=update.message.message_thread_id,
+        )
         if update.message.media_group_id:
-            context_id = await get_context_id(
-                update.effective_chat.id,  # type: ignore[union-attr]
-                topic_id=update.message.message_thread_id,
-            )
             self._albums.add(update, context_id)
             return
-        await self.run(update)
+        # A turn about to start in this chat waits for it.  run() returns once the
+        # input is buffered (its own debounce fires later) or injected, so it never
+        # waits for itself.
+        async with self._arrivals.arriving(context_id):
+            await self.run(update)
 
     async def _handle_album(self, updates: list[Update]) -> None:
         """An album's items, received together, become one message and one turn.
@@ -1337,8 +1382,9 @@ class TelegramInterface(
             logger.warning("delivered not recorded for %s: %r", turn_context_id, e)
 
     async def _before_turn(self, context_id: str) -> None:
-        # A message sent with an album waits for it, so both make one turn.
+        # A message sent with an album or a photo waits for it, so both make one turn.
         await self._albums.settled(context_id)
+        await self._arrivals.settled(context_id)
 
     async def _handle_unconfigured(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
