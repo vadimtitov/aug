@@ -30,6 +30,7 @@ def test_load_returns_defaults_when_file_empty():
     assert s.tools.browser.model == "gpt-5.1"
     assert s.tools.image_gen.model == "gpt-image-1.5"
     assert s.tools.ssh.max_download_bytes == 1_073_741_824
+    assert s.claude_code.permission_mode == "dontAsk"
 
 
 def test_load_ignores_unknown_top_level_keys():
@@ -37,6 +38,24 @@ def test_load_ignores_unknown_top_level_keys():
     with patch("aug.utils.file_settings.read_data_file", return_value=raw):
         s = load_settings()
     assert isinstance(s, AppSettings)
+
+
+def test_claude_code_permission_mode_round_trips(tmp_path, monkeypatch):
+    monkeypatch.setattr("aug.utils.data.DATA_DIR", tmp_path)
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"claude_code": {"permission_mode": "bypassPermissions"}})
+    )
+    s = load_settings()
+    assert s.claude_code.permission_mode == "bypassPermissions"
+    save_settings(s)
+    assert load_settings().claude_code.permission_mode == "bypassPermissions"
+
+
+def test_an_unknown_claude_code_permission_mode_is_rejected():
+    raw = json.dumps({"claude_code": {"permission_mode": "yolo"}})
+    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
+        with pytest.raises(ValidationError):
+            load_settings()
 
 
 # ---------------------------------------------------------------------------

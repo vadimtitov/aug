@@ -65,5 +65,6 @@ AUG's own keys go into [hushed](https://github.com/vadimtitov/hushed) at each st
 | `tools.approvals` | Saved approval rules (what `/approvals` lists) |
 | `tools.bash.blacklist` | Extra regex patterns the agent's shell commands may not match |
 | `reflexes.homeassistant.entity_label` | The Home Assistant label for devices the reflex may switch (default `aug`) |
+| `claude_code.permission_mode` | Permission mode of Claude Code chats: `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` (default) or `bypassPermissions`. A change restarts each chat's session on its next turn |
 
 The agent per chat (what `/version` picks) is kept in the database, not here; AUG 2.0 moved the old `conversations` block there on its first start.

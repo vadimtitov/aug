@@ -66,6 +66,7 @@ from aug.core.prompts import (
 from aug.core.reflexes import Reflex
 from aug.core.workspace import session_prompt
 from aug.utils.data import CLAUDE_DIR, SKILLS_DIR, WORKSPACE_DIR
+from aug.utils.file_settings import load_settings
 from aug.utils.hushed import HushedError, read_secret
 from aug.utils.media import MODEL_IMAGE_TYPES
 from aug.utils.skills import load_skills
@@ -432,7 +433,7 @@ class ClaudeCodeHarness(Harness):
             setting_sources=[],
             tools=builtin,
             allowed_tools=[*builtin, *(f"mcp__{server}" for server in AUG_SERVERS)],
-            permission_mode="dontAsk",
+            permission_mode=load_settings().claude_code.permission_mode,
             mcp_servers=aug_mcp_servers(self.profile.tools, self.profile.always_loaded, calls),
             strict_mcp_config=True,
             plugins=[{"type": "local", "path": str(plugin)}],
@@ -459,6 +460,7 @@ class ClaudeCodeHarness(Harness):
             "always_loaded": sorted(self.profile.always_loaded),
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
+            "permission_mode": load_settings().claude_code.permission_mode,
             # A new login (/claude_login) restarts the process with the new token.
             # Kept in memory: the database is never awaited on the turn path.
             "login": self._login_generation,
