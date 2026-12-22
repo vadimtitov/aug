@@ -39,6 +39,31 @@ def test_load_ignores_unknown_top_level_keys():
     assert isinstance(s, AppSettings)
 
 
+def test_claude_code_permission_mode_round_trips(tmp_path, monkeypatch):
+    monkeypatch.setattr("aug.utils.data.DATA_DIR", tmp_path)
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"claude_code": {"permission_mode": "bypassPermissions"}})
+    )
+    s = load_settings()
+    assert s.claude_code.permission_mode == "bypassPermissions"
+    save_settings(s)
+    assert load_settings().claude_code.permission_mode == "bypassPermissions"
+
+
+def test_claude_code_permission_mode_defaults_when_section_missing():
+    raw = json.dumps({"tools": {"bash": {"blacklist": ["rm -rf /"]}}})
+    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
+        s = load_settings()
+    assert s.claude_code.permission_mode == "dontAsk"
+
+
+def test_an_unknown_claude_code_permission_mode_is_rejected():
+    raw = json.dumps({"claude_code": {"permission_mode": "yolo"}})
+    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
+        with pytest.raises(ValidationError):
+            load_settings()
+
+
 # ---------------------------------------------------------------------------
 # Keys that moved into the database (conversations, the legacy telegram.chats)
 # ---------------------------------------------------------------------------

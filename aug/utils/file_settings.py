@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Literal
 
+from claude_agent_sdk import PermissionMode
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from aug.utils.data import read_data_file, write_data_file
@@ -170,6 +171,13 @@ class ChatSearchSettings(BaseModel):
     languages: list[str] = ["english"]
 
 
+class ClaudeCodeSettings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # Permission mode of Claude Code chat sessions; the guard hooks apply in every mode.
+    permission_mode: PermissionMode = "dontAsk"
+
+
 class AppSettings(BaseModel):
     # hide_input_in_errors: a nested McpServerConfig's own validators
     # deliberately never echo a rejected env/header value (see its docstring),
@@ -182,6 +190,7 @@ class AppSettings(BaseModel):
     reflexes: ReflexSettings = ReflexSettings()
     mcp_servers: list[McpServerConfig] = []
     chat_search: ChatSearchSettings = ChatSearchSettings()
+    claude_code: ClaudeCodeSettings = ClaudeCodeSettings()
 
     @field_validator("mcp_servers")
     @classmethod

@@ -26,6 +26,7 @@ So what matters is what the container can reach. The standalone stack mounts onl
 - Secret stores, SSH keys, credentials and `settings.json` are refused in commands, file access and outgoing files. This catches accidents, not a determined agent.
 - `tools.bash.blacklist` in `settings.json` refuses your own patterns.
 - Claude Code's built-in tools are an allowlist. The Codex guard fails closed.
+- Claude Code's permission mode is `claude_code.permission_mode` in `settings.json` (default `dontAsk`). The guard hooks apply in every mode.
 - Every SSH command waits for your approval, unless a rule you saved covers it. Host keys are pinned.
 - Sign-in codes pasted in Telegram are deleted at once and never reach the agent.
 

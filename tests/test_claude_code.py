@@ -64,6 +64,7 @@ from aug.core.harness.tool_context import ToolContext
 from aug.core.run import AgentRun, run_registry
 from aug.core.tools.context import current_tool_context
 from aug.storage import service_state
+from aug.utils.file_settings import AppSettings, ClaudeCodeSettings
 from aug.utils.hushed import HushedError, hushed_command
 from tests.fixtures.storage import transcript_records
 
@@ -397,6 +398,47 @@ async def test_a_setup_change_restarts_the_process_and_resumes(harness, fake_cli
     assert len(fake_client.instances) == 2
     assert fake_client.instances[0].closed
     assert fake_client.instances[1].options.resume == SESSION
+
+
+def _permission_mode(monkeypatch, mode: str) -> None:
+    settings = AppSettings(claude_code=ClaudeCodeSettings(permission_mode=mode))
+    monkeypatch.setattr(cc, "load_settings", lambda: settings)
+
+
+async def test_changing_the_permission_mode_restarts_the_process(harness, fake_client, monkeypatch):
+    fake_client.on_query = _reply("ok")
+    await _turn(harness)
+    _permission_mode(monkeypatch, "acceptEdits")
+    await _turn(harness)
+
+    assert len(fake_client.instances) == 2
+    assert fake_client.instances[0].closed
+    options = fake_client.instances[1].options
+    assert options.permission_mode == "acceptEdits"
+    assert options.hooks  # the guard stays on in every mode
+
+
+async def test_a_mode_change_while_the_old_process_closes_waits_for_the_next_turn(
+    harness, fake_client, monkeypatch
+):
+    fake_client.on_query = _reply("ok")
+    await _turn(harness)
+    _permission_mode(monkeypatch, "acceptEdits")
+    old = fake_client.instances[0]
+    disconnect = old.disconnect
+
+    async def change_mode_then_disconnect() -> None:
+        _permission_mode(monkeypatch, "bypassPermissions")
+        await disconnect()
+
+    old.disconnect = change_mode_then_disconnect
+    await _turn(harness)
+    # The new process runs in the mode its fingerprint records...
+    assert fake_client.instances[1].options.permission_mode == "acceptEdits"
+    await _turn(harness)
+    # ...so the later change still restarts it.
+    assert len(fake_client.instances) == 3
+    assert fake_client.instances[2].options.permission_mode == "bypassPermissions"
 
 
 async def test_always_loaded_tools_get_their_own_server_claude_always_loads(harness, fake_client):
@@ -1290,3 +1332,16 @@ async def test_a_oneshot_has_claude_auto_memory_off(harness, monkeypatch):
     monkeypatch.setattr(cc, "query", fake_query)
     assert await harness.oneshot("question") == "answer"
     assert _without_auto_memory(seen[0])
+
+
+async def test_a_oneshot_stays_in_dont_ask_whatever_the_setting(harness, monkeypatch):
+    _permission_mode(monkeypatch, "bypassPermissions")
+    seen: list[Any] = []
+
+    async def fake_query(*, prompt: str, options: Any) -> AsyncIterator[Any]:
+        seen.append(options)
+        yield _result(result="answer")
+
+    monkeypatch.setattr(cc, "query", fake_query)
+    await harness.oneshot("question")
+    assert seen[0].permission_mode == "dontAsk"
