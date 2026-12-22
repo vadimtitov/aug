@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+from claude_agent_sdk import ClaudeAgentOptions, PermissionMode, ResultMessage, query
 from langchain_core.tools import BaseTool
 
 from aug.core.harness.base import Harness
@@ -378,7 +378,8 @@ class ClaudeCodeHarness(Harness):
             record = await self._records.load(context_id) or await self._new_record(
                 context_id, reply_to
             )
-            fingerprint = self._fingerprint(record)
+            mode = load_settings().claude_code.permission_mode
+            fingerprint = self._fingerprint(record, mode)
             session = self._sessions.get(context_id)
             changed = session is not None and session.fingerprint != fingerprint
             if changed and session.alive and session.has_background_work:
@@ -406,7 +407,7 @@ class ClaudeCodeHarness(Harness):
                 calls = ToolCalls()
                 session = ChatSession(
                     context_id,
-                    await self._options(record, calls),
+                    await self._options(record, calls, mode),
                     calls,
                     fingerprint=fingerprint,
                     reply_to=reply_to,
@@ -423,7 +424,9 @@ class ClaudeCodeHarness(Harness):
         """Whether Claude still has *session_id* on disk (a wiped config dir has not)."""
         return any((self._config_dir / "projects").glob(f"*/{session_id}.jsonl"))
 
-    async def _options(self, record: _Record, calls: ToolCalls) -> ClaudeAgentOptions:
+    async def _options(
+        self, record: _Record, calls: ToolCalls, mode: PermissionMode
+    ) -> ClaudeAgentOptions:
         plugin = self._plugin_dir()
         builtin = list(self.profile.builtin_tools)
         return ClaudeAgentOptions(
@@ -433,7 +436,7 @@ class ClaudeCodeHarness(Harness):
             setting_sources=[],
             tools=builtin,
             allowed_tools=[*builtin, *(f"mcp__{server}" for server in AUG_SERVERS)],
-            permission_mode=load_settings().claude_code.permission_mode,
+            permission_mode=mode,
             mcp_servers=aug_mcp_servers(self.profile.tools, self.profile.always_loaded, calls),
             strict_mcp_config=True,
             plugins=[{"type": "local", "path": str(plugin)}],
@@ -449,7 +452,7 @@ class ClaudeCodeHarness(Harness):
             session_id=None if record.started else record.session_id,
         )
 
-    def _fingerprint(self, record: _Record) -> str:
+    def _fingerprint(self, record: _Record, mode: PermissionMode) -> str:
         setup = {
             "prompt": record.prompt,
             "skills": record.skills,
@@ -460,7 +463,7 @@ class ClaudeCodeHarness(Harness):
             "always_loaded": sorted(self.profile.always_loaded),
             "env": _CLI_ENV,
             "settings": _CLI_SETTINGS,
-            "permission_mode": load_settings().claude_code.permission_mode,
+            "permission_mode": mode,
             # A new login (/claude_login) restarts the process with the new token.
             # Kept in memory: the database is never awaited on the turn path.
             "login": self._login_generation,

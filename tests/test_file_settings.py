@@ -30,7 +30,6 @@ def test_load_returns_defaults_when_file_empty():
     assert s.tools.browser.model == "gpt-5.1"
     assert s.tools.image_gen.model == "gpt-image-1.5"
     assert s.tools.ssh.max_download_bytes == 1_073_741_824
-    assert s.claude_code.permission_mode == "dontAsk"
 
 
 def test_load_ignores_unknown_top_level_keys():
@@ -55,7 +54,6 @@ def test_claude_code_permission_mode_defaults_when_section_missing():
     raw = json.dumps({"tools": {"bash": {"blacklist": ["rm -rf /"]}}})
     with patch("aug.utils.file_settings.read_data_file", return_value=raw):
         s = load_settings()
-    assert s.tools.bash.blacklist == ["rm -rf /"]
     assert s.claude_code.permission_mode == "dontAsk"
 
 

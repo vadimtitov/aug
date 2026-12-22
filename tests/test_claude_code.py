@@ -405,17 +405,6 @@ def _permission_mode(monkeypatch, mode: str) -> None:
     monkeypatch.setattr(cc, "load_settings", lambda: settings)
 
 
-async def test_the_session_runs_in_the_configured_permission_mode(
-    harness, fake_client, monkeypatch
-):
-    _permission_mode(monkeypatch, "bypassPermissions")
-    fake_client.on_query = _reply("ok")
-    await _turn(harness)
-    options = fake_client.instances[0].options
-    assert options.permission_mode == "bypassPermissions"
-    assert options.hooks  # the guard stays on in every mode
-
-
 async def test_changing_the_permission_mode_restarts_the_process(harness, fake_client, monkeypatch):
     fake_client.on_query = _reply("ok")
     await _turn(harness)
@@ -424,7 +413,32 @@ async def test_changing_the_permission_mode_restarts_the_process(harness, fake_c
 
     assert len(fake_client.instances) == 2
     assert fake_client.instances[0].closed
+    options = fake_client.instances[1].options
+    assert options.permission_mode == "acceptEdits"
+    assert options.hooks  # the guard stays on in every mode
+
+
+async def test_a_mode_change_while_the_old_process_closes_waits_for_the_next_turn(
+    harness, fake_client, monkeypatch
+):
+    fake_client.on_query = _reply("ok")
+    await _turn(harness)
+    _permission_mode(monkeypatch, "acceptEdits")
+    old = fake_client.instances[0]
+    disconnect = old.disconnect
+
+    async def change_mode_then_disconnect() -> None:
+        _permission_mode(monkeypatch, "bypassPermissions")
+        await disconnect()
+
+    old.disconnect = change_mode_then_disconnect
+    await _turn(harness)
+    # The new process runs in the mode its fingerprint records...
     assert fake_client.instances[1].options.permission_mode == "acceptEdits"
+    await _turn(harness)
+    # ...so the later change still restarts it.
+    assert len(fake_client.instances) == 3
+    assert fake_client.instances[2].options.permission_mode == "bypassPermissions"
 
 
 async def test_always_loaded_tools_get_their_own_server_claude_always_loads(harness, fake_client):
