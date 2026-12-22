@@ -51,6 +51,14 @@ def test_claude_code_permission_mode_round_trips(tmp_path, monkeypatch):
     assert load_settings().claude_code.permission_mode == "bypassPermissions"
 
 
+def test_claude_code_permission_mode_defaults_when_section_missing():
+    raw = json.dumps({"tools": {"bash": {"blacklist": ["rm -rf /"]}}})
+    with patch("aug.utils.file_settings.read_data_file", return_value=raw):
+        s = load_settings()
+    assert s.tools.bash.blacklist == ["rm -rf /"]
+    assert s.claude_code.permission_mode == "dontAsk"
+
+
 def test_an_unknown_claude_code_permission_mode_is_rejected():
     raw = json.dumps({"claude_code": {"permission_mode": "yolo"}})
     with patch("aug.utils.file_settings.read_data_file", return_value=raw):
